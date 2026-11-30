@@ -36,8 +36,8 @@ class Token:
         return d
 
 
-def _usdc(network: str, chain_id: int, contract: str, testnet: bool) -> Token:
-    return Token(network, chain_id, "USDC", contract, 6, True, "eip3009", testnet, "USD Coin", "2")
+def _usdc(network: str, chain_id: int, contract: str, testnet: bool, name: str = "USD Coin") -> Token:
+    return Token(network, chain_id, "USDC", contract, 6, True, "eip3009", testnet, name, "2")
 
 
 def _p2(network: str, chain_id: int, coin: str, contract: str, decimals: int, stable: bool, testnet: bool) -> Token:
@@ -56,7 +56,8 @@ TOKENS: tuple[Token, ...] = (
     _p2("arbitrum", 42161, "USDT", "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", 6, True, False),
     _p2("bsc", 56, "USDT", "0x55d398326f99059fF775485246999027B3197955", 18, True, False),
     # testnet
-    _usdc("sepolia", 11155111, "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238", True),
+    # name() on this contract returns "USDC" (read on-chain 2026-11-30), not "USD Coin"
+    _usdc("sepolia", 11155111, "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238", True, "USDC"),
     _p2("sepolia", 11155111, "USDT", "0xff5588b3b38dff1b4b49bfdcbf985e84d8751a0e", 6, True, True),
     _p2("sepolia", 11155111, "HSK", "0x31bdac8e4b897e470b70ebe286f94245baa793c2", 18, False, True),
     _usdc("base-sepolia", 84532, "0x036CbD53842c5426634e7929541eC2318f3dCF7e", True),
