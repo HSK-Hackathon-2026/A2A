@@ -52,6 +52,7 @@ class Market:
         self.handlers = {a["id"]: a["handler"] for a in BUILTIN_AGENTS}
         self._locks: dict[str, asyncio.Lock] = {}
         self._settle_lock = asyncio.Lock()  # manual (admin) and automatic runs never settle the same entries twice
+        self.reputation: Any = None  # reputation_service.Reputation, set by the app: price ceiling and payout hold
         if "mode" not in {c["name"] for c in db.query("PRAGMA table_info(settlements)")}:
             db.execute("ALTER TABLE settlements ADD COLUMN mode TEXT")  # auto | manual
 
@@ -274,6 +275,13 @@ class Market:
             async with lock:
                 return await self._serve_paid(a, inv["id"], order)
         q = self.quote(a, input_)
+        if self.reputation:  # a seller cannot charge more per call than its credit tier allows
+            price = fmt_amount(to_decimal(q["base"]) + to_decimal(q["fee"]))
+            cap = self.reputation.price_check(a["provider_id"], price)
+            if cap is not None and not cap.ok:
+                return 403, {"error": "over_credit_cap", "code": cap.code,
+                             "message": f"판매자 신용 등급의 가격 상한을 넘는 청구입니다 ({cap.detail})",
+                             "credit": self.reputation.credit_view(a["provider_id"])}, {}
         inv_id = new_id("inv")
         fee_pct = fmt_amount(to_decimal(a["fee_rate"]) * 100, 0, 2)
         order = await pw.create(resource=resource, sku=agent_id, request_hash=fp,
@@ -469,8 +477,10 @@ class Market:
         rows = self.db.query("SELECT provider_id, COUNT(*) AS n, MIN(created_at) AS oldest FROM ledger "
                              "WHERE status = 'unsettled' GROUP BY provider_id")
         for r in rows:
-            entries = self.db.query("SELECT id, net FROM ledger WHERE provider_id = ? AND status = 'unsettled'",
-                                    (r["provider_id"],))
+            entries = self.db.query("SELECT id, net, invocation_id, created_at FROM ledger WHERE provider_id = ? "
+                                    "AND status = 'unsettled'", (r["provider_id"],))
+            if self.reputation:  # payout hold: earnings still held or disputed for this seller's tier stay unsettled
+                entries = self.reputation.payable(r["provider_id"], entries)
             amount = sum((to_decimal(e["net"]) for e in entries), start=Decimal(0))
             prov = self.provider(r["provider_id"])
             if not prov or amount < Decimal("0.01"):

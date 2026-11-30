@@ -23,7 +23,7 @@ from hspkit.llm import LlmClient
 from hspkit.runtime import HspRuntime, MerchantSpec
 from hspkit.util import env_int, iso_now
 from hspkit.web import mount_spa
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 
 from .agent import UserAgent
 from .auth import CSRF_COOKIE, SESSION_COOKIE, SESSION_DAYS, TOKEN_TTL_DAYS, Auth
@@ -36,6 +36,7 @@ from .market import MERCHANT_KEY, Market
 from .mcp_bridge import MarketBackend
 from .mcp_server import build_server, sync_skills
 from .openai_api import build_router as build_openai_router
+from .reputation_service import Reputation
 from .sandbox_runner import PYTHON_TEMPLATE, check_code, run_python_agent
 from .store import SCHEMA
 
@@ -129,6 +130,13 @@ class ChatMsgIn(BaseModel):
     text: str
 
 
+class ReviewIn(BaseModel):
+    invocation_id: str
+    score: StrictInt | None = None
+    reason: str | None = None
+    agent_output: str | None = None  # an AI reviewer's raw answer: only a score and a reason are read from it
+
+
 class McpDispatch:
     """Route ``/mcp`` (exact path) to the MCP Streamable HTTP app; everything else to FastAPI."""
 
@@ -159,6 +167,8 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     rt = HspRuntime("agent-market", data, public, guard=guard.client("agent-market"), gateway_url=gateway, mode=mode)
     llm = LlmClient()
     market = Market(db, rt, llm, data / "media", public)
+    # reviews of paid calls → credit tier → price ceiling per call and payout hold for user-registered providers
+    market.reputation = reputation = Reputation(db)
     auth = Auth(db)
     calls = CallJobs(market, rt, public)
 
@@ -395,6 +405,8 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
             v["code"] = v["code"] if a["kind"] == "python" else None
         v["recent"] = [{"id": i["id"], "status": i["status"], "amount": i["amount"], "created_at": i["created_at"],
                         "duration_ms": i["duration_ms"], "client": i["client"]} for i in market.invocations(agent_id=agent_id, limit=10)]
+        v["credit"] = reputation.credit_view(a["provider_id"])
+        v["reviews"] = reputation.list(agent_id=agent_id, limit=10)
         return v
 
     @app.post("/api/v1/agents/{agent_id}/quote")
@@ -588,6 +600,42 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     @app.post("/api/v1/settlements/run")
     async def settle(user: dict = Depends(admin)) -> list:
         return await market.run_settlement()
+
+    # ------------------------------------------------------------ reviews / credit
+    @app.post("/api/v1/me/reviews")
+    async def add_review(body: ReviewIn, user: dict = Depends(actor)) -> JSONResponse:
+        """Review one paid call. Only its payer can, once, and the provider it counts for comes from our record."""
+        user = await ensure_user_wallet(user)
+        inv = market.invocation(body.invocation_id)
+        order = await rt.paywalls[MERCHANT_KEY].refresh(inv["payment_id"]) if inv and inv.get("payment_id") else None
+        status, out = reputation.submit(user, body.invocation_id, order=order, score=body.score, reason=body.reason,
+                                        agent_output=body.agent_output)
+        return JSONResponse(out, status_code=status)
+
+    @app.get("/api/v1/agents/{agent_id}/reviews")
+    async def agent_reviews(agent_id: str) -> dict:
+        a = market.agent(agent_id)
+        return {"credit": reputation.credit_view(a["provider_id"]), "reviews": reputation.list(agent_id=agent_id)}
+
+    @app.get("/api/v1/provider/payouts")
+    async def provider_payouts(user: dict = Depends(current)) -> list:
+        """What the caller's providers may be paid now, what is still held and until when, and what is disputed."""
+        mine = db.query("SELECT id FROM providers WHERE owner_user_id = ?", (user["id"],))
+        return [{**reputation.payout_view(p["id"]), "credit": reputation.credit_view(p["id"])} for p in mine]
+
+    @app.get("/api/v1/admin/reviews/held")
+    async def held_reviews(user: dict = Depends(admin)) -> list:
+        return reputation.list(status="held")
+
+    @app.post("/api/v1/admin/reviews/{review_id}/{action}")
+    async def decide_review(review_id: str, action: str, user: dict = Depends(admin)) -> dict:
+        """The operator records or drops a review that was held for a human look (suspected steering text)."""
+        if action not in ("accept", "drop"):
+            raise HTTPException(400, "action 은 accept 또는 drop 입니다")
+        out = reputation.decide(review_id, action == "accept")
+        if out is None:
+            raise HTTPException(404, "보류 중인 리뷰가 아닙니다")
+        return out
 
     # ------------------------------------------------------------ chat (gemma4 user agent)
     @app.get("/api/v1/chat/sessions")
