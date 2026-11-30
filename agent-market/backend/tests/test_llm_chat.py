@@ -1,0 +1,67 @@
+"""Real gemma4 user agent (OpenAI-compatible API): decides which skill to buy over MCP + MandatePay, pays, answers."""
+import time
+
+import httpx
+import pytest
+from conftest import login
+
+USE_LLM = True
+
+
+def _ollama_ready() -> bool:
+    try:
+        tags = httpx.get("http://localhost:11434/api/tags", timeout=3).json()
+        return any(m["name"] == "gemma4:26b-a4b-it-q4_K_M" for m in tags.get("models", []))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@pytest.mark.llm
+@pytest.mark.skipif(not _ollama_ready(), reason="Ollama gemma4 not available")
+def test_gemma4_agent_buys_skills(stack):
+    c = login(stack["market"].url)
+    sys_info = c.get("/api/v1/system").json()
+    assert sys_info["llm"]["model"].startswith("gemma4")
+    s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.50"}).json()
+    run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages",
+                 json={"text": "'오늘 결제는 에이전트가 처리합니다' 를 일본어로 번역해줘"}).json()
+    end = time.time() + 300
+    r = {}
+    while time.time() < end:
+        r = c.get(f"/api/v1/chat/runs/{run['run_id']}").json()
+        if r["status"] == "done":
+            break
+        time.sleep(1)
+    events = r["events"]
+    assert r["mode"].startswith("gemma4"), r.get("mode")
+    calls = [e for e in events if e["type"] == "tool_result"]
+    assert calls and calls[0]["agent_id"] in ("translator", "translator-lite") and calls[0]["status"] == "succeeded", calls
+    llm_steps = [e for e in events if e["type"] == "llm"]
+    assert llm_steps and llm_steps[0]["api"] == "openai-chat-completions"                  # LLM over the OpenAI API
+    answer = next(e for e in events if e["type"] == "assistant")["content"]
+    assert answer and any("぀" <= ch <= "ヿ" or "一" <= ch <= "鿿" for ch in answer), answer
+    spend = next(e for e in events if e["type"] == "spend")
+    assert float(spend["total"]) > 0
+
+
+@pytest.mark.llm
+@pytest.mark.skipif(not _ollama_ready(), reason="Ollama gemma4 not available")
+def test_gemma4_reads_the_built_in_guard_without_paying(stack):
+    """The guard is built into the agent: gemma4 reads it with the free read-only tool and buys nothing."""
+    c = login(stack["market"].url)
+    s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.40"}).json()
+    run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages",
+                 json={"text": "내 결제 건당 한도와 이번 대화의 남은 예산을 지출 가드에서 확인해서 알려줘"}).json()
+    end, r = time.time() + 300, {}
+    while time.time() < end:
+        r = c.get(f"/api/v1/chat/runs/{run['run_id']}").json()
+        if r["status"] == "done":
+            break
+        time.sleep(1)
+    events = r["events"]
+    used = [tc["name"] for e in events if e["type"] == "llm" for tc in e.get("tool_calls") or []]
+    assert "spend_guard_status" in used, used
+    assert not any(e["type"] == "tool_call" for e in events)                         # no paid skill bought
+    answer = next(e for e in events if e["type"] == "assistant")["content"]
+    assert "1.00" in answer or "1달러" in answer or "$1" in answer, answer
+    assert "0.40" in answer or "0.4" in answer, answer

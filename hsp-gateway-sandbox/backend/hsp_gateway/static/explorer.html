@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HSP Gateway Sandbox</title>
+<style>
+:root{--bg:#f5f7fb;--card:#fff;--line:#e4e8f1;--tx:#111827;--mut:#6b7280;--acc:#3b5bdb;--ok:#16a34a;--warn:#d97706;--bad:#dc2626}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR","Segoe UI",sans-serif;background:var(--bg);color:var(--tx);font-size:13px}
+header{background:#0f172a;color:#fff;padding:14px 24px;display:flex;align-items:center;gap:14px}
+header b{font-size:16px}
+header .badge{font-size:11px;border:1px solid #334155;border-radius:999px;padding:2px 8px;color:#cbd5e1}
+main{max-width:1200px;margin:0 auto;padding:20px 16px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.kpi .l{color:var(--mut);font-size:12px}.kpi .v{font-size:20px;font-weight:700;margin-top:4px}
+nav{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+nav button{border:1px solid var(--line);background:#fff;border-radius:999px;padding:6px 14px;cursor:pointer;font-size:13px}
+nav button.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:auto}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{background:#f9fafb;color:var(--mut);font-weight:600;font-size:12px}
+code{font-family:ui-monospace,Menlo,monospace;font-size:12px}
+.st{font-size:11px;border-radius:999px;padding:2px 8px;border:1px solid var(--line)}
+.st.payment-finalized,.st.included,.st.delivered{color:var(--ok);border-color:#bbf7d0;background:#f0fdf4}
+.st.payment-included,.st.payment-safe{color:#2563eb;border-color:#bfdbfe;background:#eff6ff}
+.st.payment-failed,.st.failed{color:var(--bad);border-color:#fecaca;background:#fef2f2}
+.st.payment-processing,.st.pending,.st.payment-submitted,.st.payment-verified{color:var(--warn);border-color:#fde68a;background:#fffbeb}
+a{color:var(--acc)}
+.mut{color:var(--mut)}
+</style>
+</head>
+<body>
+<header><b>HSP Gateway</b><span class="badge">Sandbox · Merchant API v2.3.0 호환</span><span class="badge" id="head">block #-</span><span class="badge" id="chain">체인 -</span></header>
+<main>
+  <div class="kpis" id="kpis"></div>
+  <nav id="tabs"></nav>
+  <div class="card" id="view"></div>
+  <p class="mut" id="note">이 페이지는 로컬 샌드박스 게이트웨이의 흐름·결제·체인·웹훅을 보여줍니다. 2초마다 갱신됩니다.</p>
+</main>
+<script>
+const TABS = [["payments","결제"],["flows","주문(Cart Mandate)"],["txs","체인 트랜잭션"],["blocks","블록"],["webhooks","웹훅"],["merchants","가맹점"]];
+let tab = "payments";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+const short = (s, n=10) => s ? `<code title="${esc(s)}">${esc(String(s).slice(0,n))}…</code>` : "-";
+const t = (s) => s ? new Date(s).toLocaleTimeString() : "-";
+const txl = (h, url, n=10) => url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${short(h, n)}</a>` : short(h, n);
+$("tabs").innerHTML = TABS.map(([k,l]) => `<button data-k="${k}">${l}</button>`).join("");
+document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => { tab = b.dataset.k; refresh(); });
+async function j(u){ const r = await fetch(u); return r.json(); }
+async function refresh(){
+  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.k === tab));
+  const s = await j("/sandbox/stats");
+  $("head").textContent = "block #" + s.head;
+  const c = s.chain || {};
+  $("chain").textContent = c.onchain ? `${c.label} · 실거래 · relayer ${String(c.relayer).slice(0, 10)}…` : "시뮬레이션 체인";
+  $("chain").title = c.onchain ? `RPC ${c.rpc_url} · safe #${c.safe_head ?? "-"} · finalized #${c.finalized_head ?? "-"}${c.rpc_error ? " · RPC 오류: " + c.rpc_error : ""}` : "";
+  $("note").textContent = c.onchain
+    ? `HashKey Chain 테스트넷(chain id ${c.chain_id})에서 실제로 실행한 결제·환불·정산입니다. tx 해시를 누르면 블록 탐색기가 열립니다. 블록 탭에는 이 게이트웨이의 tx가 들어간 블록만 보입니다.`
+    : "이 페이지는 로컬 샌드박스 게이트웨이의 흐름·결제·시뮬레이션 체인·웹훅을 보여줍니다. 2초마다 갱신됩니다.";
+  $("kpis").innerHTML = [["가맹점",s.merchants],["주문",s.flows],["결제",s.payments],["확정(finalized)",s.payments_finalized],["실패",s.payments_failed],["결제액(USD)","$"+s.volume_usd],["트랜잭션",s.txs],["웹훅 전달",s.webhooks_delivered]]
+    .map(([l,v]) => `<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div></div>`).join("");
+  let html = "";
+  if (tab === "payments") {
+    const rows = await j("/sandbox/payments?limit=100");
+    html = `<table><tr><th>시간</th><th>가맹점</th><th>주문</th><th>금액</th><th>토큰</th><th>지불자</th><th>상태</th><th>tx</th><th>블록</th></tr>` +
+      rows.map(p => `<tr><td>${t(p.created_at)}</td><td>${esc(p.merchant_name)}</td><td><a href="/flow/${p.flow_id}" target="_blank">${esc(p.content_id)}</a></td><td>$${esc(p.pay_amount)}</td><td>${esc(p.token)}</td><td>${short(p.payer_address)}</td><td><span class="st ${p.status}">${esc(p.status)}</span> <span class="mut">${esc(p.status_reason||"")}</span></td><td>${txl(p.tx_signature, p.tx_explorer_url)}</td><td>${p.block_number ?? "-"}</td></tr>`).join("") + `</table>`;
+  } else if (tab === "flows") {
+    const rows = await j("/sandbox/flows?limit=100");
+    html = `<table><tr><th>생성</th><th>가맹점</th><th>cart_mandate_id</th><th>항목</th><th>금액</th><th>유형</th><th>상태</th><th>만료</th></tr>` +
+      rows.map(f => `<tr><td>${t(f.created_at)}</td><td>${esc(f.merchant_name)}</td><td><a href="/flow/${f.flow_id}" target="_blank">${esc(f.cart_mandate_id)}</a></td><td>${esc((f.items||[]).join(", ").slice(0,40))}</td><td>$${esc(f.amount)}</td><td>${esc(f.kind)}</td><td><span class="st ${f.status}">${esc(f.status)}</span></td><td>${f.expired?'<span class="st failed">만료</span>':t(f.cart_expiry)}</td></tr>`).join("") + `</table>`;
+  } else if (tab === "txs") {
+    const rows = await j("/sandbox/chain/txs?limit=100");
+    html = `<table><tr><th>시간</th><th>종류</th><th>hash</th><th>from</th><th>to</th><th>금액</th><th>상태</th><th>블록</th><th>메모</th></tr>` +
+      rows.map(x => `<tr><td>${t(x.created_at)}</td><td>${esc(x.kind)}</td><td>${txl(x.hash, x.explorer_url, 14)}</td><td>${short(x.from_addr)}</td><td>${short(x.to_addr)}</td><td>${esc(x.value)} ${esc(x.coin)}</td><td><span class="st ${x.status}">${esc(x.status)}</span> <span class="mut">${esc(x.fail_reason||"")}</span></td><td>${x.block_number ?? "-"} ${x.confirmations?`<span class="mut">(${x.confirmations} conf)</span>`:""}</td><td class="mut">${esc(x.memo||"")}</td></tr>`).join("") + `</table>`;
+  } else if (tab === "blocks") {
+    const rows = await j("/sandbox/chain/blocks?limit=50");
+    html = `<table><tr><th>번호</th><th>hash</th><th>시간</th><th>tx 수</th></tr>` + rows.map(b => `<tr><td>#${b.number}</td><td>${short(b.hash,18)}</td><td>${t(b.timestamp)}</td><td>${b.tx_count}</td></tr>`).join("") + `</table>`;
+  } else if (tab === "webhooks") {
+    const rows = await j("/sandbox/webhooks?limit=100");
+    html = `<table><tr><th>생성</th><th>가맹점</th><th>이벤트</th><th>URL</th><th>시도</th><th>상태</th><th>HTTP</th></tr>` +
+      rows.map(w => `<tr><td>${t(w.created_at)}</td><td>${esc(w.merchant_name)}</td><td>${esc(w.payload.status)} · ${esc(w.payload.cart_mandate_id)}</td><td class="mut">${esc(w.url)}</td><td>${w.attempts}</td><td><span class="st ${w.status}">${esc(w.status)}</span></td><td>${w.last_status_code ?? "-"}</td></tr>`).join("") + `</table>`;
+  } else {
+    const rows = await j("/sandbox/merchants");
+    html = `<table><tr><th>가맹점</th><th>app_key</th><th>수신 주소(pay_to)</th><th>웹훅</th><th>등록</th></tr>` +
+      rows.map(m => `<tr><td>${esc(m.merchant_name)}</td><td><code>${esc(m.app_key)}</code></td><td>${(m.pay_to||[]).map(a=>short(a,12)).join(" ")}</td><td class="mut">${esc(m.webhook_url||"-")}</td><td>${t(m.created_at)}</td></tr>`).join("") + `</table>`;
+  }
+  $("view").innerHTML = html;
+}
+refresh(); setInterval(refresh, 2000);
+</script>
+</body>
+</html>

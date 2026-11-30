@@ -1,0 +1,16 @@
+[project]
+name = "hsp-gateway-sandbox"
+version = "1.0.0"
+description = "Spec-faithful local HSP (HashKey Merchant) gateway: merchant API, payment-mandate API, checkout, simulated chain, webhooks"
+requires-python = ">=3.11"
+dependencies = ["hspkit", "fastapi>=0.115", "uvicorn[standard]>=0.30", "httpx[socks]>=0.27"]  # socks: HSP_PROXY_URL=socks5h://…
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["hsp_gateway*"]
+
+[tool.setuptools.package-data]
+hsp_gateway = ["static/*"]

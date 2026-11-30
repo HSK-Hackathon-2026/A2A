@@ -1,0 +1,512 @@
+"""Agent Market core: registry, price lists, x402/HSP paid invocation, execution, refunds, settlement."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import re
+import time
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from fastapi import HTTPException
+from hspkit.canonical import fmt_amount, to_decimal
+from hspkit.db import Database, dumps, loads
+from hspkit.guard_client import GuardError, PaymentBlocked
+from hspkit.llm import LlmClient
+from hspkit.runtime import HspRuntime
+from hspkit.util import iso, iso_now, new_id, now, parse_iso
+from hspkit.x402 import request_fingerprint
+
+from . import pricing
+from .agents import BUILTIN_AGENTS, PROVIDERS, AgentContext
+from .agents.builtin import AgentInputError, offline_mode
+from .http_agent import HttpAgentError, call_http_agent, validate_endpoint
+from .sandbox_runner import check_code, run_python_agent
+
+log = logging.getLogger("agent_market")
+
+MERCHANT_KEY = "market"
+MAX_INPUT_BYTES = 64_000
+DEFAULT_FEE_RATE = "0.10"
+
+
+class AgentRunError(RuntimeError):
+    pass
+
+
+def slugify(name: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return s or "agent"
+
+
+class Market:
+    def __init__(self, db: Database, rt: HspRuntime, llm: LlmClient, media_dir: Path, public_url: str):
+        self.db = db
+        self.rt = rt
+        self.llm = llm
+        self.media_dir = media_dir
+        self.public_url = public_url.rstrip("/")
+        self.handlers = {a["id"]: a["handler"] for a in BUILTIN_AGENTS}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._settle_lock = asyncio.Lock()  # manual (admin) and automatic runs never settle the same entries twice
+        if "mode" not in {c["name"] for c in db.query("PRAGMA table_info(settlements)")}:
+            db.execute("ALTER TABLE settlements ADD COLUMN mode TEXT")  # auto | manual
+
+    # ================================================================ providers
+    def provider(self, pid: str) -> dict[str, Any] | None:
+        return self.db.one("SELECT * FROM providers WHERE id = ?", (pid,))
+
+    def providers(self) -> list[dict[str, Any]]:
+        return self.db.query("SELECT * FROM providers ORDER BY created_at")
+
+    async def ensure_provider(self, pid: str, name: str, *, description: str = "", owner_user_id: str | None = None,
+                              payout_address: str | None = None) -> dict[str, Any]:
+        p = self.provider(pid)
+        if p:
+            return p
+        if not payout_address:
+            w = await self.rt.agent_wallet(f"provider:{pid}", f"{name} 정산 지갑", kind="treasury")
+            payout_address = w["address"]
+        self.db.insert("providers", {"id": pid, "name": name, "owner_user_id": owner_user_id,
+                                     "payout_address": payout_address, "description": description,
+                                     "created_at": iso_now()})
+        await self.sync_treasury_policy()
+        return self.provider(pid)  # type: ignore[return-value]
+
+    async def sync_treasury_policy(self) -> None:
+        """Settlement payouts may only go to registered provider payout addresses."""
+        if not self.rt.guard or MERCHANT_KEY not in self.rt.treasuries:
+            return
+        addrs = sorted({p["payout_address"].lower() for p in self.providers()})
+        try:
+            await self.rt.guard.set_policy(self.rt.treasuries[MERCHANT_KEY]["id"], {"allowed_recipients": addrs})
+        except GuardError as e:
+            log.warning("treasury policy sync failed: %s", e)
+
+    # ================================================================ agents
+    async def seed(self) -> None:
+        for p in PROVIDERS:
+            await self.ensure_provider(p["id"], p["name"], description=p["description"])
+        for a in BUILTIN_AGENTS:
+            row = {k: v for k, v in a.items() if k != "handler"}
+            existing = self.db.one("SELECT id FROM agents WHERE id = ?", (a["id"],))
+            values = {
+                "name": row["name"], "provider_id": row["provider_id"], "kind": "builtin", "category": row["category"],
+                "tags": dumps(row["tags"]), "summary": row["summary"], "description": row["description"],
+                "pricing": dumps(pricing.validate_pricing(row["pricing"])), "fee_rate": DEFAULT_FEE_RATE,
+                "input_schema": dumps(row["input_schema"]), "sample_input": dumps(row["sample_input"]),
+                "icon": row["icon"], "featured": row.get("featured", 0), "status": "active", "updated_at": iso_now(),
+            }
+            if existing:
+                self.db.update("agents", "id", a["id"], values)
+            else:
+                self.db.insert("agents", {"id": a["id"], "created_at": iso_now(), **values})
+
+    def agent_row(self, agent_id: str) -> dict[str, Any] | None:
+        return self.db.one("SELECT * FROM agents WHERE id = ?", (agent_id,))
+
+    def agent(self, agent_id: str) -> dict[str, Any]:
+        a = self.agent_row(agent_id)
+        if not a:
+            raise HTTPException(404, f"에이전트 '{agent_id}' 를 찾을 수 없습니다")
+        return a
+
+    def view(self, a: dict[str, Any], detail: bool = False) -> dict[str, Any]:
+        p = loads(a["pricing"])
+        prov = self.provider(a["provider_id"]) or {}
+        calls = int(a["calls"] or 0)
+        out = {
+            "id": a["id"], "name": a["name"], "kind": a["kind"], "category": a["category"], "icon": a["icon"] or "🤖",
+            "tags": loads(a["tags"], []), "summary": a["summary"], "status": a["status"],
+            "provider": {"id": a["provider_id"], "name": prov.get("name"), "payout_address": prov.get("payout_address")},
+            "pricing": p, "price_summary": pricing.summary(p), "fee_rate": a["fee_rate"],
+            "price_list": pricing.price_list(p, a["fee_rate"]),
+            "stats": {"calls": calls, "successes": int(a["successes"] or 0), "failures": int(a["failures"] or 0),
+                      "success_rate": round(int(a["successes"] or 0) / calls * 100, 1) if calls else None,
+                      "avg_ms": int((a["total_ms"] or 0) / calls) if calls else None,
+                      "revenue_usd": fmt_amount(a["revenue_usd"] or 0)},
+            "featured": bool(a["featured"]), "created_at": a["created_at"], "version": a["version"],
+            "owner_user_id": a["owner_user_id"],
+        }
+        if detail:
+            out.update({"description": a["description"], "input_schema": loads(a["input_schema"], {}),
+                        "sample_input": loads(a["sample_input"], {}), "endpoint": a["endpoint"] if a["kind"] == "http" else None,
+                        "code": a["code"] if a["kind"] == "python" else None, "code_sha256": a["code_sha256"],
+                        "invoke_url": f"{self.public_url}/api/v1/agents/{a['id']}/invoke"})
+        return out
+
+    def list_agents(self, q: str | None = None, category: str | None = None, sort: str = "featured") -> list[dict]:
+        rows = self.db.query("SELECT * FROM agents WHERE status = 'active'")
+        if category:
+            rows = [r for r in rows if r["category"] == category]
+        if q:
+            ql = q.lower()
+            rows = [r for r in rows if ql in (r["name"] + " " + (r["summary"] or "") + " " + (r["tags"] or "") + " "
+                                              + (r["category"] or "") + " " + r["id"]).lower()]
+        key = {"featured": lambda r: (-int(r["featured"] or 0), -int(r["calls"] or 0)),
+               "popular": lambda r: -int(r["calls"] or 0),
+               "new": lambda r: r["created_at"] or "",
+               "price": lambda r: pricing.quote(loads(r["pricing"]), r["fee_rate"], {})["total"]
+               if loads(r["pricing"])["model"] != "per_unit" else loads(r["pricing"])["min"]}.get(sort)
+        if key:
+            rows.sort(key=key, reverse=(sort == "new"))
+        return [self.view(r) for r in rows]
+
+    def categories(self) -> list[dict[str, Any]]:
+        return self.db.query("SELECT category, COUNT(*) AS count FROM agents WHERE status = 'active' GROUP BY category "
+                             "ORDER BY count DESC")
+
+    def validate_input(self, a: dict[str, Any], input_: Any) -> dict[str, Any]:
+        if not isinstance(input_, dict):
+            raise HTTPException(422, "input 은 JSON 객체여야 합니다")
+        if len(dumps(input_).encode()) > MAX_INPUT_BYTES:
+            raise HTTPException(413, "input 이 너무 큽니다 (최대 64KB)")
+        schema = loads(a["input_schema"], {}) or {}
+        missing = [k for k in schema.get("required", []) if input_.get(k) in (None, "")]
+        if missing:
+            raise HTTPException(422, f"필수 입력 누락: {', '.join(missing)}")
+        for k, spec in (schema.get("properties") or {}).items():
+            if k in input_ and spec.get("enum") and input_[k] not in spec["enum"]:
+                raise HTTPException(422, f"{k} 는 {spec['enum']} 중 하나여야 합니다")
+        return input_
+
+    def quote(self, a: dict[str, Any], input_: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return pricing.quote(loads(a["pricing"]), a["fee_rate"], input_)
+        except pricing.PricingError as e:
+            raise HTTPException(422, str(e)) from e
+
+    # ================================================================ registration
+    async def register(self, user: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+        kind = body.get("kind")
+        name = (body.get("name") or "").strip()
+        if kind not in ("python", "http"):
+            raise HTTPException(400, "kind 는 python 또는 http 입니다")
+        if not (2 <= len(name) <= 60):
+            raise HTTPException(400, "이름은 2~60자입니다")
+        try:
+            price = pricing.validate_pricing(body.get("pricing") or {})
+        except (pricing.PricingError, ValueError) as e:
+            raise HTTPException(400, f"가격표 오류: {e}") from e
+        sample = body.get("sample_input") or {}
+        if not isinstance(sample, dict):
+            raise HTTPException(400, "sample_input 은 JSON 객체여야 합니다")
+        aid = slugify(body.get("id") or name)
+        if not re.search(r"[a-z]", aid):
+            aid = "agent-" + hashlib.sha256(name.encode()).hexdigest()[:6]
+        base, n = aid, 1
+        while self.agent_row(aid):
+            n += 1
+            aid = f"{base}-{n}"
+        test: dict[str, Any]
+        code = endpoint = secret = None
+        if kind == "python":
+            code = body.get("code") or ""
+            issues = check_code(code)
+            if issues:
+                raise HTTPException(400, {"message": "코드 정책 위반", "issues": issues})
+            test = await run_python_agent(code, sample)
+            if not test.get("ok"):
+                raise HTTPException(400, {"message": "샘플 입력 테스트 실행 실패", "test": test})
+        else:
+            try:
+                endpoint = validate_endpoint(body.get("endpoint") or "")
+                secret = body.get("endpoint_secret") or None
+                t0 = time.time()
+                out = await call_http_agent(endpoint, secret, agent_id=aid, invocation_id="healthcheck", input_=sample)
+                test = {"ok": True, "result": out, "duration_ms": int((time.time() - t0) * 1000)}
+            except HttpAgentError as e:
+                raise HTTPException(400, {"message": "엔드포인트 헬스체크 실패", "error": str(e)}) from e
+        prov_name = (body.get("provider_name") or user.get("display_name") or user["username"]).strip()
+        pid = "u-" + user["id"].split("_", 1)[-1][-10:]
+        await self.ensure_provider(pid, prov_name if not self.db.one("SELECT 1 FROM providers WHERE name = ? AND id != ?",
+                                                                      (prov_name, pid)) else f"{prov_name} ({user['username']})",
+                                   owner_user_id=user["id"], payout_address=body.get("payout_address") or user.get("wallet_address"),
+                                   description=f"{user['username']} 이(가) 운영하는 공급자")
+        schema = body.get("input_schema") or {"type": "object", "properties": {k: {"type": "string"} for k in sample}}
+        self.db.insert("agents", {
+            "id": aid, "name": name, "provider_id": pid, "owner_user_id": user["id"], "kind": kind,
+            "category": body.get("category") or "기타", "tags": dumps(body.get("tags") or []),
+            "summary": (body.get("summary") or body.get("description") or "")[:140], "description": body.get("description") or "",
+            "pricing": dumps(price), "fee_rate": DEFAULT_FEE_RATE, "input_schema": dumps(schema),
+            "sample_input": dumps(sample), "endpoint": endpoint, "endpoint_secret": secret, "code": code,
+            "code_sha256": hashlib.sha256(code.encode()).hexdigest() if code else None, "status": "active",
+            "icon": body.get("icon") or ("🐍" if kind == "python" else "🔌"), "created_at": iso_now(), "updated_at": iso_now(),
+        })
+        return {"agent": self.view(self.agent(aid), detail=True), "test": test}
+
+    # ================================================================ invocation (x402 / HSP)
+    def invocation(self, inv_id: str) -> dict[str, Any] | None:
+        r = self.db.one("SELECT * FROM invocations WHERE id = ?", (inv_id,))
+        if r:
+            for k in ("input", "quote", "result", "receipt", "refund"):
+                r[k] = loads(r.get(k), None)
+        return r
+
+    async def invoke(self, agent_id: str, input_: Any, payment_id: str | None, *, consumer: str | None = None,
+                     client: str = "api") -> tuple[int, dict[str, Any], dict[str, str]]:
+        a = self.agent(agent_id)
+        if a["status"] != "active":
+            raise HTTPException(409, "비활성화된 에이전트입니다")
+        input_ = self.validate_input(a, input_)
+        resource = f"/api/v1/agents/{agent_id}/invoke"
+        fp = request_fingerprint(agent_id, input_)
+        pw = self.rt.paywalls[MERCHANT_KEY]
+        if payment_id:
+            inv = self.db.one("SELECT * FROM invocations WHERE payment_id = ?", (payment_id,))
+            if not inv or inv["agent_id"] != agent_id:
+                return 402, {"error": "unknown_payment", "message": "알 수 없는 결제 ID 입니다"}, {}
+            order, reason = await pw.verify(payment_id, request_hash=fp, resource=resource)
+            if reason == "payment_request_mismatch":
+                return 409, {"error": "input_mismatch", "message": "결제 시 고정된 입력과 다른 입력입니다",
+                             "invocation_id": inv["id"]}, {}
+            if reason != "paid":
+                body = {"error": reason, "invocation_id": inv["id"],
+                        "hsp_status": order.get("hsp_status") if order else None}
+                if order and reason in ("payment_pending",):
+                    body.update(pw.requirement(order))
+                    body["error"] = reason
+                return 402, body, {}
+            lock = self._locks.setdefault(inv["id"], asyncio.Lock())
+            async with lock:
+                return await self._serve_paid(a, inv["id"], order)
+        q = self.quote(a, input_)
+        inv_id = new_id("inv")
+        fee_pct = fmt_amount(to_decimal(a["fee_rate"]) * 100, 0, 2)
+        order = await pw.create(resource=resource, sku=agent_id, request_hash=fp,
+                                items=[{"label": f"{a['name']} 1회 호출 — {q['detail']}", "amount": q["base"]}],
+                                fees=[{"label": f"플랫폼 수수료 {fee_pct}%", "amount": q["fee"]}],
+                                description=f"{a['name']} pay-per-call", meta={"invocation_id": inv_id, "agent_id": agent_id},
+                                ttl=1800)
+        self.db.insert("invocations", {
+            "id": inv_id, "agent_id": agent_id, "consumer": consumer, "client": client, "input": dumps(input_),
+            "input_hash": fp, "quote": dumps(q), "amount": order["amount"], "payment_id": order["id"],
+            "flow_id": order["flow_id"], "status": "payment_required", "created_at": iso_now(),
+        })
+        body = pw.requirement(order)
+        body.update({"invocation_id": inv_id, "agent": {"id": agent_id, "name": a["name"]}, "quote": q})
+        return 402, body, {"PAYMENT-REQUIRED": pw.requirement_header(order)}
+
+    async def _serve_paid(self, a: dict[str, Any], inv_id: str, order: dict[str, Any]) -> tuple[int, dict, dict]:
+        inv = self.invocation(inv_id)
+        assert inv
+        if inv["status"] == "succeeded":
+            return 200, self._result_body(a, inv), {}
+        if inv["status"] in ("failed", "refunded", "refund_failed"):
+            return 502, {"error": "agent_failed", "message": inv["error"], "invocation_id": inv_id,
+                         "refund": inv["refund"], "receipt": inv["receipt"]}, {}
+        pw = self.rt.paywalls[MERCHANT_KEY]
+        user = self.db.one("SELECT id FROM users WHERE lower(wallet_address) = lower(?)", (order.get("payer") or "",))
+        self.db.update("invocations", "id", inv_id, {"status": "running", "paid_at": inv.get("paid_at") or iso_now(),
+                                                     "user_id": user["id"] if user else None})
+        t0 = time.time()
+        try:
+            result = await self._execute(a, inv_id, inv["input"])
+        except (AgentRunError, AgentInputError, HttpAgentError) as e:
+            return await self._fail(a, inv_id, order, str(e), int((time.time() - t0) * 1000))
+        except Exception as e:  # noqa: BLE001
+            log.exception("agent %s crashed", a["id"])
+            return await self._fail(a, inv_id, order, f"내부 오류: {e}", int((time.time() - t0) * 1000))
+        ms = int((time.time() - t0) * 1000)
+        receipt = pw.receipt(order)
+        q = inv["quote"] or {}
+        self.db.update("invocations", "id", inv_id, {"status": "succeeded", "result": dumps(result), "duration_ms": ms,
+                                                     "receipt": dumps(receipt), "completed_at": iso_now()})
+        self.db.execute("UPDATE agents SET calls = calls + 1, successes = successes + 1, total_ms = total_ms + ?, "
+                        "revenue_usd = ? WHERE id = ?",
+                        (ms, fmt_amount(to_decimal(a["revenue_usd"] or 0) + to_decimal(q.get("base", "0"))), a["id"]))
+        self.db.insert("ledger", {"invocation_id": inv_id, "provider_id": a["provider_id"], "agent_id": a["id"],
+                                  "gross": order["amount"], "fee": q.get("fee", "0"), "net": q.get("base", order["amount"]),
+                                  "status": "unsettled", "created_at": iso_now()})
+        pw.consume(order["id"])
+        return 200, self._result_body(a, self.invocation(inv_id)), {}  # type: ignore[arg-type]
+
+    def _result_body(self, a: dict[str, Any], inv: dict[str, Any]) -> dict[str, Any]:
+        return {"invocation_id": inv["id"], "agent": {"id": a["id"], "name": a["name"]}, "result": inv["result"],
+                "quote": inv["quote"], "duration_ms": inv["duration_ms"], "receipt": inv["receipt"],
+                "status": inv["status"]}
+
+    async def _execute(self, a: dict[str, Any], inv_id: str, input_: dict[str, Any]) -> Any:
+        if a["kind"] == "builtin":
+            handler = self.handlers.get(a["id"])
+            if not handler:
+                raise AgentRunError("핸들러가 없습니다")
+            ctx = AgentContext(llm=self.llm, media_dir=self.media_dir, public_url=self.public_url,
+                               invocation_id=inv_id, offline_search=offline_mode())
+            return await handler(input_, ctx)
+        if a["kind"] == "python":
+            r = await run_python_agent(a["code"], input_)
+            if not r.get("ok"):
+                raise AgentRunError(r.get("error") or "실행 실패")
+            return r["result"]
+        if a["kind"] == "http":
+            return await call_http_agent(a["endpoint"], a["endpoint_secret"], agent_id=a["id"], invocation_id=inv_id,
+                                         input_=input_)
+        raise AgentRunError(f"unknown agent kind {a['kind']}")
+
+    async def _fail(self, a: dict[str, Any], inv_id: str, order: dict[str, Any], error: str,
+                    ms: int) -> tuple[int, dict, dict]:
+        pw = self.rt.paywalls[MERCHANT_KEY]
+        self.db.update("invocations", "id", inv_id, {"status": "failed", "error": error, "duration_ms": ms,
+                                                     "receipt": dumps(pw.receipt(order)), "completed_at": iso_now()})
+        self.db.execute("UPDATE agents SET calls = calls + 1, failures = failures + 1, total_ms = total_ms + ? WHERE id = ?",
+                        (ms, a["id"]))
+        refund: dict[str, Any]
+        status = "refunded"
+        try:
+            r = await self.rt.refund(MERCHANT_KEY, order, memo=f"에이전트 실패 자동 환불 {inv_id}")
+            refund = {"status": r.get("execution_status"), "tx_hash": r.get("tx_hash"), "amount": order["amount"],
+                      "decision_id": r.get("decision_id")}
+        except (GuardError, ValueError) as e:
+            refund = {"status": "failed", "error": str(e)}
+            status = "refund_failed"
+        self.db.update("invocations", "id", inv_id, {"status": status, "refund": dumps(refund)})
+        pw.consume(order["id"])
+        return 502, {"error": "agent_failed", "message": error, "invocation_id": inv_id, "refund": refund,
+                     "receipt": pw.receipt(order)}, {}
+
+    # ================================================================ history, ledger, settlement
+    def invocations(self, *, user_id: str | None = None, agent_id: str | None = None, limit: int = 50) -> list[dict]:
+        sql, args = "SELECT * FROM invocations WHERE status NOT IN ('payment_required', 'expired')", []
+        if user_id:
+            sql += " AND user_id = ?"
+            args.append(user_id)
+        if agent_id:
+            sql += " AND agent_id = ?"
+            args.append(agent_id)
+        rows = self.db.query(sql + " ORDER BY created_at DESC LIMIT ?", [*args, limit])
+        out = []
+        for r in rows:
+            for k in ("input", "quote", "result", "receipt", "refund"):
+                r[k] = loads(r.get(k), None)
+            a = self.agent_row(r["agent_id"])
+            r["agent_name"] = a["name"] if a else r["agent_id"]
+            r["agent_icon"] = a["icon"] if a else "🤖"
+            out.append(r)
+        return out
+
+    def ledger_summary(self, provider_id: str | None = None) -> dict[str, Any]:
+        sql, args = "SELECT * FROM ledger", []
+        if provider_id:
+            sql += " WHERE provider_id = ?"
+            args.append(provider_id)
+        rows = self.db.query(sql, args)
+        per: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            p = per.setdefault(r["provider_id"], {"provider_id": r["provider_id"], "calls": 0, "gross": Decimal(0),
+                                                  "fees": Decimal(0), "net": Decimal(0), "unsettled": Decimal(0),
+                                                  "settled": Decimal(0)})
+            p["calls"] += 1
+            p["gross"] += to_decimal(r["gross"])
+            p["fees"] += to_decimal(r["fee"])
+            p["net"] += to_decimal(r["net"])
+            p["unsettled" if r["status"] == "unsettled" else "settled"] += to_decimal(r["net"])
+        out = []
+        for p in per.values():
+            prov = self.provider(p["provider_id"]) or {}
+            out.append({**{k: fmt_amount(v) if isinstance(v, Decimal) else v for k, v in p.items()},
+                        "provider_name": prov.get("name"), "payout_address": prov.get("payout_address")})
+        totals = {"calls": sum(p["calls"] for p in per.values()),
+                  "gross": fmt_amount(sum((p["gross"] for p in per.values()), start=Decimal(0))),
+                  "fees": fmt_amount(sum((p["fees"] for p in per.values()), start=Decimal(0))),
+                  "unsettled": fmt_amount(sum((p["unsettled"] for p in per.values()), start=Decimal(0)))}
+        return {"providers": sorted(out, key=lambda x: x["provider_name"] or ""), "totals": totals,
+                "settlements": self.db.query("SELECT s.*, p.name AS provider_name FROM settlements s LEFT JOIN providers p "
+                                             "ON p.id = s.provider_id ORDER BY s.created_at DESC LIMIT 50")}
+
+    async def sweep_unredeemed(self, older_than_sec: int = 900) -> list[dict[str, Any]]:
+        """Refund payments that settled but whose result was never collected (e.g. a human approved after the
+        client gave up), and expire challenges that were never paid. Runs periodically from the app."""
+        pw = self.rt.paywalls[MERCHANT_KEY]
+        cutoff = iso(now() - timedelta(seconds=older_than_sec))
+        out: list[dict[str, Any]] = []
+        rows = self.db.query("SELECT * FROM invocations WHERE status = 'payment_required' AND created_at <= ? "
+                             "ORDER BY created_at LIMIT 50", (cutoff,))
+        for inv in rows:
+            order = await pw.refresh(inv["payment_id"])
+            if not order:
+                continue
+            if order["status"] == "paid" and not order.get("consumed"):
+                try:
+                    r = await self.rt.refund(MERCHANT_KEY, order, memo=f"결과 미수령 자동 환불 {inv['id']}")
+                    refund = {"status": r.get("execution_status"), "tx_hash": r.get("tx_hash"), "amount": order["amount"],
+                              "decision_id": r.get("decision_id"), "reason": "unredeemed"}
+                    status = "refunded"
+                except (GuardError, ValueError) as e:
+                    refund = {"status": "failed", "error": str(e), "reason": "unredeemed"}
+                    status = "refund_failed"
+                pw.consume(order["id"])
+                self.db.update("invocations", "id", inv["id"], {
+                    "status": status, "refund": dumps(refund), "error": "결제 후 결과를 받아가지 않아 자동 환불",
+                    "receipt": dumps(pw.receipt(order)), "completed_at": iso_now()})
+                out.append({"invocation_id": inv["id"], "refund": refund})
+            elif order["status"] == "failed" or (
+                    order["status"] != "paid" and (parse_iso(order.get("cart_expiry")) or now()) < now()):
+                self.db.update("invocations", "id", inv["id"], {"status": "expired", "completed_at": iso_now()})
+        return out
+
+    async def run_settlement(self, *, mode: str = "manual", min_usd: str | Decimal | None = None,
+                             max_age_sec: int | None = None) -> list[dict[str, Any]]:
+        """Pay each provider's unsettled net from the treasury to its payout address (guard-checked transfer).
+
+        ``mode="manual"`` (operator) settles every provider owed at least $0.01. ``mode="auto"`` (background loop)
+        settles a provider only when it is owed at least ``min_usd``, or when its oldest unsettled entry is older
+        than ``max_age_sec`` (a periodic payout), so tiny balances are not paid out one by one.
+        """
+        async with self._settle_lock:
+            return await self._run_settlement(mode, min_usd, max_age_sec)
+
+    async def _run_settlement(self, mode: str, min_usd: str | Decimal | None,
+                              max_age_sec: int | None) -> list[dict[str, Any]]:
+        assert self.rt.guard
+        treasury = self.rt.treasuries[MERCHANT_KEY]
+        threshold = to_decimal(min_usd) if min_usd is not None else None
+        cutoff = iso(now() - timedelta(seconds=max_age_sec)) if max_age_sec else None
+        results = []
+        rows = self.db.query("SELECT provider_id, COUNT(*) AS n, MIN(created_at) AS oldest FROM ledger "
+                             "WHERE status = 'unsettled' GROUP BY provider_id")
+        for r in rows:
+            entries = self.db.query("SELECT id, net FROM ledger WHERE provider_id = ? AND status = 'unsettled'",
+                                    (r["provider_id"],))
+            amount = sum((to_decimal(e["net"]) for e in entries), start=Decimal(0))
+            prov = self.provider(r["provider_id"])
+            if not prov or amount < Decimal("0.01"):
+                continue
+            if mode == "auto":
+                due_amount = threshold is not None and amount >= threshold
+                due_age = cutoff is not None and bool(r["oldest"]) and r["oldest"] <= cutoff
+                if not (due_amount or due_age):
+                    continue
+            sid = new_id("stl")
+            rec = {"id": sid, "provider_id": prov["id"], "amount": fmt_amount(amount), "entries": len(entries),
+                   "created_at": iso_now(), "mode": mode}
+            try:
+                d = await self.rt.guard.transfer(treasury["id"], prov["payout_address"], fmt_amount(amount),
+                                                 purpose="settlement", reference={"batch_id": sid},
+                                                 memo=f"정산 {prov['name']}")
+                ok = d.get("execution_status") == "executed"
+                rec.update({"status": "executed" if ok else d.get("execution_status"), "tx_hash": d.get("tx_hash"),
+                            "decision_id": d.get("decision_id")})
+                if ok:
+                    ids = [e["id"] for e in entries]
+                    self.db.execute(f"UPDATE ledger SET status = 'settled', settlement_id = ? WHERE id IN "
+                                    f"({','.join('?' * len(ids))})", [sid, *ids])
+            except PaymentBlocked as e:
+                rec.update({"status": "blocked", "error": e.decision.get("summary"), "decision_id": e.decision.get("decision_id")})
+            except GuardError as e:
+                rec.update({"status": "failed", "error": str(e)})
+            self.db.insert("settlements", rec)
+            results.append({**rec, "provider_name": prov["name"]})
+        return results
+
+    def stats(self) -> dict[str, Any]:
+        q = self.db.scalar
+        paid = self.db.query("SELECT amount FROM invocations WHERE status IN ('succeeded','failed','refunded')")
+        return {"agents": q("SELECT COUNT(*) FROM agents WHERE status = 'active'"),
+                "providers": q("SELECT COUNT(*) FROM providers"),
+                "paid_calls": len(paid), "volume_usd": fmt_amount(sum((to_decimal(p["amount"]) for p in paid), start=Decimal(0))),
+                "refunds": q("SELECT COUNT(*) FROM invocations WHERE status = 'refunded'"),
+                "users": q("SELECT COUNT(*) FROM users")}

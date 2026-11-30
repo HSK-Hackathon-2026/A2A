@@ -1,0 +1,679 @@
+"""Agent Market HTTP API."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shlex
+import sys
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from hspkit.canonical import fmt_amount, to_decimal
+from hspkit.db import Database
+from hspkit.guard_client import GuardError
+from hspkit.llm import LlmClient
+from hspkit.runtime import HspRuntime, MerchantSpec
+from hspkit.util import env_int, iso_now
+from hspkit.web import mount_spa
+from pydantic import BaseModel
+
+from .agent import UserAgent
+from .auth import CSRF_COOKIE, SESSION_COOKIE, SESSION_DAYS, TOKEN_TTL_DAYS, Auth
+from .calls import CallJobs
+from .chat import ChatService
+from .guard import RULES, EmbeddedGuard
+from .guard_routes import build_router as build_guard_router
+from .http_agent import verify_market_signature
+from .market import MERCHANT_KEY, Market
+from .mcp_bridge import MarketBackend
+from .mcp_server import build_server, sync_skills
+from .openai_api import build_router as build_openai_router
+from .sandbox_runner import PYTHON_TEMPLATE, check_code, run_python_agent
+from .store import SCHEMA
+
+log = logging.getLogger("agent_market")
+ROOT = Path(__file__).resolve().parents[2]
+EXAMPLES = ROOT / "examples" / "agents"
+SPEC_PATH = ROOT.parent / "docs" / "standards" / "MandatePay-v0.1.md"
+EXAMPLE_HTTP_SECRET = "demo-endpoint-secret"
+
+USER_POLICY = {"max_per_tx_usd": "1.00", "daily_limit_usd": "10.00", "require_approval_over_usd": "0.08",
+               "allowed_merchants": ["Agent Market"], "max_cart_ttl_sec": 3600, "velocity_max_tx": 20}
+
+
+class SignupIn(BaseModel):
+    username: str
+    password: str
+    display_name: str | None = None
+
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+class InvokeIn(BaseModel):
+    input: dict[str, Any] = {}
+    consumer: str | None = None
+    client: str | None = None
+
+
+class QuoteIn(BaseModel):
+    input: dict[str, Any] = {}
+
+
+class CallIn(BaseModel):
+    agent_id: str
+    input: dict[str, Any] = {}
+    max_price_usd: str | None = None
+    scope_id: str | None = None
+    client: str = "web"
+    wait: bool = False
+
+
+class AgentIn(BaseModel):
+    kind: str
+    name: str
+    id: str | None = None
+    summary: str | None = None
+    description: str | None = None
+    category: str | None = None
+    tags: list[str] = []
+    icon: str | None = None
+    pricing: dict[str, Any]
+    input_schema: dict[str, Any] | None = None
+    sample_input: dict[str, Any] = {}
+    code: str | None = None
+    endpoint: str | None = None
+    endpoint_secret: str | None = None
+    provider_name: str | None = None
+    payout_address: str | None = None
+
+
+class CodeTestIn(BaseModel):
+    code: str
+    input: dict[str, Any] = {}
+
+
+class AgentPatch(BaseModel):
+    status: str | None = None
+    pricing: dict[str, Any] | None = None
+    summary: str | None = None
+
+
+class InstallIn(BaseModel):
+    agent_id: str
+    max_price_usd: str | None = None
+
+
+class TokenIn(BaseModel):
+    label: str = "MCP"
+    scopes: list[str] = ["read", "pay"]
+    ttl_days: int = TOKEN_TTL_DAYS
+
+
+class ChatSessionIn(BaseModel):
+    title: str | None = None
+    budget_usd: str = "1.00"
+
+
+class ChatMsgIn(BaseModel):
+    text: str
+
+
+class McpDispatch:
+    """Route ``/mcp`` (exact path) to the MCP Streamable HTTP app; everything else to FastAPI."""
+
+    def __init__(self, app: Any, mcp_app: Any):
+        self.app = app
+        self.mcp_app = mcp_app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and scope.get("path", "").rstrip("/") == "/mcp":
+            scope = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
+            await self.mcp_app(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+def create_app(data_dir: str | Path | None = None, public_url: str | None = None,
+               gateway_url: str | None = None) -> FastAPI:
+    port = env_int("PORT", 4100)
+    data = Path(data_dir or os.environ.get("DATA_DIR") or ROOT / "data")
+    data.mkdir(parents=True, exist_ok=True)
+    public = (public_url or os.environ.get("PUBLIC_URL") or f"http://localhost:{port}").rstrip("/")
+    gateway = (gateway_url or os.environ.get("HSP_GATEWAY_URL") or "http://localhost:4000").rstrip("/")
+    mode = os.environ.get("HSP_MODE", "sandbox")
+    db = Database(data / "market.db", SCHEMA)
+    # Spend Guard built into the conversational agent: key custody + policy check before every signature,
+    # human approvals and the decision log, running in this process (no separate service).
+    guard = EmbeddedGuard(data / "guard", gateway, mode)
+    rt = HspRuntime("agent-market", data, public, guard=guard.client("agent-market"), gateway_url=gateway, mode=mode)
+    llm = LlmClient()
+    market = Market(db, rt, llm, data / "media", public)
+    auth = Auth(db)
+    calls = CallJobs(market, rt, public)
+
+    async def ensure_user_wallet(u: dict[str, Any]) -> dict[str, Any]:
+        if u.get("wallet_id") and guard.guard.wallet_row(u["wallet_id"]):
+            return u
+        w = await rt.agent_wallet(f"user:{u['id']}", f"{u['username']} 사용자 에이전트 지갑", kind="agent",
+                                  policy=USER_POLICY, fund={"USDC": "20"}, owner=u["username"])
+        db.update("users", "id", u["id"], {"wallet_id": w["id"], "wallet_address": w["address"]})
+        return auth.user(u["id"])  # type: ignore[return-value]
+
+    # MandatePay: MCP server (protocol binding) + gemma4 user agent (MCP client) + OpenAI-compatible API (API binding)
+    backend = MarketBackend(db=db, market=market, calls=calls, rt=rt, auth=auth, self_url=public, public_url=public,
+                            ensure_wallet=ensure_user_wallet)
+    mcp_server = build_server(backend)
+    mcp_app = mcp_server.streamable_http_app(streamable_http_path="/mcp")
+    agent_runtime = UserAgent(llm, rt, f"{public}/mcp")
+    chat = ChatService(db, rt, agent_runtime)
+
+    async def seed_demo() -> None:
+        for username, pw, name, role in (("demo", "demo1234", "데모 사용자", "user"),
+                                         ("provider", "provider1234", "Community Dev", "provider"),
+                                         ("admin", "admin1234", "운영자", "admin")):
+            u = auth.by_username(username) or auth.create_user(username, pw, name, role)
+            await ensure_user_wallet(auth.user(u["id"]))  # type: ignore[arg-type]
+        prov = auth.user(auth.by_username("provider")["id"])  # type: ignore[index]
+        assert prov
+        if not db.one("SELECT 1 FROM agents WHERE id = 'word-stats'"):
+            try:
+                await market.register(prov, {
+                    "kind": "python", "id": "word-stats", "name": "단어 통계 (Python 업로드)", "category": "데이터",
+                    "summary": "텍스트의 글자·단어 수와 상위 단어를 계산합니다. 사용자가 업로드한 Python 에이전트 예시.",
+                    "description": "Python 코드로 업로드된 에이전트입니다. 마켓의 격리 샌드박스(네트워크 차단, 표준 라이브러리 일부만 허용)에서 실행됩니다.",
+                    "tags": ["python", "텍스트", "통계"], "pricing": {"model": "per_call", "price": "0.005"},
+                    "sample_input": {"text": "에이전트가 에이전트에게 결제합니다. 결제는 HSP 로 정산됩니다."},
+                    "input_schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}},
+                    "code": (EXAMPLES / "word_stats.py").read_text(encoding="utf-8"), "provider_name": "Community Dev"})
+            except HTTPException as e:
+                log.warning("seed python agent failed: %s", e.detail)
+        if not db.one("SELECT 1 FROM agents WHERE id = 'unit-converter'"):
+            try:
+                await market.register(prov, {
+                    "kind": "http", "id": "unit-converter", "name": "단위 변환 (API 등록)", "category": "유틸리티",
+                    "summary": "길이·무게·온도 단위를 변환합니다. 외부 HTTP 엔드포인트로 등록된 에이전트 예시.",
+                    "description": "공급자가 직접 운영하는 HTTP API 를 마켓에 등록한 예시입니다. 마켓은 결제 확인 후 HMAC 서명 헤더와 함께 엔드포인트를 호출합니다.",
+                    "tags": ["api", "변환"], "pricing": {"model": "per_call", "price": "0.002"},
+                    "sample_input": {"value": 12, "from": "in", "to": "cm"},
+                    "input_schema": {"type": "object", "required": ["value", "from", "to"], "properties": {
+                        "value": {"type": "number"}, "from": {"type": "string"}, "to": {"type": "string"}}},
+                    "endpoint": f"{public}/examples/agents/unit-convert", "endpoint_secret": EXAMPLE_HTTP_SECRET,
+                    "provider_name": "Community Dev"})
+            except HTTPException as e:
+                log.warning("seed http agent failed: %s", e.detail)
+
+    async def housekeeping() -> None:
+        while True:
+            await asyncio.sleep(30)
+            try:
+                sync_skills(mcp_server, backend)
+                done = await market.sweep_unredeemed()
+                if done:
+                    log.info("refunded %d unredeemed payments", len(done))
+            except Exception:  # noqa: BLE001
+                log.exception("housekeeping failed")
+
+    async def seed_and_sync() -> None:
+        await seed_demo()
+        sync_skills(mcp_server, backend)
+
+    # automatic provider settlement: every SETTLEMENT_INTERVAL_SEC (0 = off) pay providers owed ≥ SETTLEMENT_MIN_USD,
+    # or whose oldest unsettled entry is older than SETTLEMENT_MAX_AGE_SEC. The operator can still run it by hand.
+    auto_settle = {"interval_sec": env_int("SETTLEMENT_INTERVAL_SEC", 600),
+                   "min_usd": os.environ.get("SETTLEMENT_MIN_USD", "1.00"),
+                   "max_age_sec": env_int("SETTLEMENT_MAX_AGE_SEC", 86400), "last_run_at": None, "last_settled": 0}
+
+    async def settlement_loop() -> None:
+        while True:
+            await asyncio.sleep(auto_settle["interval_sec"])
+            try:
+                done = await market.run_settlement(mode="auto", min_usd=auto_settle["min_usd"],
+                                                   max_age_sec=auto_settle["max_age_sec"])
+                auto_settle.update(last_run_at=iso_now(), last_settled=len(done))
+                if done:
+                    log.info("auto settlement: %s", ", ".join(f"{s['provider_name']} ${s['amount']} {s['status']}"
+                                                              for s in done))
+            except Exception:  # noqa: BLE001
+                log.exception("auto settlement failed")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        guard.start()
+        await rt.start([MerchantSpec(MERCHANT_KEY, "Agent Market", prefix="AM", confirmation="payment-included",
+                                     default_ttl=1800)])
+        if rt.mode == "live":
+            # HSP has no merchant directory: the guard trusts our own merchant key and treasury
+            for pw in rt.paywalls.values():
+                c = pw.merchant.cfg
+                guard.guard.add_merchant(c.merchant_name, c.public_key_pem, [c.pay_to])
+            # our gateway as live bridge (HSP_UPSTREAM_URL) keeps serving /sandbox/* on HashKey Chain: relayer for
+            # refunds and settlements, balances. Straight at HashKey's HSP there is none, so treasury transfers stay off.
+            try:
+                async with httpx.AsyncClient(timeout=5) as c:
+                    hz = (await c.get(f"{gateway}/healthz")).json()
+            except (httpx.HTTPError, ValueError):
+                hz = {}
+            guard.guard.helpers = bool(hz.get("upstream"))
+            if guard.guard.helpers and hz.get("chain") == "simulated":
+                log.warning("live bridge runs a simulated chain: refunds and settlements will not reach HashKey Chain")
+        await market.seed()
+        sync_skills(mcp_server, backend)
+        app.state.seed_task = asyncio.create_task(seed_and_sync())
+        app.state.llm_task = asyncio.create_task(llm.available(refresh=True))
+        app.state.housekeeping = asyncio.create_task(housekeeping())
+        app.state.settlement_task = (asyncio.create_task(settlement_loop()) if auto_settle["interval_sec"] > 0
+                                     else None)
+        async with mcp_server.session_manager.run():
+            yield
+        app.state.housekeeping.cancel()
+        if app.state.settlement_task:
+            app.state.settlement_task.cancel()
+        await rt.stop()
+        await guard.stop()
+
+    app = FastAPI(title="Agent Market", version="1.0.0", lifespan=lifespan,
+                  description="Pay-per-call AI agent marketplace on HSP (x402 / AP2 mandates).")
+    app.state.market = market
+    app.state.guard = guard
+    app.state.auth = auth
+    app.add_middleware(McpDispatch, mcp_app=mcp_app)
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+                       expose_headers=["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "Mcp-Session-Id"])
+    app.include_router(rt.webhook_router())
+    app.include_router(build_openai_router(market=market, backend=backend, chat=chat, auth=auth,
+                                           ensure_wallet=ensure_user_wallet, llm=llm))
+    app.include_router(build_guard_router(embedded=guard, auth=auth, chat=chat, ensure_wallet=ensure_user_wallet,
+                                          user_policy=USER_POLICY, gateway_url=rt.gateway_url))
+
+    # authority levels (auth.py): read → pay (API token scopes) → human session (+CSRF on cookies) → admin
+    def current(request: Request) -> dict[str, Any]:
+        return auth.require_scope(request, "read")
+
+    def actor(request: Request) -> dict[str, Any]:
+        return auth.require_scope(request, "pay")
+
+    def human(request: Request) -> dict[str, Any]:
+        return auth.require_human(request)
+
+    def admin(request: Request) -> dict[str, Any]:
+        return auth.require_admin(request)
+
+    def set_session(response: Response, token: str, csrf: str) -> None:
+        age = SESSION_DAYS * 86400
+        response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", max_age=age)
+        response.set_cookie(CSRF_COOKIE, csrf, httponly=False, samesite="lax", max_age=age)
+
+    def optional(request: Request) -> dict[str, Any] | None:
+        return auth.resolve(request)
+
+    # ------------------------------------------------------------ system
+    @app.get("/healthz")
+    async def healthz() -> dict:
+        return {"ok": True}
+
+    @app.get("/api/v1/system")
+    async def system() -> dict:
+        await llm.available()
+        return {"hsp": {"mode": rt.mode, "gateway_url": rt.gateway_url, "merchant": "Agent Market",
+                        "treasury": rt.treasuries.get(MERCHANT_KEY, {}).get("address"),
+                        "guard": {"embedded": True, "rules": len(RULES)}},
+                "settlement": {"auto": auto_settle["interval_sec"] > 0, **auto_settle},
+                "llm": llm.info(), "stats": market.stats(), "public_url": public}
+
+    @app.get("/.well-known/agent-card.json")
+    async def agent_card() -> dict:
+        return {"name": "Agent Market", "description": "Pay-per-call AI agent marketplace settled on HSP",
+                "url": public, "payment": {"protocol": "MandatePay 0.1 (org.hsp2026/mandatepay) · x402 v2 · AP2 mandates",
+                                           "mcp": f"{public}/mcp", "openai": f"{public}/v1",
+                                           "headers": ["PAYMENT-REQUIRED", "PAYMENT-SIGNATURE", "PAYMENT-RESPONSE",
+                                                       "X-HSP-Payment"],
+                                           "network": "hashkey-testnet", "assets": ["USDC", "USDT"]},
+                "skills": [{"id": a["id"], "name": a["name"], "description": a["summary"], "price_list": a["price_list"],
+                            "invoke": f"{public}/api/v1/agents/{a['id']}/invoke"} for a in market.list_agents()]}
+
+    # ------------------------------------------------------------ auth
+    @app.post("/api/v1/auth/signup")
+    async def signup(body: SignupIn, response: Response) -> dict:
+        u = auth.create_user(body.username, body.password, body.display_name)
+        u = await ensure_user_wallet(u)
+        token, csrf, u = auth.login_session(body.username, body.password)
+        set_session(response, token, csrf)
+        return {"user": u, "token": token, "csrf_token": csrf}
+
+    @app.post("/api/v1/auth/login")
+    async def login(body: LoginIn, response: Response) -> dict:
+        token, csrf, u = auth.login_session(body.username, body.password)
+        u = await ensure_user_wallet(u)
+        set_session(response, token, csrf)
+        return {"user": u, "token": token, "csrf_token": csrf}
+
+    @app.post("/api/v1/auth/logout")
+    async def logout(request: Request, response: Response) -> dict:
+        tok = request.cookies.get(SESSION_COOKIE)
+        if tok:
+            auth.logout(tok)
+        response.delete_cookie(SESSION_COOKIE)
+        response.delete_cookie(CSRF_COOKIE)
+        return {"ok": True}
+
+    @app.get("/api/v1/auth/me")
+    async def me(request: Request) -> dict:
+        ctx = auth.context(request)
+        if not ctx:
+            return {"user": None, "auth": None}
+        out: dict[str, Any] = {"user": ctx.user, "auth": {"kind": ctx.kind, "via": ctx.via, "scopes": sorted(ctx.scopes),
+                                                          "human": ctx.human, "admin": ctx.user.get("role") == "admin"}}
+        if ctx.human:
+            out["csrf_token"] = ctx.csrf
+        return out
+
+    # ------------------------------------------------------------ catalogue
+    @app.get("/api/v1/agents")
+    async def agents(q: str | None = None, category: str | None = None, sort: str = "featured") -> list:
+        return market.list_agents(q, category, sort)
+
+    @app.get("/api/v1/categories")
+    async def categories() -> list:
+        return market.categories()
+
+    @app.get("/api/v1/agents/{agent_id}")
+    async def agent(agent_id: str, user: dict | None = Depends(optional)) -> dict:
+        a = market.agent(agent_id)
+        v = market.view(a, detail=True)
+        if not user or user["id"] != a["owner_user_id"]:
+            v["code"] = v["code"] if a["kind"] == "python" else None
+        v["recent"] = [{"id": i["id"], "status": i["status"], "amount": i["amount"], "created_at": i["created_at"],
+                        "duration_ms": i["duration_ms"], "client": i["client"]} for i in market.invocations(agent_id=agent_id, limit=10)]
+        return v
+
+    @app.post("/api/v1/agents/{agent_id}/quote")
+    async def quote(agent_id: str, body: QuoteIn) -> dict:
+        a = market.agent(agent_id)
+        return market.quote(a, market.validate_input(a, body.input))
+
+    @app.post("/api/v1/agents/{agent_id}/invoke")
+    async def invoke(agent_id: str, body: InvokeIn, request: Request) -> JSONResponse:
+        status, out, headers = await market.invoke(agent_id, body.input, request.headers.get("x-hsp-payment"),
+                                                   consumer=body.consumer, client=body.client or "api")
+        return JSONResponse(out, status_code=status, headers=headers)
+
+    @app.get("/api/v1/invocations/{inv_id}")
+    async def invocation(inv_id: str) -> dict:
+        inv = market.invocation(inv_id)
+        if not inv:
+            raise HTTPException(404, "invocation not found")
+        inv.pop("input_hash", None)
+        return inv
+
+    # ------------------------------------------------------------ registration
+    @app.get("/api/v1/agents-template/python")
+    async def python_template() -> dict:
+        from .sandbox_runner import ALLOWED_MODULES
+
+        return {"code": PYTHON_TEMPLATE, "allowed_modules": sorted(ALLOWED_MODULES),
+                "limits": {"cpu_seconds": 5, "timeout_seconds": 10, "network": False, "file_write": False}}
+
+    @app.post("/api/v1/agents/test-code")
+    async def test_code(body: CodeTestIn, user: dict = Depends(actor)) -> dict:
+        issues = check_code(body.code)
+        if issues:
+            return {"ok": False, "issues": issues, "error": "코드 정책 위반"}
+        return await run_python_agent(body.code, body.input)
+
+    @app.post("/api/v1/agents", status_code=201)
+    async def register(body: AgentIn, user: dict = Depends(actor)) -> dict:
+        out = await market.register(user, body.model_dump())
+        sync_skills(mcp_server, backend)
+        return out
+
+    @app.patch("/api/v1/agents/{agent_id}")
+    async def patch_agent(agent_id: str, body: AgentPatch, user: dict = Depends(actor)) -> dict:
+        a = market.agent(agent_id)
+        if a["owner_user_id"] != user["id"]:
+            raise HTTPException(403, "본인이 등록한 에이전트만 수정할 수 있습니다")
+        upd: dict[str, Any] = {}
+        if body.status in ("active", "disabled"):
+            upd["status"] = body.status
+        if body.pricing:
+            from . import pricing as _p
+            try:
+                upd["pricing"] = json.dumps(_p.validate_pricing(body.pricing))
+            except (_p.PricingError, ValueError) as e:
+                raise HTTPException(400, str(e)) from e
+        if body.summary is not None:
+            upd["summary"] = body.summary[:140]
+        db.update("agents", "id", agent_id, upd)
+        sync_skills(mcp_server, backend)
+        return market.view(market.agent(agent_id), detail=True)
+
+    # ------------------------------------------------------------ user (wallet / calls)
+    @app.post("/api/v1/me/calls")
+    async def me_call(body: CallIn, request: Request, user: dict = Depends(actor)) -> dict:
+        user = await ensure_user_wallet(user)
+        installed = db.one("SELECT max_price_usd FROM installs WHERE user_id = ? AND agent_id = ?", (user["id"], body.agent_id))
+        max_price = body.max_price_usd or (installed or {}).get("max_price_usd")
+        # the payment channel (spend-policy channel rules) comes from how the caller authenticated, never from the body:
+        # a person in the web UI is "web", a program holding an API token is "api"
+        ctx = auth.context(request)
+        client = "web" if ctx and ctx.human else "api"
+        if body.wait:
+            return await calls.run_call(user, body.agent_id, body.input, max_price_usd=max_price, scope_id=body.scope_id,
+                                        client=client, approval_wait=0)
+        return calls.start(user, body.agent_id, body.input, max_price_usd=max_price, scope_id=body.scope_id,
+                           client=client, approval_wait=180)
+
+    @app.get("/api/v1/me/calls/{call_id}")
+    async def me_call_status(call_id: str, user: dict = Depends(current)) -> dict:
+        job = calls.get(call_id, user["id"])
+        if not job:
+            raise HTTPException(404, "call not found")
+        return job
+
+    @app.get("/api/v1/me/invocations")
+    async def me_invocations(user: dict = Depends(current)) -> list:
+        return market.invocations(user_id=user["id"], limit=100)
+
+    @app.get("/api/v1/me/installs")
+    async def installs(user: dict = Depends(current)) -> list:
+        rows = db.query("SELECT * FROM installs WHERE user_id = ? ORDER BY created_at", (user["id"],))
+        out = []
+        for r in rows:
+            a = market.agent_row(r["agent_id"])
+            if a:
+                out.append({**market.view(a, detail=True), "max_price_usd": r["max_price_usd"], "installed_at": r["created_at"]})
+        return out
+
+    @app.post("/api/v1/me/installs")
+    async def install(body: InstallIn, user: dict = Depends(actor)) -> dict:
+        market.agent(body.agent_id)
+        from hspkit.util import iso_now
+        db.insert("installs", {"user_id": user["id"], "agent_id": body.agent_id, "max_price_usd": body.max_price_usd,
+                               "created_at": iso_now()}, or_replace=True)
+        return {"ok": True}
+
+    @app.delete("/api/v1/me/installs/{agent_id}")
+    async def uninstall(agent_id: str, user: dict = Depends(actor)) -> dict:
+        db.execute("DELETE FROM installs WHERE user_id = ? AND agent_id = ?", (user["id"], agent_id))
+        return {"ok": True}
+
+    @app.get("/api/v1/me/tokens")
+    async def tokens(user: dict = Depends(current)) -> list:
+        return auth.list_api_tokens(user["id"])
+
+    @app.post("/api/v1/me/tokens")
+    async def new_token(body: TokenIn, user: dict = Depends(human)) -> dict:
+        return auth.issue_api_token(user["id"], body.label, body.scopes, body.ttl_days)
+
+    @app.delete("/api/v1/me/tokens/{token_id}")
+    async def revoke_token(token_id: str, user: dict = Depends(human)) -> dict:
+        return auth.revoke_api_token(user["id"], token_id)
+
+    venv_py = str(ROOT.parent / ".venv" / "bin" / "python")
+    mcp_python = venv_py if os.path.exists(venv_py) else sys.executable
+
+    @app.get("/api/v1/mcp/config")
+    async def mcp_config() -> dict:
+        py = mcp_python
+        q = shlex.quote(py)
+        env = {"AGENT_MARKET_URL": public, "AGENT_MARKET_TOKEN": "<발급한 토큰>"}
+        return {
+            "mcp_url": f"{public}/mcp",
+            "openai_base_url": f"{public}/v1",
+            "extension": {"identifier": "org.hsp2026/mandatepay", "version": "0.1", "spec": f"{public}/standards/mandatepay"},
+            "claude_code": f"claude mcp add --transport http agent-market {public}/mcp "
+                           f"--header 'Authorization: Bearer <발급한 토큰>'",
+            "claude_desktop": {"mcpServers": {"agent-market": {"command": py, "args": ["-m", "agent_market.mcp_server"],
+                                                               "env": env}}},
+            "claude_code_stdio": f"claude mcp add agent-market --env AGENT_MARKET_URL={public} "
+                                 f"--env AGENT_MARKET_TOKEN='<발급한 토큰>' -- {q} -m agent_market.mcp_server",
+            "openai_python": (
+                "from openai import OpenAI\n"
+                f"client = OpenAI(base_url=\"{public}/v1\", api_key=\"<발급한 토큰>\")\n"
+                "r = client.chat.completions.create(model=\"agent-market/auto\", "
+                "messages=[{\"role\": \"user\", \"content\": \"'안녕하세요'를 영어로 번역해줘\"}],\n"
+                "    extra_body={\"mandatepay\": {\"budget_usd\": \"0.50\"}})\n"
+                "print(r.choices[0].message.content, r.model_extra[\"mandatepay\"][\"totalUsd\"])"),
+            "openai_curl_skill": (f"curl -i {public}/v1/chat/completions -H 'Content-Type: application/json' "
+                                  "-d '{\"model\":\"skill/translator-lite\",\"messages\":[{\"role\":\"user\","
+                                  "\"content\":\"{\\\"text\\\":\\\"안녕하세요\\\",\\\"target_lang\\\":\\\"en\\\"}\"}]}'"),
+        }
+
+    @app.get("/api/v1/standards/mandatepay")
+    async def mandatepay_spec() -> dict:
+        text = SPEC_PATH.read_text(encoding="utf-8") if SPEC_PATH.exists() else "# MandatePay v0.1\n\n(명세 파일 없음)"
+        return {"identifier": "org.hsp2026/mandatepay", "version": "0.1", "markdown": text}
+
+    # ------------------------------------------------------------ provider / ledger
+    @app.get("/api/v1/provider/dashboard")
+    async def provider_dashboard(user: dict = Depends(current)) -> dict:
+        mine = db.query("SELECT * FROM agents WHERE owner_user_id = ?", (user["id"],))
+        pids = {a["provider_id"] for a in mine}
+        ledger = market.ledger_summary()
+        return {"agents": [market.view(a, detail=True) for a in mine],
+                "ledger": [p for p in ledger["providers"] if p["provider_id"] in pids],
+                "settlements": [s for s in ledger["settlements"] if s["provider_id"] in pids]}
+
+    @app.get("/api/v1/ledger")
+    async def ledger(user: dict = Depends(current)) -> dict:
+        full = market.ledger_summary()
+        if user.get("role") == "admin":
+            return {**full, "scope": "all"}
+        mine = {r["id"] for r in db.query("SELECT id FROM providers WHERE owner_user_id = ?", (user["id"],))}
+        rows = [p for p in full["providers"] if p["provider_id"] in mine]
+        totals = {"calls": sum(p["calls"] for p in rows),
+                  "gross": fmt_amount(sum((to_decimal(p["gross"]) for p in rows), start=Decimal(0))),
+                  "fees": fmt_amount(sum((to_decimal(p["fees"]) for p in rows), start=Decimal(0))),
+                  "unsettled": fmt_amount(sum((to_decimal(p["unsettled"]) for p in rows), start=Decimal(0)))}
+        return {"providers": rows, "totals": totals, "scope": "own",
+                "settlements": [x for x in full["settlements"] if x.get("provider_id") in mine]}
+
+    @app.post("/api/v1/admin/sweep-unredeemed")
+    async def sweep_unredeemed(request: Request, older_than_sec: int = 900) -> dict:
+        """Refund settled-but-unredeemed payments now (loopback only; also runs every 30 s with a 15 min cutoff)."""
+        if (request.client.host if request.client else "") not in ("127.0.0.1", "::1", "localhost"):
+            raise HTTPException(403, "loopback only")
+        return {"refunded": await market.sweep_unredeemed(max(0, older_than_sec))}
+
+    @app.post("/api/v1/settlements/run")
+    async def settle(user: dict = Depends(admin)) -> list:
+        return await market.run_settlement()
+
+    # ------------------------------------------------------------ chat (gemma4 user agent)
+    @app.get("/api/v1/chat/sessions")
+    async def chat_sessions(user: dict = Depends(current)) -> list:
+        return chat.sessions(user["id"])
+
+    @app.post("/api/v1/chat/sessions", status_code=201)
+    async def chat_new(body: ChatSessionIn, user: dict = Depends(actor)) -> dict:
+        user = await ensure_user_wallet(user)
+        return await chat.create_session(user, body.title, body.budget_usd)
+
+    @app.get("/api/v1/chat/sessions/{sid}")
+    async def chat_get(sid: str, user: dict = Depends(current)) -> dict:
+        s = chat.session(sid, user["id"])
+        if not s:
+            raise HTTPException(404, "대화를 찾을 수 없습니다")
+        assert rt.guard
+        try:
+            budget = await rt.guard.get_budget(s["scope_id"])
+        except GuardError:
+            budget = None
+        return {"session": s, "messages": chat.messages(sid), "budget": budget, "running_run_id": chat.running_run(sid)}
+
+    @app.delete("/api/v1/chat/sessions/{sid}")
+    async def chat_delete(sid: str, user: dict = Depends(actor)) -> dict:
+        chat.delete_session(sid, user["id"])
+        return {"ok": True}
+
+    @app.post("/api/v1/chat/sessions/{sid}/messages")
+    async def chat_send(sid: str, body: ChatMsgIn, user: dict = Depends(actor)) -> dict:
+        if not body.text.strip():
+            raise HTTPException(400, "메시지를 입력하세요")
+        user = await ensure_user_wallet(user)
+        s = chat.session(sid, user["id"])
+        if not s:
+            raise HTTPException(404, "대화를 찾을 수 없습니다")
+        try:
+            run = chat.start(user, text=body.text.strip(), session=s)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from e
+        return {"run_id": run["id"], "session_id": sid}
+
+    @app.get("/api/v1/chat/runs/{run_id}")
+    async def chat_run(run_id: str, after: int = 0, user: dict = Depends(current)) -> dict:
+        r = chat.get_run(run_id, user["id"], after)
+        if not r:
+            raise HTTPException(404, "run not found")
+        return r
+
+    # ------------------------------------------------------------ media & examples
+    @app.get("/media/{name}")
+    async def media(name: str) -> FileResponse:
+        p = (data / "media" / name).resolve()
+        if not p.is_file() or (data / "media").resolve() not in p.parents:
+            raise HTTPException(404, "not found")
+        return FileResponse(p)
+
+    @app.post("/examples/agents/unit-convert", include_in_schema=False)
+    async def example_unit_convert(request: Request) -> dict:
+        raw = await request.body()
+        if request.headers.get("x-market-invocation") != "healthcheck" and not verify_market_signature(
+                EXAMPLE_HTTP_SECRET, raw, request.headers.get("x-market-timestamp"), request.headers.get("x-market-signature")):
+            raise HTTPException(401, "invalid market signature")
+        inp = json.loads(raw).get("input", {})
+        factors = {"mm": 0.001, "cm": 0.01, "m": 1.0, "km": 1000.0, "in": 0.0254, "ft": 0.3048, "mi": 1609.344,
+                   "g": 0.001, "kg": 1.0, "lb": 0.45359237, "oz": 0.028349523}
+        v, f, t = float(inp.get("value", 0)), str(inp.get("from")), str(inp.get("to"))
+        if {f, t} <= {"c", "f", "k"}:
+            c = v if f == "c" else (v - 32) * 5 / 9 if f == "f" else v - 273.15
+            out = c if t == "c" else c * 9 / 5 + 32 if t == "f" else c + 273.15
+        elif f in factors and t in factors:
+            out = v * factors[f] / factors[t]
+        else:
+            raise HTTPException(400, f"지원하지 않는 단위: {f} → {t}")
+        return {"output": {"value": v, "from": f, "to": t, "result": round(out, 6)}}
+
+    mount_spa(app, ROOT / "frontend" / "dist", "Agent Market")
+    return app
+
+
+def main() -> None:
+    import uvicorn
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    uvicorn.run(create_app(), host=os.environ.get("HOST", "127.0.0.1"), port=env_int("PORT", 4100), log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

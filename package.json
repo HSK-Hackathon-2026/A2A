@@ -1,0 +1,11 @@
+{
+  "name": "hsp2026-projects",
+  "private": true,
+  "workspaces": [
+    "agent-market/frontend"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "typecheck": "npm run typecheck --workspaces"
+  }
+}

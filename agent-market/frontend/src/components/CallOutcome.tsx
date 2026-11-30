@@ -1,0 +1,130 @@
+// Final outcome of a paid call: status banner, result, HSP receipt and refund.
+import { Link } from "react-router-dom";
+import { formatDateTime, formatMs } from "../lib/format";
+import type { CallJob, Receipt, Refund } from "../types";
+import { guardLink } from "./guard/links";
+import { FlowLink, Hash, TxHash } from "./Hash";
+import { Money } from "./Money";
+import { ResultView } from "./ResultView";
+import { CallStatusBadge, HspStatusBadge } from "./StatusBadge";
+import { Alert, KV } from "./ui";
+
+export function ReceiptView({ receipt }: { receipt: Receipt }) {
+  return (
+    <div className="receipt">
+      <p className="receipt-title">
+        <span aria-hidden="true">🧾</span> HSP 결제 영수증
+      </p>
+      <dl className="kv-grid">
+        <KV label="결제 금액">
+          <Money value={receipt.amount} strong /> <span className="muted">{receipt.token ?? receipt.currency}</span>
+        </KV>
+        <KV label="가맹점">{receipt.merchant ?? "—"}</KV>
+        <KV label="결제자">
+          <Hash value={receipt.payer} label="결제자 주소" />
+        </KV>
+        <KV label="수신 주소">
+          <Hash value={receipt.pay_to} label="수신 주소" />
+        </KV>
+        <KV label="트랜잭션">
+          <TxHash hash={receipt.tx_hash} flowId={receipt.flow_id} />
+        </KV>
+        <KV label="HSP 상태">
+          <HspStatusBadge status={receipt.status} />
+        </KV>
+        <KV label="네트워크">
+          {receipt.network ?? "—"} {receipt.chain && <span className="muted">({receipt.chain})</span>}
+        </KV>
+        <KV label="결제 시각">{formatDateTime(receipt.paid_at)}</KV>
+      </dl>
+      <FlowLink flowId={receipt.flow_id}>HSP Gateway 탐색기에서 결제 흐름 보기</FlowLink>
+    </div>
+  );
+}
+
+export function RefundView({ refund }: { refund: Refund }) {
+  const ok = refund.status === "executed";
+  return (
+    <div className={ok ? "refund refund-ok" : "refund refund-fail"}>
+      <p className="refund-title">
+        <span aria-hidden="true">↩️</span> {ok ? "자동 환불 완료" : `환불 ${refund.status ?? "실패"}`}
+        {refund.amount && (
+          <>
+            {" "}
+            · <Money value={refund.amount} strong />
+          </>
+        )}
+      </p>
+      {refund.tx_hash && (
+        <p className="refund-tx">
+          환불 트랜잭션 <TxHash hash={refund.tx_hash} label="환불 트랜잭션" />
+        </p>
+      )}
+      {refund.error && <p className="danger-text small">{refund.error}</p>}
+    </div>
+  );
+}
+
+export function CallOutcome({ job }: { job: CallJob }) {
+  if (job.status === "running") return null;
+  const amount = job.receipt?.amount;
+  return (
+    <div className={`outcome outcome-${job.status}`}>
+      <div className="outcome-head">
+        <CallStatusBadge status={job.status} />
+        {job.status === "succeeded" && (
+          <span className="outcome-meta">
+            <Money value={amount} strong /> 결제 · 실행 {formatMs(job.duration_ms)}
+            {job.quote?.detail && <span className="muted"> · {job.quote.detail}</span>}
+          </span>
+        )}
+      </div>
+
+      {job.status === "succeeded" && <ResultView result={job.result} />}
+
+      {job.status === "agent_failed" && (
+        <Alert tone="danger" title="에이전트 실행 실패 — 결제 금액을 자동 환불합니다">
+          {job.error}
+        </Alert>
+      )}
+      {job.status === "agent_failed" && job.refund && <RefundView refund={job.refund} />}
+
+      {job.status === "blocked" && (
+        <Alert
+          tone="danger"
+          title={job.decision?.execution_status === "rejected" ? "승인이 거절되어 결제하지 않았습니다" : "지출 정책 가드가 서명을 차단했습니다"}
+        >
+          <p>{job.decision?.summary ?? job.error}</p>
+          {job.decision?.violations && job.decision.violations.length > 0 && (
+            <p className="code-chips">
+              {job.decision.violations.map((v) => (
+                <code key={v.code} className={v.severity === "approval" ? "chip-code warn" : "chip-code danger"} title={v.detail}>
+                  {v.code}
+                </code>
+              ))}
+            </p>
+          )}
+          <p className="small">지갑 키는 서명하지 않았고, 온체인 결제도 발생하지 않았습니다.</p>
+        </Alert>
+      )}
+      {job.status === "approval_pending" && (
+        <Alert tone="warning" title="사람 승인 대기 중">
+          {job.decision?.summary ?? job.error} —{" "}
+          <Link to={guardLink({ tab: "approvals", approval: job.decision?.approval_id })}>지출 가드 · 승인</Link> 에서 승인하면 결제가 실행됩니다.
+        </Alert>
+      )}
+      {job.status === "price_exceeded" && (
+        <Alert tone="danger" title="가격 상한 초과로 결제하지 않았습니다">
+          {job.error}
+        </Alert>
+      )}
+      {(job.status === "payment_failed" || job.status === "error") && (
+        <Alert tone="danger" title={job.status === "payment_failed" ? "HSP 결제 실패" : "호출 오류"}>
+          {job.error ?? "알 수 없는 오류"}
+        </Alert>
+      )}
+
+      {job.receipt && (job.status === "succeeded" || job.status === "agent_failed") && <ReceiptView receipt={job.receipt} />}
+    </div>
+  );
+}

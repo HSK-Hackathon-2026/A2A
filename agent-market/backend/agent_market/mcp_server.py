@@ -1,0 +1,303 @@
+"""Agent Market MCP server — MandatePay (``org.hsp2026/mandatepay``) over Streamable HTTP at ``/mcp``.
+
+Every market skill is an MCP tool ``skill_<id>`` whose ``_meta["org.hsp2026/mandatepay/pricing"]`` publishes
+the price list. Calls are paid per call through the MandatePay extension:
+
+* MandatePay clients (e.g. the market's own gemma4 user agent) receive a claimed ``payment-required`` result,
+  pay with their own policy-guarded wallet and retry with ``_meta[".../payment"]``.
+* x402 v2 MCP clients receive the ``isError`` PaymentRequired and may retry with ``_meta["x402/payment"]``.
+* Authenticated hosts without the extension (Claude Desktop / Code with a market token) use delegated
+  payment from the user's custodied wallet — the spend-policy guard still decides before any signature.
+
+Run modes
+  mounted   ``/mcp`` inside the Agent Market app (``create_app``)                     (streamable HTTP)
+  stdio     ``python -m agent_market.mcp_server``  → proxies to ``$AGENT_MARKET_URL/mcp`` with
+            ``$AGENT_MARKET_TOKEN`` (for Claude Desktop, which launches stdio servers)
+"""
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+import mcp_types as mt
+from hspkit.mandatepay import spec as mp
+from hspkit.mandatepay.server import MandatePayServer, client_extension_settings, default_settings
+from mcp.server.mcpserver import Context, MCPServer
+
+from .mcp_bridge import SKILL_PREFIX, MarketBackend, tool_name
+
+INSTRUCTIONS = """Agent Market: pay-per-call AI skills (search, translation, image generation, summarisation, uploaded agents)
+settled on HSP (HashKey Settlement Platform) with the MandatePay extension (org.hsp2026/mandatepay).
+- skill_* tools are PAID per call; the price list is in each tool's _meta and description. Use market_quote for an exact quote.
+- Each paid call: Cart Mandate (payment-required) → spend-policy guard check → EIP-712 wallet signature → HSP Gateway on-chain
+  settlement → result with an HSP receipt (_meta).
+- If the guard blocks a call, explain the reason (violations) to the user instead of retrying. If human approval is required,
+  give the approval link and use payment_status(call_id) afterwards.
+- Never invent results, prices or transaction hashes."""
+
+DELEGATED_ONLY = {"wallet_status", "spending_report", "pending_approvals", "market_install", "market_uninstall"}
+
+
+def _set_schema(server: MCPServer, name: str, schema: dict[str, Any]) -> None:
+    tool = server._tool_manager._tools.get(name)  # noqa: SLF001 - dynamic per-skill JSON schema
+    if tool is not None:
+        tool.parameters = schema or {"type": "object", "properties": {}}
+
+
+def build_server(backend: MarketBackend) -> MCPServer:
+    settings = {**default_settings(gateway=backend.gateway_public, network="hashkey-testnet", assets=["USDC", "USDT"]),
+                "merchant": "Agent Market", "spec": f"{backend.public_url}/standards/mandatepay"}
+    server = MCPServer(name="agent-market", title="Agent Market (MandatePay · HSP pay-per-call)", version="2.0.0",
+                       instructions=INSTRUCTIONS, website_url=backend.public_url,
+                       extensions=[MandatePayServer(backend, settings=settings, principal=backend.principal)],
+                       middleware=[ToolListFilter(backend)])
+
+    async def principal(ctx: Context, scope: str = "pay") -> dict[str, Any] | None:
+        return await backend.principal_from_headers({k.lower(): v for k, v in (ctx.headers or {}).items()}, scope)
+
+    @server.tool(description="Search Agent Market skills. Returns tool names, summaries and price lists (USD, incl. 10% fee).")
+    async def market_search(query: str = "", category: str | None = None) -> str:
+        rows = backend.market.list_agents(query or None, category)
+        return json.dumps([{"tool": tool_name(a["id"]), "agent_id": a["id"], "name": a["name"], "category": a["category"],
+                            "summary": a["summary"], "price_list": a["price_list"], "provider": a["provider"]["name"]}
+                           for a in rows], ensure_ascii=False, indent=1)
+
+    @server.tool(description="Get a skill's description, input schema, sample input and price list (free).")
+    async def market_agent_info(agent_id: str) -> str:
+        a = backend.market.agent_row(agent_id)
+        if not a:
+            return json.dumps({"error": "not_found"})
+        v = backend.market.view(a, detail=True)
+        keep = ("id", "name", "summary", "description", "input_schema", "sample_input", "price_list", "provider", "kind")
+        return json.dumps({**{k: v.get(k) for k in keep}, "tool": tool_name(agent_id)}, ensure_ascii=False, indent=1)
+
+    @server.tool(description="Exact price quote for calling a skill with the given input (free, nothing is paid).")
+    async def market_quote(agent_id: str, input: dict[str, Any]) -> str:
+        a = backend.market.agent_row(agent_id)
+        if not a:
+            return json.dumps({"error": "not_found"})
+        return json.dumps(backend.market.quote(a, input or {}), ensure_ascii=False)
+
+    @server.tool(description="Status / result of a paid call: pass call_id (delegated calls waiting for approval) or "
+                             "payment_id (an HSP payment that was paid but whose result was not yet received).",
+                 structured_output=False)
+    async def payment_status(ctx: Context, call_id: str | None = None, payment_id: str | None = None) -> mt.CallToolResult:
+        from hspkit.mandatepay.server import PaidCall, render_outcome
+
+        from .mcp_bridge import png_content
+
+        user = await principal(ctx, "read")
+        o = await backend.payment_status(user, call_id=call_id, payment_id=payment_id)
+        if o.kind == "result":
+            img = await png_content((o.structured or {}).get("result"))
+            if img is not None:
+                o.content.append(img)
+        return render_outcome(o, PaidCall(tool="payment_status", arguments={}, mode=mp.MODE_DELEGATED if user else mp.MODE_X402))
+
+    @server.tool(description="(delegated) Wallet balance, 24h spend and the spend policy enforced by the guard.")
+    async def wallet_status(ctx: Context) -> str:
+        user = await principal(ctx, "read")
+        if not user or not backend.rt.guard:
+            return json.dumps({"error": "unauthorized", "message": "Authorization: Bearer <market token> 가 필요합니다"})
+        w = await backend.rt.guard.get_wallet(user["wallet_id"])
+        return json.dumps({"address": w["address"], "balances": w.get("balances"), "spent_24h_usd": w.get("spent_24h_usd"),
+                           "frozen": w.get("frozen"), "policy": {k: (w.get("policy") or {}).get(k) for k in (
+                               "max_per_tx_usd", "daily_limit_usd", "require_approval_over_usd", "allowed_merchants")}},
+                          ensure_ascii=False, indent=1)
+
+    @server.tool(description="(delegated) Recent paid calls with amounts and on-chain tx hashes, plus guard blocks.")
+    async def spending_report(ctx: Context, limit: int = 10) -> str:
+        user = await principal(ctx, "read")
+        if not user or not backend.rt.guard:
+            return json.dumps({"error": "unauthorized"})
+        inv = backend.market.invocations(user_id=user["id"], limit=limit)
+        decisions = await backend.rt.guard.list_decisions(wallet_id=user["wallet_id"], limit=50)
+        return json.dumps({"calls": [{"agent": i.get("agent_name"), "status": i["status"], "amount": i["amount"],
+                                      "tx": (i.get("receipt") or {}).get("tx_hash"), "at": i["created_at"]} for i in inv],
+                           "blocked": [{"amount": d["amount_usd"], "summary": d["summary"], "at": d["created_at"]}
+                                       for d in decisions if d["result"] == "deny"][:limit]}, ensure_ascii=False, indent=1)
+
+    @server.tool(description="(delegated) Payments waiting for human approval (over the approval threshold).")
+    async def pending_approvals(ctx: Context) -> str:
+        user = await principal(ctx, "read")
+        if not user or not backend.rt.guard:
+            return json.dumps({"error": "unauthorized"})
+        rows = await backend.rt.guard._req("GET", "/v1/approvals",  # noqa: SLF001
+                                           params={"status": "pending", "wallet_id": user["wallet_id"]})
+        return json.dumps([{"approval_id": a["id"], "amount": a["decision"]["amount_usd"], "summary": a["decision"]["summary"],
+                            "approve_url": f"{backend.public_url}/chat/guard?approval={a['id']}"}
+                           for a in rows if a["wallet_id"] == user["wallet_id"]], ensure_ascii=False, indent=1)
+
+    @server.tool(description="(delegated) Install (link) a skill into this MCP toolset as a `skill_<id>` tool, "
+                             "optionally with a per-call price cap. Installing is free; each call is paid.")
+    async def market_install(agent_id: str, ctx: Context, max_price_usd: str | None = None) -> str:
+        user = await principal(ctx)
+        if not user:
+            return "결제(pay) 권한이 있는 마켓 토큰이 필요합니다 (Authorization: Bearer <토큰>)"
+        a = backend.market.agent_row(agent_id)
+        if not a:
+            return f"스킬 '{agent_id}' 을(를) 찾을 수 없습니다"
+        from hspkit.util import iso_now
+
+        backend.db.insert("installs", {"user_id": user["id"], "agent_id": agent_id, "max_price_usd": max_price_usd,
+                                       "created_at": iso_now()}, or_replace=True)
+        await ctx.notify_tools_changed()
+        v = backend.market.view(a)
+        return f"설치 완료: {a['name']} → 도구 `{tool_name(agent_id)}` (가격 {v['price_summary']}, 상한 {max_price_usd or '없음'})"
+
+    @server.tool(description="(delegated) Uninstall a skill tool from this MCP toolset.")
+    async def market_uninstall(agent_id: str, ctx: Context) -> str:
+        user = await principal(ctx)
+        if not user:
+            return "결제(pay) 권한이 있는 마켓 토큰이 필요합니다 (Authorization: Bearer <토큰>)"
+        backend.db.execute("DELETE FROM installs WHERE user_id = ? AND agent_id = ?", (user["id"], agent_id))
+        await ctx.notify_tools_changed()
+        return f"제거 완료: {agent_id}"
+
+    async def market_call(agent_id: str, input: dict[str, Any], max_price_usd: str | None = None) -> str:
+        return "handled by the MandatePay extension"
+
+    server.add_tool(market_call, name="market_call", title="Buy & call any skill",
+                    description="Buy and call any skill once by agent_id (pay-per-call via HSP; price depends on the skill "
+                                "— see market_search / market_quote). max_price_usd caps the price incl. fees.",
+                    meta={mp.META_PRICING: {"version": mp.VERSION, "model": "dynamic", "quoteTool": "market_quote",
+                                            "merchant": "Agent Market", "currency": "USD"}}, structured_output=False)
+    sync_skills(server, backend)
+    return server
+
+
+_SKILL_SIGNATURES: dict[int, dict[str, str]] = {}
+
+
+def sync_skills(server: MCPServer, backend: MarketBackend) -> int:
+    """Register one priced tool per active market skill; only tools whose definition changed are replaced."""
+    rows = backend.refresh_catalog()
+    sigs = _SKILL_SIGNATURES.setdefault(id(server), {})
+    current = {n for n in server._tool_manager._tools if n.startswith(SKILL_PREFIX)}  # noqa: SLF001
+    wanted = set()
+    for v in rows:
+        a = backend.market.agent_row(v["id"])
+        if not a:
+            continue
+        name = tool_name(v["id"])
+        wanted.add(name)
+        schema = loads_schema(a)
+        description = (f"[유료 · {v['price_summary']} · 공급자 {v['provider']['name']}] {v['summary']} "
+                       "Paid per call via MandatePay/HSP; the spend-policy guard may block over-limit calls.")
+        meta = {mp.META_PRICING: backend.pricing(v), mp.IDENTIFIER + "/skill": {
+            "agentId": v["id"], "category": v["category"], "provider": v["provider"]["name"], "icon": v.get("icon")}}
+        sig = json.dumps([v["name"], description, meta, schema], ensure_ascii=False, sort_keys=True, default=str)
+        if name in current and sigs.get(name) == sig:
+            continue
+
+        async def placeholder() -> str:   # never invoked: the MandatePay interceptor answers priced calls
+            return "handled by the MandatePay extension"
+
+        if name in current:
+            server.remove_tool(name)
+        server.add_tool(placeholder, name=name, title=v["name"], structured_output=False, description=description,
+                        meta=meta)
+        _set_schema(server, name, schema)
+        sigs[name] = sig
+    for stale in current - wanted:
+        server.remove_tool(stale)
+        sigs.pop(stale, None)
+    return len(wanted)
+
+
+def loads_schema(a: dict[str, Any]) -> dict[str, Any]:
+    try:
+        s = json.loads(a.get("input_schema") or "{}") or {}
+    except (TypeError, json.JSONDecodeError):
+        s = {}
+    s.setdefault("type", "object")
+    s.setdefault("properties", {})
+    return s
+
+
+class ToolListFilter:
+    """Session-aware ``tools/list``: MandatePay/x402 clients see the whole priced catalogue; authenticated hosts
+    without the extension (delegated payment) see only the skills they installed, plus wallet tools."""
+
+    def __init__(self, backend: MarketBackend):
+        self.backend = backend
+
+    async def __call__(self, ctx: Any, call_next: Any) -> Any:
+        res = await call_next(ctx)
+        if getattr(ctx, "method", None) != "tools/list" or res is None:
+            return res
+        tools = res.get("tools") if isinstance(res, dict) else getattr(res, "tools", None)   # wire dict at this tier
+        if tools is None:
+            return res
+        native = client_extension_settings(ctx) is not None
+        user = await self.backend.principal(ctx, "read")
+        installed: set[str] | None = None
+        if user and not native:
+            rows = self.backend.db.query("SELECT agent_id FROM installs WHERE user_id = ?", (user["id"],))
+            installed = {tool_name(r["agent_id"]) for r in rows}
+        kept = []
+        for t in tools:
+            name = t.get("name", "") if isinstance(t, dict) else t.name
+            if name in DELEGATED_ONLY and not user:
+                continue
+            if name.startswith(SKILL_PREFIX) and installed is not None and name not in installed:
+                continue
+            kept.append(t)
+        if isinstance(res, dict):
+            return {**res, "tools": kept}
+        res.tools = kept
+        return res
+
+
+# ====================================================================== stdio proxy (Claude Desktop)
+class ProxyServer(MCPServer):
+    """stdio MCP server whose tools are the upstream ``/mcp`` tools (listed and called through one client)."""
+
+    def __init__(self, upstream: Any, **kw: Any):
+        super().__init__(**kw)
+        self._upstream = upstream
+
+    async def list_tools(self) -> list[mt.Tool]:
+        c = await self._upstream()
+        return list((await c.list_tools()).tools)
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Context | None = None) -> Any:
+        c = await self._upstream()
+        r = await c.call_tool(name, arguments)
+        if name in ("market_install", "market_uninstall") and context is not None:
+            await context.notify_tools_changed()
+        return r
+
+
+def main() -> None:
+    """stdio MCP server that proxies to the market's ``/mcp`` endpoint with the user's token (delegated mode)."""
+    from contextlib import asynccontextmanager
+
+    import anyio
+    import httpx2
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+
+    base = os.environ.get("AGENT_MARKET_URL", "http://localhost:4100").rstrip("/")
+    token = os.environ.get("AGENT_MARKET_TOKEN", "")
+    state: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def lifespan(_server: MCPServer):
+        # the upstream session lives as long as the stdio server (entered in the server's own task)
+        http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"} if token else {}, timeout=300)
+        async with Client(streamable_http_client(f"{base}/mcp", http_client=http)) as c:
+            state["client"] = c
+            yield {}
+
+    async def upstream() -> Client:
+        return state["client"]
+
+    proxy = ProxyServer(upstream, name="agent-market", title="Agent Market (MandatePay proxy)", version="2.0.0",
+                        instructions=INSTRUCTIONS, lifespan=lifespan)
+    anyio.run(proxy.run_stdio_async)
+
+
+if __name__ == "__main__":
+    main()

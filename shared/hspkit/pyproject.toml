@@ -1,0 +1,23 @@
+[project]
+name = "hspkit"
+version = "1.0.0"
+description = "HSP (HashKey Settlement Platform) toolkit: merchant client, AP2 Payment Mandate, EIP-712 wallet signing, spend-policy guard, x402-style paywall, LLM client"
+requires-python = ">=3.11"
+dependencies = [
+  "httpx>=0.27",
+  "pydantic>=2.8",
+  "eth-account>=0.13",
+  "cryptography>=43",
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=2.3"]          # hspkit.mandatepay server/client extensions
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["hspkit*"]

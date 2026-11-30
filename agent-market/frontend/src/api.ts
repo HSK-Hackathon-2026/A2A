@@ -1,0 +1,408 @@
+// Typed client for the Agent Market backend. Same-origin requests (Vite proxies /api in dev,
+// the backend serves the built SPA in production). The HttpOnly `am_session` cookie is the
+// primary credential; the login token is kept as a Bearer fallback.
+import type {
+  AgentDetail,
+  AgentRegistration,
+  AgentSort,
+  AgentSummary,
+  ApiToken,
+  ApiTokenIssued,
+  Approval,
+  ApprovalListStatus,
+  AuthResponse,
+  CallJob,
+  CallRequest,
+  Category,
+  ChatCompletionChunk,
+  ChatCompletionRequest,
+  ChatRun,
+  ChatSession,
+  ChatSessionDetail,
+  CodeTestResult,
+  DecisionQuery,
+  GuardDecision,
+  GuardOverview,
+  InstalledAgent,
+  Invocation,
+  Ledger,
+  MandatePaySpec,
+  McpConfig,
+  MeResponse,
+  OpenAIModelList,
+  PolicyDraft,
+  PolicySimulation,
+  PolicyStudio,
+  PolicyUpdate,
+  ProviderDashboard,
+  Quote,
+  RegisterResult,
+  Settlement,
+  SpendPolicy,
+  SystemInfo,
+  TokenScope,
+  Wallet,
+  WalletResponse,
+} from "./types";
+import { SseParser } from "./lib/sse";
+
+const TOKEN_KEY = "am_token";
+const CSRF_COOKIE = "am_csrf";
+
+// CSRF double submit: human-only actions sent with the session cookie must echo the session's token.
+let csrfToken: string | null = null;
+
+export function setCsrfToken(token: string | null | undefined): void {
+  csrfToken = token ?? null;
+}
+
+function currentCsrf(): string | null {
+  if (csrfToken) return csrfToken;
+  try {
+    const m = document.cookie.match(new RegExp(`(?:^|;\\s*)${CSRF_COOKIE}=([^;]+)`));
+    return m ? decodeURIComponent(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+function readStoredToken(): string | null {
+  try {
+    return window.localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+let authToken: string | null = readStoredToken();
+let preferBearer = false;
+
+export function setAuthToken(token: string | null): void {
+  authToken = token;
+  preferBearer = false;
+  try {
+    if (token) window.localStorage.setItem(TOKEN_KEY, token);
+    else window.localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // storage may be unavailable (private mode); the cookie still works
+  }
+}
+
+export function getAuthToken(): string | null {
+  return authToken;
+}
+
+export function enableBearerAuth(): void {
+  preferBearer = true;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: unknown;
+
+  constructor(status: number, message: string, detail: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiError) return err.message;
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+// FastAPI `detail` may be a string, an object ({message, issues|test|error}) or a 422 validation array.
+export function detailMessage(detail: unknown, status: number): string {
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail.map((d) => {
+      if (isRecord(d) && "msg" in d) {
+        const loc = Array.isArray(d.loc) ? d.loc.filter((x) => x !== "body").join(".") : "";
+        return loc ? `${loc}: ${String(d.msg)}` : String(d.msg);
+      }
+      return typeof d === "string" ? d : JSON.stringify(d);
+    });
+    return parts.join(", ") || `HTTP ${status}`;
+  }
+  if (isRecord(detail)) {
+    if (typeof detail.message === "string") return detail.message;
+    if (typeof detail.error === "string") return detail.error;
+    if (typeof detail.detail === "string") return detail.detail;
+  }
+  if (status === 401) return "로그인이 필요합니다";
+  if (status >= 500) return `서버 오류 (HTTP ${status})`;
+  return `요청 실패 (HTTP ${status})`;
+}
+
+type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+interface RequestOptions {
+  signal?: AbortSignal;
+  bearer?: boolean;
+}
+
+async function request<T>(method: Method, path: string, body?: unknown, opts: RequestOptions = {}): Promise<T> {
+  const send = (withBearer: boolean) => {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (withBearer && authToken) headers.Authorization = `Bearer ${authToken}`;
+    const csrf = method === "GET" ? null : currentCsrf();
+    if (csrf) headers["X-CSRF-Token"] = csrf;
+    return fetch(path, {
+      method,
+      headers,
+      credentials: "include",
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: opts.signal,
+    });
+  };
+
+  const useBearer = opts.bearer ?? preferBearer;
+  let res = await send(useBearer);
+  if (res.status === 401 && authToken && !useBearer) {
+    // Cookie missing or expired: retry once with the stored token.
+    const retry = await send(true);
+    if (retry.status !== 401) {
+      preferBearer = true;
+      res = retry;
+    }
+  }
+
+  const text = await res.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+  if (!res.ok) {
+    const detail = isRecord(data) && "detail" in data ? data.detail : data;
+    throw new ApiError(res.status, detailMessage(detail, res.status), detail);
+  }
+  return data as T;
+}
+
+const get = <T>(path: string, opts?: RequestOptions) => request<T>("GET", path, undefined, opts);
+const post = <T>(path: string, body: unknown = {}, opts?: RequestOptions) => request<T>("POST", path, body, opts);
+const put = <T>(path: string, body: unknown) => request<T>("PUT", path, body);
+const patch = <T>(path: string, body: unknown) => request<T>("PATCH", path, body);
+const del = <T>(path: string) => request<T>("DELETE", path);
+
+const enc = encodeURIComponent;
+
+export interface AgentQuery {
+  q?: string;
+  category?: string | null;
+  sort?: AgentSort;
+}
+
+export const api = {
+  // system & auth
+  system: () => get<SystemInfo>("/api/v1/system"),
+  me: (opts?: RequestOptions) => get<MeResponse>("/api/v1/auth/me", opts),
+  login: (username: string, password: string) => post<AuthResponse>("/api/v1/auth/login", { username, password }),
+  signup: (username: string, password: string, display_name?: string) =>
+    post<AuthResponse>("/api/v1/auth/signup", { username, password, display_name: display_name || null }),
+  logout: () => post<{ ok: boolean }>("/api/v1/auth/logout"),
+
+  // catalogue
+  categories: () => get<Category[]>("/api/v1/categories"),
+  agents: (query: AgentQuery = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (query.q) params.set("q", query.q);
+    if (query.category) params.set("category", query.category);
+    if (query.sort) params.set("sort", query.sort);
+    const qs = params.toString();
+    return get<AgentSummary[]>(`/api/v1/agents${qs ? `?${qs}` : ""}`, { signal });
+  },
+  agent: (id: string) => get<AgentDetail>(`/api/v1/agents/${enc(id)}`),
+  quote: (id: string, input: Record<string, unknown>, signal?: AbortSignal) =>
+    post<Quote>(`/api/v1/agents/${enc(id)}/quote`, { input }, { signal }),
+
+  // paid calls
+  startCall: (body: CallRequest) => post<CallJob>("/api/v1/me/calls", { client: "web", ...body }),
+  getCall: (id: string) => get<CallJob>(`/api/v1/me/calls/${enc(id)}`),
+  invocations: () => get<Invocation[]>("/api/v1/me/invocations"),
+
+  // wallet & embedded spend guard (only the signed-in user's wallet; policy changes and approvals are human-only)
+  wallet: () => get<WalletResponse>("/api/v1/me/wallet"),
+  faucet: () => post<unknown>("/api/v1/me/faucet"),
+  guard: (signal?: AbortSignal) => get<GuardOverview>("/api/v1/me/guard", { signal }),
+  decisions: (query: DecisionQuery = {}, signal?: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (query.result) params.set("result", query.result);
+    if (query.channel) params.set("channel", query.channel);
+    if (query.session_id) params.set("session_id", query.session_id);
+    if (query.scope_id) params.set("scope_id", query.scope_id);
+    if (query.kind) params.set("kind", query.kind);
+    if (query.limit) params.set("limit", String(query.limit));
+    const qs = params.toString();
+    return get<GuardDecision[]>(`/api/v1/me/decisions${qs ? `?${qs}` : ""}`, { signal });
+  },
+  decision: (id: string, signal?: AbortSignal) => get<GuardDecision>(`/api/v1/me/decisions/${enc(id)}`, { signal }),
+  setPolicy: (body: PolicyUpdate) => put<Wallet>("/api/v1/me/policy", body),
+  /** 지출 정책 페이지: catalogue, channels, current policy, model availability */
+  policyStudio: (signal?: AbortSignal) => get<PolicyStudio>("/api/v1/me/policy/studio", { signal }),
+  /** Natural language → validated policy draft (human-only; never applied by itself) */
+  draftPolicy: (text: string, base?: SpendPolicy, useLlm = true) =>
+    post<PolicyDraft>("/api/v1/me/policy/draft", { text, base, use_llm: useLlm }),
+  /** Run the guard's policy engine on representative purchases × payment channels */
+  simulatePolicy: (policy: SpendPolicy, signal?: AbortSignal) =>
+    post<PolicySimulation>("/api/v1/me/policy/simulate", { policy }, { signal }),
+  resetPolicy: () => post<Wallet>("/api/v1/me/guard/policy/reset"),
+  /** Kill switch: while frozen every signature is blocked with WALLET_FROZEN. */
+  setFrozen: (frozen: boolean) => post<Wallet>("/api/v1/me/guard/freeze", { frozen }),
+  approvals: (status: ApprovalListStatus = "pending") => get<Approval[]>(`/api/v1/me/approvals?status=${status}`),
+  approve: (approvalId: string, note = "") =>
+    post<GuardDecision>(`/api/v1/me/approvals/${enc(approvalId)}/approve`, { note }),
+  reject: (approvalId: string, note = "") =>
+    post<GuardDecision>(`/api/v1/me/approvals/${enc(approvalId)}/reject`, { note }),
+
+  // installs, tokens, MCP
+  installs: () => get<InstalledAgent[]>("/api/v1/me/installs"),
+  install: (agent_id: string, max_price_usd: string | null) =>
+    post<{ ok: boolean }>("/api/v1/me/installs", { agent_id, max_price_usd }),
+  uninstall: (agentId: string) => del<{ ok: boolean }>(`/api/v1/me/installs/${enc(agentId)}`),
+  tokens: () => get<ApiToken[]>("/api/v1/me/tokens"),
+  /** Human-only (login session): API tokens can never mint tokens. */
+  createToken: (label: string, scopes: TokenScope[] = ["read", "pay"], ttl_days = 30) =>
+    post<ApiTokenIssued>("/api/v1/me/tokens", { label, scopes, ttl_days }),
+  revokeToken: (id: string) => del<ApiToken>(`/api/v1/me/tokens/${enc(id)}`),
+  mcpConfig: () => get<McpConfig>("/api/v1/mcp/config"),
+  openaiModels: () => get<OpenAIModelList>("/v1/models"),
+  mandatepaySpec: () => get<MandatePaySpec>("/api/v1/standards/mandatepay"),
+
+  // registration
+  pythonTemplate: () => get<{ code: string }>("/api/v1/agents-template/python"),
+  testCode: (code: string, input: Record<string, unknown>) =>
+    post<CodeTestResult>("/api/v1/agents/test-code", { code, input }),
+  registerAgent: (body: AgentRegistration) => post<RegisterResult>("/api/v1/agents", body),
+  patchAgent: (id: string, body: { status?: "active" | "disabled"; summary?: string }) =>
+    patch<AgentDetail>(`/api/v1/agents/${enc(id)}`, body),
+
+  // provider & ledger
+  providerDashboard: () => get<ProviderDashboard>("/api/v1/provider/dashboard"),
+  ledger: () => get<Ledger>("/api/v1/ledger"),
+  runSettlement: () => post<Settlement[]>("/api/v1/settlements/run"),
+
+  // chat
+  chatSessions: () => get<ChatSession[]>("/api/v1/chat/sessions"),
+  createChatSession: (title: string | null, budget_usd: string) =>
+    post<ChatSession>("/api/v1/chat/sessions", { title: title || null, budget_usd }),
+  chatSession: (id: string) => get<ChatSessionDetail>(`/api/v1/chat/sessions/${enc(id)}`),
+  deleteChatSession: (id: string) => del<{ ok: boolean }>(`/api/v1/chat/sessions/${enc(id)}`),
+  sendChatMessage: (id: string, text: string) =>
+    post<{ run_id: string; session_id: string }>(`/api/v1/chat/sessions/${enc(id)}/messages`, { text }),
+  chatRun: (runId: string, after: number, signal?: AbortSignal) =>
+    get<ChatRun>(`/api/v1/chat/runs/${enc(runId)}?after=${after}`, { signal }),
+};
+
+// ------------------------------------------------------------------ OpenAI-compatible streaming (MandatePay)
+export interface StreamHandlers {
+  onChunk: (chunk: ChatCompletionChunk) => void;
+  onKeepalive?: () => void;
+}
+
+export interface StreamOutcome {
+  /** `data: [DONE]` was received (the stream ended normally). */
+  done: boolean;
+}
+
+function openAiError(status: number, data: unknown): ApiError {
+  if (isRecord(data) && isRecord(data.error)) {
+    const msg = typeof data.error.message === "string" && data.error.message ? data.error.message : `HTTP ${status}`;
+    return new ApiError(status, msg, data);
+  }
+  const detail = isRecord(data) && "detail" in data ? data.detail : data;
+  return new ApiError(status, detailMessage(detail, status), detail);
+}
+
+/**
+ * POST /v1/chat/completions with `stream: true` and parse the SSE response (`data: {chunk}` … `data: [DONE]`,
+ * `: keepalive` comments). Sends the session cookie and, when a login token is stored, `Authorization: Bearer`
+ * (retried once cookie-only if the stored token is stale). Rejects with ApiError for non-2xx responses.
+ */
+export async function streamChatCompletion(
+  body: ChatCompletionRequest,
+  handlers: StreamHandlers,
+  signal?: AbortSignal,
+): Promise<StreamOutcome> {
+  const send = (withBearer: boolean) => {
+    const headers: Record<string, string> = { "Content-Type": "application/json", Accept: "text/event-stream" };
+    if (withBearer && authToken) headers.Authorization = `Bearer ${authToken}`;
+    const csrf = currentCsrf();
+    if (csrf) headers["X-CSRF-Token"] = csrf;
+    return fetch("/v1/chat/completions", {
+      method: "POST",
+      headers,
+      credentials: "include",
+      body: JSON.stringify(body),
+      signal,
+    });
+  };
+  const withBearer = !!authToken;
+  let res = await send(withBearer);
+  if (res.status === 401 && withBearer) res = await send(false); // nothing ran: safe to retry
+
+  if (!res.ok) {
+    const text = await res.text();
+    let data: unknown = text;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      // keep the raw text
+    }
+    throw openAiError(res.status, data);
+  }
+  if (!res.body) throw new Error("응답 스트림을 읽을 수 없습니다 (ReadableStream 미지원)");
+
+  let done = false;
+  const parser = new SseParser(
+    (m) => {
+      if (m.data === "[DONE]") {
+        done = true;
+        return;
+      }
+      let chunk: ChatCompletionChunk | null = null;
+      try {
+        chunk = JSON.parse(m.data) as ChatCompletionChunk;
+      } catch {
+        return; // malformed line: skip
+      }
+      handlers.onChunk(chunk);
+    },
+    () => handlers.onKeepalive?.(),
+  );
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  try {
+    for (;;) {
+      const { done: eof, value } = await reader.read();
+      if (eof) break;
+      parser.feed(decoder.decode(value, { stream: true }));
+    }
+    parser.feed(decoder.decode());
+    parser.end();
+  } catch (e) {
+    // close the connection when a handler throws or the request is aborted
+    reader.cancel().catch(() => undefined);
+    throw e;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // a pending read keeps the lock in some engines; the stream is cancelled anyway
+    }
+  }
+  return { done };
+}
+

@@ -1,0 +1,64 @@
+import { Link } from "react-router-dom";
+import { formatCount, formatMs, formatPercent } from "../lib/format";
+import type { AgentSummary } from "../types";
+import { Money } from "./Money";
+import { KindBadge } from "./StatusBadge";
+import { Badge } from "./ui";
+
+export function AgentIcon({ icon, size = "md" }: { icon: string | null | undefined; size?: "sm" | "md" | "lg" }) {
+  return (
+    <span className={`agent-icon agent-icon-${size}`} aria-hidden="true">
+      {icon || "🤖"}
+    </span>
+  );
+}
+
+export function AgentCard({ agent }: { agent: AgentSummary }) {
+  const rows = agent.price_list.slice(0, 3);
+  return (
+    <Link to={`/agents/${encodeURIComponent(agent.id)}`} className="agent-card" aria-label={`${agent.name} 상세 보기`}>
+      <div className="agent-card-top">
+        <AgentIcon icon={agent.icon} />
+        <div className="agent-card-title">
+          <h3>{agent.name}</h3>
+          <p className="agent-card-provider">{agent.provider.name ?? agent.provider.id}</p>
+        </div>
+        {agent.featured && (
+          <span className="featured-star" title="추천 에이전트" aria-label="추천">
+            ★
+          </span>
+        )}
+      </div>
+      <div className="agent-card-badges">
+        <KindBadge kind={agent.kind} />
+        {agent.category && <Badge>{agent.category}</Badge>}
+        {agent.status !== "active" && <Badge tone="danger">비활성</Badge>}
+      </div>
+      <p className="agent-card-summary">{agent.summary || "설명이 없습니다."}</p>
+      <div className="agent-card-price">
+        <span className="price-summary">{agent.price_summary}</span>
+        <span className="muted small">+ 수수료 {Math.round(Number(agent.fee_rate) * 100)}%</span>
+      </div>
+      <ul className="mini-prices" aria-label="가격표 요약">
+        {rows.map((r, i) => (
+          <li key={i}>
+            <span className="mini-label">{r.label}</span>
+            <Money value={r.total} />
+          </li>
+        ))}
+        {agent.price_list.length > rows.length && <li className="muted small">외 {agent.price_list.length - rows.length}개</li>}
+      </ul>
+      <div className="agent-card-stats">
+        <span title="유료 호출 수">
+          <span aria-hidden="true">⚡</span> {formatCount(agent.stats.calls)}회
+        </span>
+        <span title="성공률">
+          <span aria-hidden="true">✓</span> {formatPercent(agent.stats.success_rate)}
+        </span>
+        <span title="평균 실행 시간">
+          <span aria-hidden="true">⏱</span> {formatMs(agent.stats.avg_ms)}
+        </span>
+      </div>
+    </Link>
+  );
+}
