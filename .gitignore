@@ -14,3 +14,8 @@ node_modules/
 .DS_Store
 *.log
 .claude/settings.local.json
+
+# compiled contracts and local payment records
+contracts/out/
+contracts/cache/
+logs/

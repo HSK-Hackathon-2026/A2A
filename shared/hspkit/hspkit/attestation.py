@@ -1,0 +1,62 @@
+"""Reviews as EAS attestations on HashKey Chain: schema, data and calldata encoding.
+
+EAS and its SchemaRegistry are predeployed on HashKey Chain (testnet 133 and mainnet 177) at the OP-stack
+addresses below. Reviews are attested under a schema whose resolver is ``contracts/src/ReviewResolver.sol``: it
+accepts a review only from a registered attester, once per payment, with a score of 1 to 5.
+
+Pure encoding, no I/O. The review text stays off-chain; only its keccak256 goes on-chain.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from eth_abi import decode, encode
+from eth_abi.packed import encode_packed
+from eth_utils import keccak, to_checksum_address
+
+from .canonical import to_units
+
+EAS_ADDRESS = "0x4200000000000000000000000000000000000021"
+SCHEMA_REGISTRY_ADDRESS = "0x4200000000000000000000000000000000000020"
+REVIEW_SCHEMA = "bytes32 paymentRef,address seller,address payer,uint64 amountMicros,uint8 score,bytes32 reasonHash"
+_REVIEW_TYPES = ["bytes32", "address", "address", "uint64", "uint8", "bytes32"]
+_ATTEST = "attest((bytes32,(address,uint64,bool,bytes32,bytes,uint256)))"
+_REGISTER = "register(string,address,bool)"
+ZERO32 = b"\x00" * 32
+
+
+def selector(signature: str) -> bytes:
+    return keccak(text=signature)[:4]
+
+
+def schema_uid(schema: str, resolver: str, revocable: bool = True) -> str:
+    """The UID SchemaRegistry.register assigns: keccak256(abi.encodePacked(schema, resolver, revocable))."""
+    return "0x" + keccak(encode_packed(["string", "address", "bool"], [schema, resolver, revocable])).hex()
+
+
+def payment_ref(ref: str) -> bytes:
+    """bytes32 key of a payment (an invocation id or an HSP flow_id): one review per key."""
+    return keccak(text=ref)
+
+
+def review_data(*, ref: str, seller: str, payer: str, amount_usd: str, score: int, reason: str) -> bytes:
+    if not (isinstance(score, int) and not isinstance(score, bool) and 1 <= score <= 5):
+        raise ValueError("score must be an integer from 1 to 5")
+    return encode(_REVIEW_TYPES, [payment_ref(ref), to_checksum_address(seller), to_checksum_address(payer),
+                                  to_units(amount_usd, 6), score, keccak(text=reason)])
+
+
+def decode_review(data: bytes) -> dict[str, Any]:
+    ref, seller, payer, micros, score, reason_hash = decode(_REVIEW_TYPES, data)
+    return {"payment_ref": "0x" + ref.hex(), "seller": to_checksum_address(seller), "payer": to_checksum_address(payer),
+            "amount_micros": micros, "score": score, "reason_hash": "0x" + reason_hash.hex()}
+
+
+def register_calldata(resolver: str, schema: str = REVIEW_SCHEMA, revocable: bool = True) -> str:
+    return "0x" + (selector(_REGISTER) + encode(["string", "address", "bool"], [schema, resolver, revocable])).hex()
+
+
+def attest_calldata(schema: str, recipient: str, data: bytes, *, revocable: bool = True) -> str:
+    """EAS.attest(AttestationRequest) for one review: no expiry, no reference, no value."""
+    request = (bytes.fromhex(schema.removeprefix("0x")), (to_checksum_address(recipient), 0, revocable, ZERO32, data, 0))
+    return "0x" + (selector(_ATTEST) + encode(["(bytes32,(address,uint64,bool,bytes32,bytes,uint256))"], [request])).hex()
