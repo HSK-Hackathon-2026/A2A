@@ -44,8 +44,10 @@ def _error_code(text: str) -> int | None:
             return j["code"]
     except ValueError:
         pass
-    m = re.search(r"code\D{0,4}(\d{4,6})\b", text)
-    return int(m.group(1)) if m else None
+    # only a number the server calls a code: a bare 30043 can be a duration or an amount, and reading it as
+    # "quote expired" would report a payment the server may have taken as one it refused
+    found = set(re.findall(r"""(?<![A-Za-z])code["'\s:=]{0,4}([1-9][0-9]{3,5})(?![0-9.])""", text, re.I | re.A))
+    return int(found.pop()) if len(found) == 1 else None
 
 
 def _message_for(response: httpx.Response, rpc_id: int) -> dict[str, Any]:

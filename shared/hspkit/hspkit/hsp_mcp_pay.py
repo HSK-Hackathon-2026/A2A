@@ -39,6 +39,7 @@ from .hsp_mcp_checks import (
     verdict,
     violations,
 )
+from .mandate import typed_data_hash
 from .merchant import money
 from .networks import X402_METHOD, Token
 from .policy import Check
@@ -62,6 +63,7 @@ class PayResult:
     attribution_verified: bool | None = None
     payment: dict[str, Any] | None = None
     signed_until: int | None = None  # unix time until which a signature made in this run stays usable
+    signed_hash: str | None = None  # EIP-712 digest of what the wallet signed: evidence of the exact terms
     checks: list[Check] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -118,10 +120,14 @@ def _alive(until: int | None, at: datetime) -> int:
 
 async def pay_order(client: HspMcpClient, flow_id: str, expected: Expected, *, sign: Signer, approve: Approver,
                     clock: Callable[[], datetime] = now, wait_for: frozenset[str] = SETTLED,
-                    timeout: float = 120.0, poll: float = 2.0, prior_signed_until: int | None = None) -> PayResult:
+                    timeout: float = 120.0, poll: float = 2.0, prior_signed_until: int | None = None,
+                    on_signing: Callable[[int], Any] | None = None) -> PayResult:
+    """``prior_signed_until``: deadline of a signature this payer may still have out (from any earlier run).
+    ``on_signing(deadline)`` is called right before the wallet signs; the caller must write the deadline down
+    there, so that a crash after this point cannot lose it."""
     res = PayResult("failed", flow_id=flow_id, signed_until=prior_signed_until)
     if _alive(prior_signed_until, clock()):
-        return res.stop("failed", f"이 주문에는 앞서 만든 서명이 아직 {_alive(prior_signed_until, clock())}초 유효합니다. "
+        return res.stop("failed", f"앞서 만든 서명이 아직 {_alive(prior_signed_until, clock())}초 유효합니다. "
                                   "이중 결제를 막기 위해 그 뒤에 다시 결제하세요")
     try:
         cfg = await client.get_chain_config()
@@ -133,6 +139,12 @@ async def pay_order(client: HspMcpClient, flow_id: str, expected: Expected, *, s
         if tok is None or verdict(res.checks) == "deny":
             return res.stop("blocked", summary(res.checks))
         for attempt in (1, 2):
+            if attempt == 2:  # before a second quote: the order may have been paid or closed in the meantime
+                order = await client.get_order(flow_id)
+                order_checks = check_order(expected, order, cfg)
+                if verdict(order_checks) == "deny":
+                    res.checks = list(order_checks)
+                    return res.stop("blocked", summary(res.checks))
             prepared = await client.prepare_payment(flow_id, expected.payer, tok.protocol)
             res.token_total_raw = str(prepared.get("token_total_raw"))
             res.checks = order_checks + check_quote(expected, order, prepared, cfg, clock())
@@ -147,15 +159,21 @@ async def pay_order(client: HspMcpClient, flow_id: str, expected: Expected, *, s
                 if attempt == 1:
                     continue
                 return res.stop("failed", "승인을 기다리는 동안 견적이 만료되었습니다")
-            signature = await _maybe(sign(to_sign))
-            res.signed_until = signed_deadline(to_sign) or 0
+            deadline = signed_deadline(to_sign) or 0
+            if on_signing is not None:
+                await _maybe(on_signing(deadline))
+            try:
+                signature = await _maybe(sign(to_sign))
+            except Exception as e:  # noqa: BLE001 - the signer failed, so no signature left this process
+                return res.stop("failed", f"서명하지 못했습니다({e})")
+            res.signed_until, res.signed_hash = deadline, typed_data_hash(to_sign)
             # from here on the server may hold a usable signature, whatever happens next
-            kept = "서명은 만들어져 서버로 갔고 제출은 하지 않았습니다. 서명이 만료될 때까지 이 주문을 다시 결제하지 마세요"
+            kept = "서명은 만들어져 서버로 갔고 제출은 하지 않았습니다. 서명이 만료될 때까지 다시 결제하지 마세요"
             try:
                 final = await client.finalize_payment(signature, prepared)
             except HspMcpError as e:
                 if e.kind == "tool":
-                    raise
+                    return res.stop("failed", f"finalize_payment: {e} — {kept}")
                 return res.stop("unknown", f"finalize_payment 응답을 받지 못했습니다({e}). {kept}")
             final_checks = check_final(expected, to_sign, final, int(facts["token_total_raw"]))
             res.checks = res.checks + final_checks
@@ -172,12 +190,16 @@ async def pay_order(client: HspMcpClient, flow_id: str, expected: Expected, *, s
             except HspMcpError as e:
                 if e.kind != "tool":  # no answer from the server: the payment may have been accepted
                     return res.stop("unknown", f"제출 응답을 받지 못했습니다({e}). 접수됐을 수 있으니 track_payment 로 확인하세요")
-                if not (e.quote_expired and attempt == 1):
-                    raise
+                if not e.quote_expired:
+                    # an error after the server had the signed payment in hand: it does not prove nothing was taken
+                    return res.stop("unknown", f"제출이 오류로 끝났습니다({e}). 서버가 서명된 결제를 받은 뒤라 접수됐을 수 "
+                                               "있습니다. track_payment 로 확인하고, 서명이 만료될 때까지 다시 결제하지 마세요")
                 left = _alive(res.signed_until, clock())
                 if left > 0:
                     return res.stop("failed", f"견적이 만료됐지만 앞에서 만든 서명이 아직 {left}초 유효합니다. "
                                               "이중 결제를 막기 위해 그 뒤에 다시 결제하세요")
+                if attempt == 2:
+                    return res.stop("failed", f"견적이 두 번 만료됐습니다({e}). 주문을 새로 만들어 결제하세요")
     except HspMcpError as e:
         return res.stop("failed", f"{e.tool + ': ' if e.tool else ''}{e}")
     try:

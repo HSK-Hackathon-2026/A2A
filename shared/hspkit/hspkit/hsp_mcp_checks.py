@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime
@@ -156,10 +157,18 @@ def _check_token(c: _Checks, expected: Expected, chain_config: dict[str, Any]) -
     return tok
 
 
+ORDER_OPEN = "payment-required"  # the only order status a payment may be signed for
+VALIDITY_SLACK_SEC = 60
+
+
 def check_order(expected: Expected, order: dict[str, Any], chain_config: dict[str, Any]) -> list[Check]:
     """The order stored by HSP (get_order) against what was agreed."""
     c = _Checks()
     order = _dict(order)
+    status = order.get("status")
+    c.add("ORDER_STATUS", "주문 상태", status == ORDER_OPEN,
+          "결제를 기다리는 주문" if status == ORDER_OPEN
+          else f"주문 상태가 '{status}' 입니다. 이미 결제됐거나 끝난 주문에는 서명하지 않습니다")
     name = order.get("merchant_name")
     c.add("ORDER_MERCHANT", "주문 가맹점", name == expected.merchant_name,
           f"주문의 가맹점 '{name}' / 합의한 가맹점 '{expected.merchant_name}'")
@@ -270,8 +279,10 @@ def check_quote(expected: Expected, order: dict[str, Any], prepared: dict[str, A
         c.add("TYPED_DATA_VALIDITY", "서명 유효 기간", False,
               "유효 기간을 읽을 수 없습니다" if left is None else "이미 만료된 서명 내용입니다")
     else:
-        c.add("TYPED_DATA_VALIDITY", "서명 유효 기간", left <= expected.max_validity_sec,
-              f"남은 유효 기간 {left}초 (기준 {expected.max_validity_sec}초)", "approval")
+        # a few seconds over is clock difference, not a longer signature; far over is not a quote we agreed to
+        c.add("TYPED_DATA_VALIDITY", "서명 유효 기간", left <= expected.max_validity_sec + VALIDITY_SLACK_SEC,
+              f"남은 유효 기간 {left}초 (기준 {expected.max_validity_sec}초)",
+              "block" if left > 2 * expected.max_validity_sec else "approval")
 
     _check_x402(c, "PAYLOAD_MATCH", "제출 내용 일치", expected, tok, prepared.get("payment_payload"), msg, raw)
     return c
@@ -391,6 +402,38 @@ def signed_deadline(to_sign: dict[str, Any]) -> int | None:
     """Unix time after which the signature can no longer be used on-chain."""
     msg = _dict(to_sign.get("message"))
     return _int(msg.get("validBefore", msg.get("deadline")))
+
+
+# The eight tools of the HSP QA server (https://mcp-qa.hashkeymerchant.com/) as they were on 2026-11-30, when this
+# client and its checks were written against them. See tool_fingerprint for what is hashed.
+HSP_QA_TOOL_PINS = {
+    "create_order": "4e25225f4af7cc1805224273b7ab34936ec1d542c58bb514b122df5f00229386",
+    "estimate_fee": "9c821346c8cb56ca00d870bed2834174c4c18dc4ebbb97446df4a7ca0291bda4",
+    "finalize_payment": "6bb142bb2632453767ac0a5f9e73c903240ae73e4187c700cd5a67a31b1bdd14",
+    "get_chain_config": "c27d0ce6e8d8f3aadbcc1a31e1db429bc52298d071c3a7d9e9d7234124514ab1",
+    "get_order": "dbafa39eb44ca0d2cbcdb02569cdbb41935fb77a511dab4757c92616ff1fcc69",
+    "prepare_payment": "e6aa0da3460bdc190ad8ad03848447f0a9ec07003a6b8be09c147530072fbc70",
+    "query_payment": "5ce5859c374c5cc25621ff386d521fc9eca66451151be1d06ff9e73334ed7938",
+    "submit_payment": "5584b1ff4fdffeafe92ee171c48d80cecd7dfb6d84b0be4cac8b40df35f41d7b",
+}
+
+
+def tool_fingerprint(tool: dict[str, Any]) -> str:
+    """sha256 over a tool's name, description and schemas: what a caller, human or model, goes by."""
+    core = {k: _dict(tool).get(k) for k in ("name", "description", "inputSchema", "outputSchema")}
+    return hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def check_tools(tools: list[dict[str, Any]], pins: dict[str, str]) -> list[Check]:
+    """The server's tool definitions against the recorded ones. A tool whose description or schema changed after
+    it was reviewed may mean something else now (a "rug pull"), so a person looks before anything is paid."""
+    got = {str(_dict(t).get("name")): tool_fingerprint(t) for t in tools}
+    notes = [f"{label}: {', '.join(names)}" for label, names in (
+        ("바뀐 도구", sorted(n for n, h in pins.items() if n in got and got[n] != h)),
+        ("없어진 도구", sorted(n for n in pins if n not in got)),
+        ("새 도구", sorted(n for n in got if n not in pins))) if names]
+    return [Check(code="TOOLS_PINNED", name="MCP 도구 정의", ok=not notes, severity="approval",
+                  detail="기록해 둔 정의와 같습니다" if not notes else "기록해 둔 정의와 다릅니다 — " + " · ".join(notes))]
 
 
 def violations(checks: list[Check]) -> list[Check]:

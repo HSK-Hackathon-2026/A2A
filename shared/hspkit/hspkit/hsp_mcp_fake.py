@@ -58,7 +58,7 @@ class FakeHspMcp:
         self.clock, self.quote_ttl, self.signature_ttl = clock, quote_ttl, signature_ttl
         self.orders: dict[str, dict[str, Any]] = {}
         self.tamper: dict[str, Any] = {}  # lies; see _get_chain_config, _get_order, _prepare_payment, _finalize_payment
-        self.inject: dict[str, str] = {}  # tool → "refuse" (fail before it runs) | "drop" (run it, lose the reply)
+        self.inject: dict[str, str] = {}  # tool → "refuse" (fail before it runs) | "drop" (run it, lose the reply) | "error" (run it, answer with an error)
         self.calls: list[str] = []
         self.submitted: list[dict[str, Any]] = []
         self.signatures: list[dict[str, Any]] = []  # every signature the server ever received
@@ -101,6 +101,8 @@ class FakeHspMcp:
                 result = {"isError": True, "content": [{"type": "text", "text": json.dumps({"code": e.code, "msg": str(e)})}]}
             if fault == "drop":
                 raise httpx.ReadTimeout("no reply", request=request)
+            if fault == "error":  # the tool ran, and the server still answers with an error
+                result = {"isError": True, "content": [{"type": "text", "text": "internal error, please retry"}]}
         else:
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}})
         data = json.dumps({"jsonrpc": "2.0", "id": rid, "result": result})
