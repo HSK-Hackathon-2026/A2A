@@ -8,14 +8,20 @@
     .venv/bin/python scripts/review-attest.py show --seller 0x…
 
 The signing key is the gateway relayer's (the testnet gas wallet in hsp-gateway-sandbox/.secrets) unless
---key-file names another one. That address deploys the resolver, owns it, and is its registered attester.
+--key-file names another one; with --key-file the HSK_RELAYER_KEY environment variable is ignored. The signer
+deploys the resolver and is its attester. --owner names the address that may manage attesters: on testnet it
+defaults to the signer, on mainnet it must be a different address, and the relayer key is not accepted there.
+
 Commands that send a transaction show what they send and ask for the network name to be typed back; without a
-terminal they refuse. Mainnet needs --allow-mainnet. Results are kept in contracts/deployments/<network>.json.
+terminal they refuse. Mainnet needs --allow-mainnet. Results are kept in contracts/deployments/<network>.json,
+written as soon as the contract is deployed, so a run that stopped before the schema was registered resumes.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -106,11 +112,42 @@ def load_deployment(chain: Chain) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def creation_code(attester: str) -> str:
+def creation_code(owner: str, attester: str) -> str:
+    if shutil.which("forge"):  # never deploy a build that is older than the source
+        built = subprocess.run(["forge", "build", "--offline"], cwd=ROOT / "contracts", capture_output=True, text=True)
+        if built.returncode != 0:
+            sys.exit(f"{BAD} forge build 실패:\n{built.stderr[-800:]}")
     if not ARTIFACT.exists():
         sys.exit(f"{BAD} 컴파일 결과가 없습니다. 먼저 (cd contracts && forge build) 를 실행하세요")
     bytecode = json.loads(ARTIFACT.read_text(encoding="utf-8"))["bytecode"]["object"]
-    return bytecode + encode(["address", "address"], [EAS_ADDRESS, attester]).hex()
+    return bytecode + encode(["address", "address", "address"], [EAS_ADDRESS, owner, attester]).hex()
+
+
+def signing_key(key_file: str | None, mainnet: bool) -> str:
+    """With --key-file, that file and nothing else. Otherwise the gateway relayer key, which is testnet-only."""
+    if key_file:
+        path = Path(key_file)
+        if not path.exists():
+            sys.exit(f"{BAD} 키 파일이 없습니다: {path}")
+        return json.loads(path.read_text(encoding="utf-8"))["key"]
+    if mainnet:
+        sys.exit(f"{BAD} 메인넷에서는 게이트웨이 relayer 키를 쓰지 않습니다. --key-file 로 전용 키를 지정하세요")
+    if not relayer_key_file().exists():
+        sys.exit(f"{BAD} 키 파일이 없습니다: {relayer_key_file()}")
+    return load_relayer_key(create=False)
+
+
+def verify_deployment(chain: Chain, resolver: str, owner: str) -> str:
+    """Read the deployed contract back: it must be the one we meant to deploy."""
+    (schema,) = chain.call(resolver, "SCHEMA()", [], [], ["string"])
+    (eas,) = chain.call(resolver, "eas()", [], [], ["address"])
+    (got_owner,) = chain.call(resolver, "owner()", [], [], ["address"])
+    (uid,) = chain.call(resolver, "schemaUid()", [], [], ["bytes32"])
+    expected = schema_uid(REVIEW_SCHEMA, resolver)
+    if (schema != REVIEW_SCHEMA or to_checksum_address(eas) != to_checksum_address(EAS_ADDRESS)
+            or to_checksum_address(got_owner) != to_checksum_address(owner) or "0x" + uid.hex() != expected):
+        sys.exit(f"{BAD} 배포된 컨트랙트가 기대와 다릅니다 (schema/eas/owner/schemaUid). 이 주소를 쓰지 마세요: {resolver}")
+    return expected
 
 
 def main() -> int:
@@ -119,6 +156,7 @@ def main() -> int:
     ap.add_argument("--network", default="hashkey-testnet", choices=sorted(NETWORKS))
     ap.add_argument("--allow-mainnet", action="store_true")
     ap.add_argument("--key-file", help="JSON key file like the gateway relayer's (default: that file)")
+    ap.add_argument("--owner", help="address that will manage attesters (default on testnet: the signer)")
     ap.add_argument("--ref", help="payment reference: an invocation id or an HSP flow_id")
     ap.add_argument("--seller")
     ap.add_argument("--payer")
@@ -143,34 +181,52 @@ def main() -> int:
             print(f"  결제 {a.ref}: 보증서 0x{uid.hex()}")
         return 0
 
-    key_path = Path(a.key_file) if a.key_file else relayer_key_file()
-    if not key_path.exists():
-        sys.exit(f"{BAD} 키 파일이 없습니다: {key_path}")
-    key = load_relayer_key(key_path, create=False)
+    mainnet = bool(chain.spec.get("mainnet"))
+    key = signing_key(a.key_file, mainnet)
     me = Account.from_key(key).address
+    owner = to_checksum_address(a.owner) if a.owner else me
+    if mainnet and a.command in ("plan", "deploy") and owner == me:
+        sys.exit(f"{BAD} 메인넷에서는 --owner 로 서명 키와 다른 주소를 지정하세요 (소유자 키와 기록자 키를 분리)")
     balance = int(chain.rpc("eth_getBalance", [me, "latest"]), 16)
     print(f"{chain.name} (chain {chain.spec['chain_id']})  서명 주소 {me}  잔액 {balance / 1e18:.6f} HSK")
 
     if a.command in ("plan", "deploy"):
-        code = creation_code(me)
-        gas, price = chain.estimate(me, None, code)
-        need = gas * 12 // 10 * price
-        print(f"  배포 예상 가스 {gas:,} × {price / 1e9:.4f} gwei ≈ {need / 1e18:.6f} HSK (스키마 등록은 그보다 훨씬 적음)")
-        if a.command == "plan":
-            print(f"  {OK if balance > need * 2 else WARN} 잔액 {'충분' if balance > need * 2 else '부족: faucet 에서 HSK 를 받으세요'}")
-            return 0
-        if not confirm(chain, "컨트랙트 배포 거래를"):
-            return 1
-        receipt = chain.send(key, None, code)
-        resolver = to_checksum_address(receipt["contractAddress"])
-        print(f"{OK} ReviewResolver {resolver}")
-        uid = schema_uid(REVIEW_SCHEMA, resolver)
-        reg = chain.send(key, SCHEMA_REGISTRY_ADDRESS, register_calldata(resolver))
-        record = {"network": chain.name, "chain_id": chain.spec["chain_id"], "resolver": resolver, "schema_uid": uid,
-                  "schema": REVIEW_SCHEMA, "eas": EAS_ADDRESS, "owner": me, "attester": me,
-                  "deploy_tx": receipt["transactionHash"], "register_tx": reg["transactionHash"]}
         path = deployment_file(chain)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        record = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        if record and record.get("register_tx"):
+            sys.exit(f"{WARN} 이미 배포돼 있습니다: {record['resolver']} (기록 {path}). 새로 배포하려면 그 파일을 옮기세요")
+        print(f"  소유자 {owner}" + ("  (서명 키와 같음: 테스트넷에서만 권장)" if owner == me else ""))
+        if record is None:
+            code = creation_code(owner, me)
+            gas, price = chain.estimate(me, None, code)
+            need = gas * 12 // 10 * price
+            print(f"  배포 예상 가스 {gas:,} × {price / 1e9:.4f} gwei ≈ {need / 1e18:.6f} HSK (스키마 등록은 그보다 훨씬 적음)")
+            if a.command == "plan":
+                print(f"  {OK if balance > need * 2 else WARN} 잔액 {'충분' if balance > need * 2 else '부족: faucet 에서 HSK 를 받으세요'}")
+                return 0
+            if not confirm(chain, "컨트랙트 배포 거래를"):
+                return 1
+            receipt = chain.send(key, None, code)
+            resolver = to_checksum_address(receipt["contractAddress"])
+            uid = verify_deployment(chain, resolver, owner)
+            record = {"network": chain.name, "chain_id": chain.spec["chain_id"], "resolver": resolver, "schema_uid": uid,
+                      "schema": REVIEW_SCHEMA, "eas": EAS_ADDRESS, "owner": owner, "attester": me,
+                      "deploy_tx": receipt["transactionHash"], "register_tx": None}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")  # before the second transaction
+            print(f"{OK} ReviewResolver {resolver}")
+        elif a.command == "plan":
+            print(f"  {WARN} 컨트랙트는 배포됐고 스키마 등록이 남았습니다: {record['resolver']}. deploy 를 다시 실행하면 이어서 합니다")
+            return 0
+        resolver, uid = record["resolver"], record["schema_uid"]
+        (found,) = chain.call(SCHEMA_REGISTRY_ADDRESS, "getSchema(bytes32)", ["bytes32"], [bytes.fromhex(uid[2:])],
+                              ["(bytes32,address,bool,string)"])
+        if "0x" + found[0].hex() == uid:  # someone (or an earlier run) already registered exactly this schema
+            record["register_tx"] = "already-registered"
+        else:
+            if not confirm(chain, "스키마 등록 거래를"):
+                return 1
+            record["register_tx"] = chain.send(key, SCHEMA_REGISTRY_ADDRESS, register_calldata(resolver))["transactionHash"]
         path.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
         print(f"{OK} 스키마 {uid}\n  기록 {path}\n  {chain.spec['explorer']}/address/{resolver}")
         return 0

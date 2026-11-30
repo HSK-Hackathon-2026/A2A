@@ -18,11 +18,14 @@ struct Attestation {
 /// @title ReviewResolver — EAS schema resolver for reviews of paid agent calls
 /// @notice A review is written to EAS (predeployed on HashKey Chain) as an attestation under a schema that points
 /// here. This contract decides which attestations that schema accepts:
+///  - only attestations under this resolver's own schema (`schemaUid`), revocable and without expiry;
 ///  - only an attester the owner registered may write (the market's review gate, which has checked off-chain that
 ///    the payment exists, is settled, and that the reviewer is its payer);
 ///  - one review per payment, for good: a revoked review does not free the payment for another one;
 ///  - the score is 1 to 5, the seller is the attestation's recipient, and a seller cannot be its own payer.
 /// It also keeps a per-seller count and score sum, so anyone can read a seller's record from the chain.
+/// @dev The owner only manages attesters. Keep the owner key apart from the attester key: an attester key that
+/// leaks can write and revoke reviews until the owner removes it, and what it revoked stays revoked.
 contract ReviewResolver {
     /// @notice The EAS schema this resolver expects. `reasonHash` is the keccak256 of the review text, which
     /// stays off-chain; `amountMicros` is the price paid in millionths of a US dollar.
@@ -31,6 +34,8 @@ contract ReviewResolver {
     string public constant version = "1.0.0";
 
     address public immutable eas;
+    /// @notice UID of the one schema this resolver serves: keccak256(abi.encodePacked(SCHEMA, this, true)).
+    bytes32 public immutable schemaUid;
     address public owner;
     address public pendingOwner;
 
@@ -69,6 +74,8 @@ contract ReviewResolver {
     error RecipientNotSeller();
     error AlreadyReviewed();
     error UnknownReview();
+    error WrongSchema();
+    error BadTerms();
 
     modifier onlyEAS() {
         if (msg.sender != eas) revert NotEAS();
@@ -80,11 +87,12 @@ contract ReviewResolver {
         _;
     }
 
-    constructor(address eas_, address attester) {
-        if (eas_ == address(0)) revert ZeroAddress();
+    constructor(address eas_, address owner_, address attester) {
+        if (eas_ == address(0) || owner_ == address(0)) revert ZeroAddress();
         eas = eas_;
-        owner = msg.sender;
-        emit OwnershipTransferred(address(0), msg.sender);
+        schemaUid = keccak256(abi.encodePacked(SCHEMA, address(this), true));
+        owner = owner_;
+        emit OwnershipTransferred(address(0), owner_);
         if (attester != address(0)) {
             isAttester[attester] = true;
             emit AttesterSet(attester, true);
@@ -176,6 +184,10 @@ contract ReviewResolver {
     }
 
     function _record(Attestation calldata a) private {
+        // anyone can register another schema that points here; only ours counts
+        if (a.schema != schemaUid) revert WrongSchema();
+        // a review never expires and can always be withdrawn, so the counts here and EAS's view stay the same
+        if (a.expirationTime != 0 || !a.revocable) revert BadTerms();
         if (!isAttester[a.attester]) revert NotAttester();
         Review memory r = _decode(a.data);
         if (r.paymentRef == bytes32(0) || r.seller == address(0) || r.payer == address(0)) revert BadData();

@@ -1,4 +1,7 @@
 """Review attestations: the bytes we send must be the bytes ReviewResolver and EAS expect."""
+import re
+from pathlib import Path
+
 import pytest
 from eth_abi import decode
 from eth_utils import keccak
@@ -37,6 +40,20 @@ def test_review_data_is_six_static_words_and_round_trips():
 def test_score_outside_one_to_five_is_not_encoded(score):
     with pytest.raises(ValueError):
         review_data(ref="inv_1", seller=SELLER, payer=PAYER, amount_usd="1", score=score, reason="x")
+
+
+def test_schema_is_the_one_in_the_contract_and_the_uid_follows_eas_formula():
+    sol = (Path(__file__).resolve().parents[3] / "contracts" / "src" / "ReviewResolver.sol").read_text(encoding="utf-8")
+    in_contract = re.search(r'string public constant SCHEMA =\s*"([^"]+)"', sol)
+    assert in_contract and in_contract.group(1) == REVIEW_SCHEMA
+    packed = REVIEW_SCHEMA.encode() + bytes.fromhex(RESOLVER[2:]) + b"\x01"  # abi.encodePacked(string, address, bool)
+    assert schema_uid(REVIEW_SCHEMA, RESOLVER) == "0x" + keccak(packed).hex()
+
+
+@pytest.mark.parametrize("ref", ["", " inv_1", "inv_1 ", "inv 1", "inv_1\n", "inv\u200b_1", "x" * 129, None, 123])
+def test_payment_reference_has_one_spelling(ref):
+    with pytest.raises(ValueError):
+        payment_ref(ref)
 
 
 def test_schema_uid_changes_with_the_resolver():

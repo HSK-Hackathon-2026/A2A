@@ -16,6 +16,10 @@ contract MockEAS {
     function revoke(ReviewResolver r, Attestation calldata a) external returns (bool) {
         return r.revoke(a);
     }
+
+    function multiRevoke(ReviewResolver r, Attestation[] calldata list, uint256[] calldata values) external returns (bool) {
+        return r.multiRevoke(list, values);
+    }
 }
 
 /// @dev Anyone who is neither EAS nor the owner.
@@ -45,23 +49,24 @@ contract ReviewResolverTest {
 
     function setUp() public {
         eas = new MockEAS();
-        res = new ReviewResolver(address(eas), ATTESTER);
+        res = new ReviewResolver(address(eas), address(this), ATTESTER);
         stranger = new Stranger();
     }
 
     function _att(bytes32 ref, address seller, address payer, uint8 score, address attester)
         internal
-        pure
+        view
         returns (Attestation memory a)
     {
         a.uid = keccak256(abi.encode(ref, score, attester));
+        a.schema = res.schemaUid();
         a.recipient = seller;
         a.attester = attester;
         a.revocable = true;
         a.data = abi.encode(ref, seller, payer, uint64(1_000_000), score, keccak256("good work"));
     }
 
-    function _good() internal pure returns (Attestation memory) {
+    function _good() internal view returns (Attestation memory) {
         return _att(REF, SELLER, PAYER, 4, ATTESTER);
     }
 
@@ -176,6 +181,38 @@ contract ReviewResolverTest {
         require(res.reviewCount(SELLER) == 2 && res.averageTimes100(SELLER) == 300, "two reviews, average 3.00");
     }
 
+    function testOnlyThisResolversOwnSchemaCounts() public {
+        require(res.schemaUid() == keccak256(abi.encodePacked(res.SCHEMA(), address(res), true)), "uid formula");
+        Attestation memory a = _good();
+        a.schema = keccak256(abi.encodePacked(res.SCHEMA(), address(res), false)); // same fields, not revocable
+        require(_rejected(a), "another schema pointing at this resolver");
+        a.schema = bytes32(0);
+        require(_rejected(a), "no schema");
+    }
+
+    function testReviewsDoNotExpireAndCanAlwaysBeWithdrawn() public {
+        Attestation memory a = _good();
+        a.expirationTime = uint64(block.timestamp + 1 days);
+        require(_rejected(a), "expiring review");
+        a = _good();
+        a.revocable = false;
+        require(_rejected(a), "review that cannot be revoked");
+    }
+
+    function testRemovedAttestersReviewCanStillBeRevokedAndBatchRevokeCounts() public {
+        Attestation[] memory list = new Attestation[](2);
+        uint256[] memory values = new uint256[](2);
+        list[0] = _good();
+        list[1] = _att(keccak256("flow-2"), SELLER, address(0xCA401), 2, ATTESTER);
+        require(eas.multiAttest(res, list, values), "two reviews");
+        res.setAttester(ATTESTER, false); // the attester is removed; what it wrote can still be withdrawn
+        require(eas.multiRevoke(res, list, values), "batch revoke");
+        require(res.reviewCount(SELLER) == 0 && res.scoreSum(SELLER) == 0, "both removed");
+        try eas.multiRevoke(res, list, values) returns (bool) {
+            revert("batch revoked twice");
+        } catch {}
+    }
+
     function testOnlyTheOwnerManagesAttesters() public {
         try stranger.setAttester(res, address(stranger)) {
             revert("a stranger registered an attester");
@@ -190,6 +227,7 @@ contract ReviewResolverTest {
         try stranger.accept(res) {
             revert("ownership taken without an offer");
         } catch {}
+        res.transferOwnership(address(0xDEAD)); // a wrong address offered first can simply be replaced
         res.transferOwnership(address(stranger));
         require(res.owner() == address(this), "still the old owner until accepted");
         stranger.accept(res);

@@ -37,6 +37,11 @@ interface IEAS {
     function getAttestation(bytes32 uid) external view returns (Attestation memory);
 }
 
+/// @dev The one forge cheatcode used here: report a test as skipped instead of passing it without running it.
+interface Vm {
+    function skip(bool) external;
+}
+
 /// @dev Someone who is not a registered attester, going through the real EAS.
 contract Outsider {
     function attest(IEAS eas, AttestationRequest calldata req) external returns (bytes32) {
@@ -46,10 +51,11 @@ contract Outsider {
 
 /// Against the EAS that is actually deployed on HashKey Chain. Run with a fork:
 ///   forge test --match-contract Fork --fork-url https://testnet.hsk.xyz
-/// Without a fork there is no EAS at the predeploy address and every test passes without doing anything.
+/// Without a fork there is no EAS at the predeploy address and every test is reported as skipped.
 contract ReviewResolverForkTest {
     ISchemaRegistry constant REGISTRY = ISchemaRegistry(0x4200000000000000000000000000000000000020);
     IEAS constant EAS = IEAS(0x4200000000000000000000000000000000000021);
+    Vm constant VM = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
     address constant SELLER = address(0x5E11E4);
     address constant PAYER = address(0xB0B);
 
@@ -60,7 +66,7 @@ contract ReviewResolverForkTest {
     function setUp() public {
         forked = address(EAS).code.length > 0;
         if (!forked) return;
-        res = new ReviewResolver(address(EAS), address(this)); // this test contract is the registered attester
+        res = new ReviewResolver(address(EAS), address(this), address(this)); // this test is owner and attester
         schema = REGISTRY.register(res.SCHEMA(), address(res), true);
     }
 
@@ -73,13 +79,30 @@ contract ReviewResolverForkTest {
         return AttestationRequest(schema, AttestationRequestData(seller, 0, true, bytes32(0), data, 0));
     }
 
-    function testForkSchemaUidIsWhatWeComputeOffChain() public view {
-        if (!forked) return;
+    function testForkSchemaUidIsWhatWeComputeOffChain() public {
+        if (!forked) return VM.skip(true);
         require(schema == keccak256(abi.encodePacked(res.SCHEMA(), address(res), true)), "schema uid formula");
+        require(schema == res.schemaUid(), "the resolver expects the uid the registry assigned");
+    }
+
+    function testForkOtherSchemaOnThisResolverIsRejected() public {
+        if (!forked) return VM.skip(true);
+        bytes32 other = REGISTRY.register(res.SCHEMA(), address(res), false); // same fields, not revocable
+        bytes memory data = abi.encode(keccak256("flow-fork-7"), SELLER, PAYER, uint64(1), uint8(5), keccak256("x"));
+        AttestationRequest memory req = AttestationRequest(other, AttestationRequestData(SELLER, 0, false, bytes32(0), data, 0));
+        try EAS.attest(req) returns (bytes32) {
+            revert("a review under another schema was counted");
+        } catch {}
+        AttestationRequest memory expiring = _request(keccak256("flow-fork-8"), SELLER, PAYER, 5);
+        expiring.data.expirationTime = uint64(block.timestamp + 1 days);
+        try EAS.attest(expiring) returns (bytes32) {
+            revert("an expiring review was counted");
+        } catch {}
+        require(res.reviewCount(SELLER) == 0, "nothing counted");
     }
 
     function testForkRealEasWritesAReviewThroughTheResolver() public {
-        if (!forked) return;
+        if (!forked) return VM.skip(true);
         bytes32 ref = keccak256("flow-fork-1");
         bytes32 uid = EAS.attest(_request(ref, SELLER, PAYER, 5));
         require(res.reviewOf(ref) == uid, "the resolver saw the uid EAS assigned");
@@ -89,7 +112,7 @@ contract ReviewResolverForkTest {
     }
 
     function testForkRealEasRejectsWhatTheResolverRejects() public {
-        if (!forked) return;
+        if (!forked) return VM.skip(true);
         bytes32 ref = keccak256("flow-fork-2");
         EAS.attest(_request(ref, SELLER, PAYER, 4));
         try EAS.attest(_request(ref, SELLER, PAYER, 5)) returns (bytes32) {
@@ -109,7 +132,7 @@ contract ReviewResolverForkTest {
     }
 
     function testForkRevokeThroughRealEas() public {
-        if (!forked) return;
+        if (!forked) return VM.skip(true);
         bytes32 ref = keccak256("flow-fork-6");
         bytes32 uid = EAS.attest(_request(ref, SELLER, PAYER, 2));
         EAS.revoke(RevocationRequest(schema, RevocationRequestData(uid, 0)));

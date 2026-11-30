@@ -7,6 +7,9 @@
     # real payment (testnet): every step asks before it acts
     .venv/bin/python scripts/hsp-mcp-pay.py --merchant "Team Name" --pay-to 0x… --payer 0x… --amount 1.00
 
+    # pay from a key file instead of a guard wallet (e.g. the gateway's testnet relayer wallet)
+    .venv/bin/python scripts/hsp-mcp-pay.py --merchant "Team Name" --pay-to 0x… --key-file path/to/key.json --amount 1.00
+
     # pay an order that already exists, or only look at its status
     .venv/bin/python scripts/hsp-mcp-pay.py --merchant "Team Name" --pay-to 0x… --payer 0x… --amount 1.00 --flow FLOW_ID
     .venv/bin/python scripts/hsp-mcp-pay.py --merchant "Team Name" --track FLOW_ID
@@ -38,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_market.guard.custody import Custody
+from eth_account import Account
 from hspkit.db import Database
 from hspkit.hsp_mcp import MCP_QA_URL, HspMcpClient, HspMcpError
 from hspkit.hsp_mcp_checks import Expected
@@ -76,6 +80,13 @@ def record_path(flow_id: str) -> Path:
     """The record file for a flow. The id comes from the server, so it never decides the directory."""
     name = flow_id if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", flow_id or "") else "flow-" + hashlib.sha256((flow_id or "").encode()).hexdigest()[:16]
     return ROOT / "logs" / "hsp-mcp-payments" / f"{name}.json"
+
+
+def key_from_file(path: str) -> str:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))["key"]
+    except (OSError, ValueError, KeyError):
+        sys.exit(f'{BAD} 키 파일을 읽지 못했습니다: {path}  ({{"key": "0x…"}} 형식이어야 합니다)')
 
 
 def guard_wallet(data_dir: Path, address: str) -> dict[str, Any]:
@@ -129,6 +140,7 @@ async def main() -> int:
     ap.add_argument("--merchant", required=True, help="team name: payments are attributed to it, so it must match exactly")
     ap.add_argument("--pay-to", help="recipient address")
     ap.add_argument("--payer", help="address of a wallet kept by the Spend Guard on this machine")
+    ap.add_argument("--key-file", help='pay from this JSON key file ({"key": "0x…"}) instead of a guard wallet')
     ap.add_argument("--amount", default="1.00", help="price in USD")
     ap.add_argument("--label", default="agent call")
     ap.add_argument("--network", default="sepolia")
@@ -153,9 +165,17 @@ async def main() -> int:
             exp = Expected(a.merchant, "", a.amount, "", token.chain_id, token.contract)
             show(await track_payment(client, exp, a.track, timeout=a.timeout))
             return 0
-        if not (a.pay_to and a.payer):
-            sys.exit("--pay-to 와 --payer 가 필요합니다")
-        wallet = guard_wallet(Path(a.data_dir), a.payer)
+        if not (a.pay_to and (a.payer or a.key_file)):
+            sys.exit("--pay-to 와, --payer 또는 --key-file 이 필요합니다")
+        file_key: str | None = None
+        if a.key_file:
+            file_key = key_from_file(a.key_file)
+            address = Account.from_key(file_key).address
+            if a.payer and a.payer.lower() != address.lower():
+                sys.exit(f"{BAD} --payer 가 키 파일의 주소({address})와 다릅니다")
+            wallet = {"address": address, "label": f"키 파일 {Path(a.key_file).name}", "frozen": 0, "enc_key": None}
+        else:
+            wallet = guard_wallet(Path(a.data_dir), a.payer)
         if wallet["frozen"]:
             sys.exit(f"{BAD} 지갑이 동결돼 있습니다: {wallet['label']}")
         print(f"HSP MCP {a.url}  프록시 {a.proxy or '없음'}")
@@ -195,7 +215,8 @@ async def main() -> int:
             return ask_typed("서명합니다." if step == "sign" else "HSP 에 제출합니다. 실제로 토큰이 나갑니다.", amount)
 
         def sign(to_sign: dict[str, Any]) -> str:
-            return sign_typed_data(Custody(Path(a.data_dir) / "guard").unseal(wallet["enc_key"]), to_sign)
+            key = file_key or Custody(Path(a.data_dir) / "guard").unseal(wallet["enc_key"])
+            return sign_typed_data(key, to_sign)
 
         exp = Expected(a.merchant, a.pay_to, a.amount, wallet["address"], token.chain_id, token.contract)
         try:

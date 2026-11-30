@@ -8,6 +8,7 @@ Pure encoding, no I/O. The review text stays off-chain; only its keccak256 goes 
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from eth_abi import decode, encode
@@ -35,7 +36,11 @@ def schema_uid(schema: str, resolver: str, revocable: bool = True) -> str:
 
 
 def payment_ref(ref: str) -> bytes:
-    """bytes32 key of a payment (an invocation id or an HSP flow_id): one review per key."""
+    """bytes32 key of a payment: one review per key. Use one kind of id for all reviews (the market's invocation
+    id), because the same payment under two different ids would count twice. The text must be the exact id:
+    no spaces, no other characters, so a look-alike spelling cannot make a second key."""
+    if not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9_:-]{1,128}", ref):
+        raise ValueError("payment reference must be 1-128 characters of A-Z a-z 0-9 _ : -")
     return keccak(text=ref)
 
 
