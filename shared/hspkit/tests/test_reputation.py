@@ -174,6 +174,8 @@ def test_one_buyer_cannot_lift_a_seller_however_many_reviews_it_writes():
 def test_dust_payments_do_not_count():
     c = compute_credit(SELLER, reviews(40, amount="0.001"))
     assert c.tier == "NEW" and c.counted == 0 and c.excluded["below_minimum"] == 40
+    cheap = compute_credit(SELLER, reviews(40, amount="0.0055"))  # the price of a real, cheap listing does count
+    assert cheap.counted == 40 and cheap.tier == "NEW"  # ... but 22 cents of sales is not a tier
 
 
 def test_self_dealing_does_not_count():
@@ -195,7 +197,8 @@ def test_one_large_payment_does_not_outweigh_many_buyers():
 
 
 def test_credit_grows_with_distinct_satisfied_buyers():
-    assert compute_credit(SELLER, reviews(3, per_payer=2)).tier == "BRONZE"
+    assert compute_credit(SELLER, reviews(3, per_payer=2, step_hours=6)).tier == "BRONZE"
+    assert compute_credit(SELLER, reviews(3, per_payer=2)).tier == "NEW"  # the same six reviews within six hours
     assert compute_credit(SELLER, established("SILVER", score=4)).tier == "SILVER"
     assert compute_credit(SELLER, established("GOLD")).tier == "GOLD"
     assert compute_credit(SELLER, established("GOLD", score=3)).tier == "NEW"  # many buyers, mediocre work
@@ -208,7 +211,8 @@ def test_many_wallets_trading_dust_do_not_reach_a_tier():
 
 def test_real_money_in_one_afternoon_is_not_enough_for_the_upper_tiers():
     c = compute_credit(SELLER, reviews(15, per_payer=2, amount="10.00", step_hours=0.1))  # $300 within three hours
-    assert c.tier == "BRONZE"
+    assert c.tier == "NEW"  # not even the first tier: every tier takes at least a day
+    assert compute_credit(SELLER, reviews(15, per_payer=2, amount="10.00", step_hours=1)).tier == "BRONZE"  # 30 hours
 
 
 def test_ceiling_follows_the_size_of_the_sellers_usual_sale():
@@ -218,9 +222,46 @@ def test_ceiling_follows_the_size_of_the_sellers_usual_sale():
 
 
 def test_one_unhappy_buyer_cannot_restrict_a_seller_alone():
-    assert compute_credit(SELLER, reviews(1, per_payer=3, score=1)).tier == "NEW"
-    assert compute_credit(SELLER, reviews(2, per_payer=3, score=1)).tier == "NEW"
-    assert compute_credit(SELLER, reviews(3, per_payer=1, score=1)).tier == "RESTRICTED"
+    assert compute_credit(SELLER, reviews(1, per_payer=3, score=1, step_hours=12)).tier == "NEW"
+    assert compute_credit(SELLER, reviews(2, per_payer=3, score=1, step_hours=12)).tier == "NEW"
+    assert compute_credit(SELLER, reviews(3, per_payer=1, score=1, step_hours=12)).tier == "RESTRICTED"
+
+
+def test_three_new_accounts_and_a_few_cents_cannot_restrict_a_seller_in_one_go():
+    burst = reviews(3, score=1, amount="0.055", step_hours=0.1)  # three accounts, 16 cents, twenty minutes
+    assert compute_credit(SELLER, burst).tier == "NEW"
+    assert compute_credit(SELLER, reviews(3, score=1, amount="0.055", step_hours=12)).tier == "NEW"  # a day, still cents
+    assert compute_credit(SELLER, reviews(3, score=1, amount="1.00", step_hours=0.1)).tier == "NEW"  # money, one burst
+    plan = payout_plan([Earning(r.payment_ref, r.amount_usd, r.created_at) for r in burst],
+                       compute_credit(SELLER, burst), burst, NOW + timedelta(days=2))
+    assert plan.releasable == [] and len(plan.disputed) == 3  # each badly reviewed payment is still kept back
+
+
+def test_sellers_older_good_reviews_do_not_make_a_fresh_burst_count_as_old_or_large():
+    happy = [Review("old", buyer(700), "5.00", 5, NOW - timedelta(days=3))]  # one honest sale three days ago
+    burst = reviews(3, score=1, amount="0.20", step_hours=0.05)  # three accounts, a few minutes, 60 cents
+    c = compute_credit(SELLER, happy + burst)
+    assert c.tier == "NEW" and c.counted == 4  # the time and money are measured over the bad reviews themselves
+    slow = reviews(3, score=1, amount="0.20", step_hours=12)  # the same complaints spread over a day
+    assert compute_credit(SELLER, happy[:0] + slow).tier == "RESTRICTED"
+
+
+def test_restricting_a_seller_takes_money_not_only_accounts():
+    cents = reviews(6, score=1, amount="0.01", step_hours=6)  # six accounts over a day and a half, six cents
+    assert compute_credit(SELLER, cents).tier == "NEW"  # accounts are free; without money behind them nothing moves
+    plan = payout_plan([Earning(r.payment_ref, r.amount_usd, r.created_at) for r in cents],
+                       compute_credit(SELLER, cents), cents, NOW + timedelta(days=2))
+    assert plan.releasable == [] and len(plan.disputed) == 6  # the seller is still not paid for those calls
+    assert compute_credit(SELLER, reviews(6, score=1, amount="0.10", step_hours=6)).tier == "RESTRICTED"  # 60 cents
+
+
+def test_dust_payments_cannot_pull_an_established_sellers_ceiling_down():
+    honest = reviews(6, per_payer=2, amount="5.00", step_hours=6)  # SILVER on $5 sales: ceiling $20
+    assert compute_credit(SELLER, honest).terms.max_price_usd == "20.00"
+    dust = reviews(80, per_payer=3, amount="0.003", start=1000, step_hours=0.01)  # 240 five-star reviews for 72 cents
+    c = compute_credit(SELLER, honest + dust)
+    assert c.tier == "SILVER" and c.terms.max_price_usd == "20.00"
+    assert compute_credit(SELLER, reviews(6, per_payer=2, amount="0.05", step_hours=6)).terms.max_price_usd == "1.00"
 
 
 def test_the_same_payment_counts_once_and_its_worst_review_stands():
@@ -237,7 +278,7 @@ def test_times_without_a_zone_are_read_as_utc():
 
 
 def test_bad_reviews_restrict_the_seller():
-    c = compute_credit(SELLER, reviews(4, score=1))
+    c = compute_credit(SELLER, reviews(4, score=1, step_hours=12))
     assert c.tier == "RESTRICTED" and c.terms.max_price_usd == "0.10" and c.terms.hold_hours == 72
 
 

@@ -85,7 +85,7 @@ class CallJobs:
             out.update({"status": "agent_failed", "error": body.get("message"), "refund": body.get("refund")})
         elif not res.paid:
             out.update({"status": "free" if res.status_code < 400 else "error", "result": body,
-                        "error": body.get("detail") if res.status_code >= 400 else None})
+                        "error": (body.get("detail") or body.get("message")) if res.status_code >= 400 else None})
         else:
             out.update({"status": "error", "error": body.get("error") or body.get("message") or f"HTTP {res.status_code}"})
         return out

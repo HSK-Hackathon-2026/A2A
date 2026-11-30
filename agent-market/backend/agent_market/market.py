@@ -275,12 +275,12 @@ class Market:
             async with lock:
                 return await self._serve_paid(a, inv["id"], order)
         q = self.quote(a, input_)
-        if self.reputation:  # a seller cannot charge more per call than its credit tier allows
-            price = fmt_amount(to_decimal(q["base"]) + to_decimal(q["fee"]))
-            cap = self.reputation.price_check(a["provider_id"], price)
+        if self.reputation:  # a seller cannot ask more per call than its credit tier allows
+            # the ceiling is on the seller's own price, the number it lists; the platform fee comes on top
+            cap = self.reputation.price_check(a["provider_id"], q["base"])
             if cap is not None and not cap.ok:
                 return 403, {"error": "over_credit_cap", "code": cap.code,
-                             "message": f"판매자 신용 등급의 가격 상한을 넘는 청구입니다 ({cap.detail})",
+                             "message": f"판매자 신용 등급의 가격 상한을 넘는 가격입니다 ({cap.detail})",
                              "credit": self.reputation.credit_view(a["provider_id"])}, {}
         inv_id = new_id("inv")
         fee_pct = fmt_amount(to_decimal(a["fee_rate"]) * 100, 0, 2)
@@ -487,7 +487,10 @@ class Market:
                 continue
             if mode == "auto":
                 due_amount = threshold is not None and amount >= threshold
-                due_age = cutoff is not None and bool(r["oldest"]) and r["oldest"] <= cutoff
+                # age of what can be paid now: an entry that is held or disputed must not make every later
+                # small amount count as overdue
+                oldest = min((e["created_at"] for e in entries), default=r["oldest"])
+                due_age = cutoff is not None and bool(oldest) and oldest <= cutoff
                 if not (due_amount or due_age):
                     continue
             sid = new_id("stl")

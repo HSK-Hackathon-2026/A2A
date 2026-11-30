@@ -113,8 +113,9 @@ def check_review(draft: ReviewDraft, payment: PaymentFact | None, seller: Seller
                   else payment.attribution_verified is not False)
     c.add("REVIEW_PAYMENT_ATTRIBUTION", "결제 귀속", attributed,
           "귀속 확인됨" if attributed else "이 결제가 우리 가맹점 이름으로 귀속됐는지 확인되지 않았습니다")
+    # the detail goes back to whoever asked: it must not tell a stranger which wallet paid
     c.add("REVIEW_NOT_PAYER", "지불자 본인", _same(draft.reviewer, payment.payer),
-          f"리뷰어 {draft.reviewer} / 지불자 {payment.payer}")
+          "지불자 본인의 리뷰" if _same(draft.reviewer, payment.payer) else "이 결제의 지불자만 리뷰를 쓸 수 있습니다")
     c.add("REVIEW_WRONG_SELLER", "판매자의 결제", _in(payment.pay_to, seller.pay_to),
           f"결제의 받는 주소 {payment.pay_to}" + ("" if _in(payment.pay_to, seller.pay_to) else " 는 이 판매자의 등록 주소가 아닙니다"))
     self_deal = _in(payment.payer, seller.own_wallets) or _in(payment.payer, seller.pay_to)
@@ -192,16 +193,25 @@ class Terms:
 
 @dataclass(frozen=True)
 class CreditRules:
-    min_amount_usd: str = "0.05"  # smaller payments do not count: dust trades are cheap to fake
+    min_amount_usd: str = "0.002"  # below the cheapest real listing nothing counts; volume and time do the rest
     max_reviews_per_payer: int = 3  # one payer cannot carry a seller, however often it buys
     weight_cap_usd: str = "5.00"  # a single large payment cannot outweigh many buyers
     # tier → (distinct payers, counted reviews, weighted average score, counted volume in USD, hours the counted
     # reviews must span). Volume and time make a tier cost real money and real days, not just many wallets.
     ladder: tuple[tuple[str, int, int, str, str, int], ...] = (
-        ("GOLD", 15, 30, "4.3", "200.00", 168), ("SILVER", 5, 10, "4.0", "30.00", 48), ("BRONZE", 3, 5, "3.5", "3.00", 0))
+        ("GOLD", 15, 30, "4.3", "200.00", 168), ("SILVER", 5, 10, "4.0", "30.00", 48), ("BRONZE", 3, 5, "3.5", "3.00", 24))
     restricted_below: str = "2.5"  # average at or below this ...
-    restricted_min: int = 3  # ... over at least this many counted reviews ...
-    restricted_min_payers: int = 3  # ... from at least this many payers: one unhappy buyer cannot do it alone
+    restricted_score: int = 2  # ... with bad reviews (this score or lower) ...
+    restricted_min: int = 3  # ... at least this many ...
+    restricted_min_payers: int = 3  # ... from at least this many payers: one unhappy buyer cannot do it alone ...
+    # ... and not in one burst of small payments: three new accounts and a few cents in one hour must not be able
+    # to cut a seller's ceiling. Until then each badly reviewed payment is still kept back on its own (payout_plan).
+    # All four are counted over the bad reviews themselves, so a seller's older good reviews cannot be used to
+    # make a fresh burst look old or large.
+    # A seller of very cheap calls may never reach the volume. That is accepted: it stays NEW (low ceiling, a day's
+    # hold, each bad payment kept back), and a path without a money floor would let anyone push a rival down for cents.
+    restricted_min_volume_usd: str = "0.50"
+    restricted_min_hours: int = 24
     ticket_multiple: int = 5  # the price ceiling never exceeds this many times the seller's average counted sale
     terms: dict[str, Terms] = field(default_factory=lambda: {
         "RESTRICTED": Terms("0.10", 72), "NEW": Terms("1.00", 24), "BRONZE": Terms("5.00", 6),
@@ -249,10 +259,16 @@ def compute_credit(seller: Seller, reviews: Iterable[Review], rules: CreditRules
     volume = sum((to_decimal(r.amount_usd) for r in counted), Decimal(0))
     times = [_utc(r.created_at) for r in counted]
     span_hours = (max(times) - min(times)).total_seconds() / 3600 if times else 0.0
+    bad = [r for r in counted if r.score <= rules.restricted_score]
+    bad_times = [_utc(r.created_at) for r in bad]
+    bad_hours = (max(bad_times) - min(bad_times)).total_seconds() / 3600 if bad else 0.0
     tier = "NEW"
     if average is not None:
-        if (len(counted) >= rules.restricted_min and len(per_payer) >= rules.restricted_min_payers
-                and average <= to_decimal(rules.restricted_below)):
+        bad_payers = len({r.payer.lower() for r in bad})
+        bad_volume = sum((to_decimal(r.amount_usd) for r in bad), Decimal(0))
+        if (average <= to_decimal(rules.restricted_below) and len(bad) >= rules.restricted_min
+                and bad_payers >= rules.restricted_min_payers
+                and bad_volume >= to_decimal(rules.restricted_min_volume_usd) and bad_hours >= rules.restricted_min_hours):
             tier = "RESTRICTED"
         else:
             for name, payers, n, avg, vol, hours in rules.ladder:
@@ -261,9 +277,11 @@ def compute_credit(seller: Seller, reviews: Iterable[Review], rules: CreditRules
                     tier = name
                     break
     terms = rules.terms[tier]
-    if counted and tier not in ("NEW", "RESTRICTED"):
-        # a seller known for small sales does not get a large ceiling just for having many of them
-        by_ticket = max(to_decimal(rules.terms["NEW"].max_price_usd), rules.ticket_multiple * volume / len(counted))
+    if counted and volume > 0 and tier not in ("NEW", "RESTRICTED"):
+        # a seller known for small sales does not get a large ceiling just for having many of them. The usual sale
+        # is weighted by money (Σa²/Σa): a flood of dust payments cannot pull an established seller's ceiling down
+        usual = sum((to_decimal(r.amount_usd) ** 2 for r in counted), Decimal(0)) / volume
+        by_ticket = max(to_decimal(rules.terms["NEW"].max_price_usd), rules.ticket_multiple * usual)
         terms = Terms(fmt_amount(min(to_decimal(terms.max_price_usd), by_ticket)), terms.hold_hours)
     return Credit(seller.seller_id, tier, terms, len(counted), len(per_payer),
                   None if average is None else fmt_amount(average.quantize(Decimal("0.01"))), excluded, fmt_amount(volume))

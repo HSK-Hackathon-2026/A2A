@@ -66,9 +66,11 @@ class Reputation:
         own = (owner["wallet_address"],) if owner and owner.get("wallet_address") else ()
         return Seller(provider["id"], (provider["payout_address"],), own)
 
-    def _reviews(self, provider_id: str) -> list[Review]:
-        """Reviews that count: recorded ones. A held review waits for the operator."""
-        rows = self.db.query("SELECT * FROM reviews WHERE provider_id = ? AND status = 'recorded'", (provider_id,))
+    def _reviews(self, provider_id: str, held: bool = False) -> list[Review]:
+        """Reviews that count for credit: recorded ones. A held review waits for the operator; with ``held`` those
+        are included too, for the payout decision."""
+        rows = self.db.query("SELECT * FROM reviews WHERE provider_id = ? AND status IN ('recorded', ?)",
+                             (provider_id, "held" if held else "recorded"))
         return [Review(r["invocation_id"], r["payer"], r["amount"], int(r["score"]),
                        parse_iso(r["created_at"]) or self.clock()) for r in rows]
 
@@ -105,13 +107,15 @@ class Reputation:
         return [self.view(r) for r in self.db.query(sql + " ORDER BY created_at DESC LIMIT ?", [*args, limit])]
 
     def submit(self, user: dict[str, Any], invocation_id: str, *, order: dict[str, Any] | None,
-               score: Any = None, reason: Any = None, agent_output: str | None = None) -> tuple[int, dict[str, Any]]:
+               score: Any = None, reason: Any = None, agent_output: str | None = None,
+               human: bool = True) -> tuple[int, dict[str, Any]]:
         """Record a review of one paid invocation. ``order`` is the paywall's order for it, freshly refreshed by
-        the caller. With ``agent_output`` the score and reason are read from an AI reviewer's raw answer."""
+        the caller. With ``agent_output`` the score and reason are read from an AI reviewer's raw answer.
+        ``human`` is how the caller authenticated. Who wrote a review is decided by that, not by which fields the
+        request used: a program holding an API token is an agent even when it fills in score and reason itself."""
         checks: list[Check] = []
-        source = "human"
+        source = "human" if human and agent_output is None else "agent"
         if agent_output is not None:
-            source = "agent"
             parsed, checks = parse_reviewer_output(agent_output)
             if parsed is None:
                 return 422, {"error": "review_output_rejected", "violations": _violations(checks)}
@@ -145,9 +149,10 @@ class Reputation:
         return 201, {**self.view(row), "credit": self.credit_view(provider["id"])}  # type: ignore[index]
 
     def decide(self, review_id: str, accept: bool) -> dict[str, Any] | None:
-        """The operator releases or drops a held review."""
-        r = self.db.one("SELECT * FROM reviews WHERE id = ? AND status = 'held'", (review_id,))
-        if not r:
+        """The operator releases or drops a held review, or withdraws a recorded one (a review that turned out to
+        be part of an attack on the seller)."""
+        r = self.db.one("SELECT * FROM reviews WHERE id = ?", (review_id,))
+        if not r or r["status"] not in (("held",) if accept else ("held", "recorded")):
             return None
         self.db.update("reviews", "id", review_id, {"status": "recorded" if accept else "dropped"})
         return self.view({**r, "status": "recorded" if accept else "dropped"})
@@ -158,7 +163,9 @@ class Reputation:
         if credit is None:
             return None
         earnings = [Earning(e["invocation_id"], e["net"], parse_iso(e["created_at"]) or self.clock()) for e in entries]
-        return payout_plan(earnings, credit, self._reviews(provider_id), self.clock())
+        # a bad review that is held for a human look (a complaint that asks for a refund reads like a payment
+        # instruction) keeps its payment back all the same: only credit waits for the operator
+        return payout_plan(earnings, credit, self._reviews(provider_id, held=True), self.clock())
 
     def payable(self, provider_id: str, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Of a provider's unsettled ledger entries, those that may be paid out now."""

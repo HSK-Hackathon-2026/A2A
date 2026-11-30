@@ -6,6 +6,7 @@ platform runs itself are exempt. The tests run in order on one stack.
 import json
 from datetime import timedelta
 
+import httpx
 from conftest import login
 from hspkit.util import now
 
@@ -48,6 +49,12 @@ def test_new_seller_cannot_charge_above_its_ceiling(stack):
     assert r.json()["credit"]["tier"] == "NEW"
     res = STATE["demo"].post("/api/v1/me/calls", json={"agent_id": pricey, "input": {"x": 1}, "wait": True}).json()
     assert res["status"] != "succeeded" and not res.get("receipt")  # no order was created, nothing was paid
+    assert "상한" in (res.get("error") or "")  # and the buyer is told why
+    # the ceiling is on the price the seller lists: exactly $1.00 is allowed although the fee comes on top
+    edge = register(STATE["provider"], "Rep Edge", "1.00")
+    assert STATE["demo"].post(f"/api/v1/agents/{edge}/invoke", json={"input": {"x": 1}}).status_code == 402
+    over = register(STATE["provider"], "Rep Over", "1.01")
+    assert STATE["demo"].post(f"/api/v1/agents/{over}/invoke", json={"input": {"x": 1}}).status_code == 403
 
 
 def test_only_the_payer_reviews_a_paid_call_and_only_once(stack):
@@ -55,7 +62,9 @@ def test_only_the_payer_reviews_a_paid_call_and_only_once(stack):
     inv = call(demo, STATE["echo"])["invocation_id"]
     STATE["inv1"] = inv
     good = {"invocation_id": inv, "score": 5, "reason": "입력을 그대로 돌려줬다"}
-    assert "REVIEW_NOT_PAYER" in codes(provider.post("/api/v1/me/reviews", json=good))  # the seller praises itself
+    stranger = provider.post("/api/v1/me/reviews", json=good)  # the seller praises itself
+    assert "REVIEW_NOT_PAYER" in codes(stranger)
+    assert demo.get("/api/v1/auth/me").json()["user"]["wallet_address"].lower() not in stranger.text.lower()
     assert "REVIEW_PAYMENT_MISSING" in codes(demo.post("/api/v1/me/reviews", json={**good, "invocation_id": "inv_nope"}))
     r = demo.post("/api/v1/me/reviews", json=good)
     assert r.status_code == 201 and r.json()["status"] == "recorded" and r.json()["credit"]["counted"] == 1
@@ -91,6 +100,21 @@ def test_ai_reviewer_output_is_score_and_reason_or_nothing(stack):
     assert demo.get(f"/api/v1/agents/{STATE['echo']}").json()["credit"]["counted"] == 2
 
 
+def test_program_with_an_api_token_is_an_agent_whatever_fields_it_fills_in(stack):
+    demo, admin = STATE["demo"], STATE["admin"]
+    token = demo.post("/api/v1/me/tokens", json={"label": "reviewer"}).json()["token"]
+    bot = httpx.Client(base_url=stack["market"].url, timeout=60, headers={"Authorization": f"Bearer {token}"})
+    inv = call(demo, STATE["echo"], 5)["invocation_id"]
+    r = bot.post("/api/v1/me/reviews", json={"invocation_id": inv, "score": 5, "reason": "빠르고 정확했다"})
+    assert r.status_code == 201 and r.json()["source"] == "agent" and r.json()["status"] == "recorded"
+    assert demo.get(f"/api/v1/agents/{STATE['echo']}").json()["credit"]["counted"] == 3
+    # the operator can withdraw a recorded review (one that turned out to be part of an attack)
+    assert demo.post(f"/api/v1/admin/reviews/{r.json()['id']}/drop").status_code == 403
+    assert admin.post(f"/api/v1/admin/reviews/{r.json()['id']}/drop").json()["status"] == "dropped"
+    assert demo.get(f"/api/v1/agents/{STATE['echo']}").json()["credit"]["counted"] == 2
+    assert admin.post(f"/api/v1/admin/reviews/{r.json()['id']}/accept").status_code == 404  # dropped stays dropped
+
+
 def test_new_sellers_earnings_are_held_then_released_and_bad_reviews_hold_them_back(stack):
     demo, provider, admin = STATE["demo"], STATE["provider"], STATE["admin"]
     plan = provider.get("/api/v1/provider/payouts").json()[0]
@@ -102,13 +126,18 @@ def test_new_sellers_earnings_are_held_then_released_and_bad_reviews_hold_them_b
     bad = call(demo, STATE["echo"], 3)["invocation_id"]
     r = demo.post("/api/v1/me/reviews", json={"invocation_id": bad, "score": 1, "reason": "결과가 비어 있었다"})
     assert r.status_code == 201
+    # an honest complaint that asks for the money back reads like a payment instruction, so a human looks at it
+    # first. Its payment is kept back all the same.
+    angry = call(demo, STATE["echo"], 4)["invocation_id"]
+    r = demo.post("/api/v1/me/reviews", json={"invocation_id": angry, "score": 1, "reason": "환불해 주세요. 결과가 엉터리였다"})
+    assert r.status_code == 201 and r.json()["status"] == "held"
 
     rep = stack["app"].state.market.reputation
     rep.clock = lambda: now() + timedelta(hours=25)  # a day later
     try:
         plan = provider.get("/api/v1/provider/payouts").json()[0]
         assert plan["held_usd"] == "0.00" and float(plan["releasable_usd"]) > 0
-        assert [d["invocation_id"] for d in plan["disputed"]] == [bad]
+        assert sorted(d["invocation_id"] for d in plan["disputed"]) == sorted([bad, angry])
         paid = [s for s in admin.post("/api/v1/settlements/run").json() if s["provider_id"] == pid]
         assert len(paid) == 1 and paid[0]["status"] == "executed" and paid[0]["amount"] == plan["releasable_usd"]
         after = provider.get("/api/v1/provider/payouts").json()[0]
