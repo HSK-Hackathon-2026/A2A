@@ -87,16 +87,17 @@ def _same(a: Any, b: Any) -> bool:
 def _int(v: Any) -> int | None:
     """An unsigned integer given as an int, a decimal string or a 0x hex string (HSP sends chainId as hex).
     ``signable`` writes the same parsed value back as a decimal string, so what is checked is what is signed."""
+    n: int | None = None
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
-        return v if v >= 0 else None
-    if isinstance(v, str) and v.isascii():
+        n = v
+    elif isinstance(v, str) and v.isascii():
         if v.isdigit():
-            return int(v)
-        if v[:2] in ("0x", "0X") and len(v) > 2 and all(ch in "0123456789abcdefABCDEF" for ch in v[2:]):
-            return int(v, 16)
-    return None
+            n = int(v)
+        elif v[:2] in ("0x", "0X") and len(v) > 2 and all(ch in "0123456789abcdefABCDEF" for ch in v[2:]):
+            n = int(v, 16)
+    return n if n is not None and 0 <= n < 2**256 else None
 
 
 def _dict(v: Any) -> dict[str, Any]:
@@ -317,23 +318,31 @@ def _check_x402(c: _Checks, code: str, name: str, expected: Expected, tok: Token
           "서명 내용과 제출 내용이 같습니다" if not bad else f"제출될 내용이 서명 내용과 다릅니다: {', '.join(bad)}")
 
 
-def _find_payload(node: Any, depth: int = 0) -> Any:
-    """The x402 payload inside a PaymentMandate: a dict, or standard-base64 JSON, under ``payment_payload``."""
-    if depth > 8 or not isinstance(node, dict):
+def _count_key(node: Any, key: str, depth: int = 0) -> int:
+    if depth > 12:
+        return 99  # too deep to be sure: treat as ambiguous
+    if isinstance(node, dict):
+        return sum((1 if k == key else 0) + _count_key(v, key, depth + 1) for k, v in node.items())
+    if isinstance(node, list):
+        return sum(_count_key(v, key, depth + 1) for v in node)
+    return 0
+
+
+def _find_payload(mandate: Any) -> Any:
+    """The x402 payload of a PaymentMandate, read from the one place HSP puts it:
+    payment_mandate.payment_mandate_contents.payment_response.details.payment_payload (standard-base64 JSON).
+    A mandate that carries a second ``payment_payload`` anywhere is not read at all: one could be a decoy."""
+    if _count_key(mandate, "payment_payload") != 1:
         return None
-    if "payment_payload" in node:
-        v = node["payment_payload"]
-        if isinstance(v, str):
-            try:
-                v = json.loads(base64.b64decode(v, validate=True))
-            except ValueError:
-                return None
-        return v if isinstance(v, dict) else None
-    for v in node.values():
-        found = _find_payload(v, depth + 1)
-        if found is not None:
-            return found
-    return None
+    node = mandate
+    for key in ("payment_mandate", "payment_mandate_contents", "payment_response", "details", "payment_payload"):
+        node = node.get(key) if isinstance(node, dict) else None
+    if isinstance(node, str):
+        try:
+            node = json.loads(base64.b64decode(node, validate=True))
+        except ValueError:
+            return None
+    return node if isinstance(node, dict) else None
 
 
 def check_final(expected: Expected, signed: dict[str, Any], final: dict[str, Any], raw: int | None) -> list[Check]:

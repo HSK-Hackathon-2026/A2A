@@ -12,8 +12,13 @@
     .venv/bin/python scripts/hsp-mcp-pay.py --merchant "Team Name" --track FLOW_ID
 
 A person runs this in a terminal: the merchant name, the recipient and the payer are confirmed one by one, and the
-script asks again before signing and before submitting, showing what will be signed. The key is decrypted inside
-this process only for the signature and is never printed. Requests go through HSP_PROXY_URL (the fixed IP).
+script asks again before signing and before submitting, showing what will be signed. To sign or submit, the
+amount shown has to be typed back. The key is decrypted inside this process only for the signature and is never
+printed. Requests go through HSP_PROXY_URL (the fixed IP).
+
+The prompts stop accidents and plain pipes. They cannot stop a program that drives a pseudo-terminal with the same
+user's rights: such a program could also read the guard's key file directly. Who may run this is decided outside
+this script.
 
 This path does not apply the wallet's Spend Guard policy yet (limits, allowed merchants). It refuses frozen
 wallets and mainnet tokens, and runs the pre-signature checks of hspkit.hsp_mcp_checks.
@@ -22,8 +27,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
+import re
 import sys
 import time
 from datetime import timedelta
@@ -52,6 +59,23 @@ def ask(question: str) -> bool:
         return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
     except EOFError:
         return False
+
+
+def ask_typed(question: str, expected: str) -> bool:
+    """A yes that cannot be given by habit: the value on screen has to be typed back exactly."""
+    if not sys.stdin.isatty():
+        print(f"{question} → 터미널이 아니라서 거절로 처리합니다")
+        return False
+    try:
+        return input(f"{question} 진행하려면 {expected} 를 그대로 입력하세요: ").strip() == expected
+    except EOFError:
+        return False
+
+
+def record_path(flow_id: str) -> Path:
+    """The record file for a flow. The id comes from the server, so it never decides the directory."""
+    name = flow_id if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", flow_id or "") else "flow-" + hashlib.sha256((flow_id or "").encode()).hexdigest()[:16]
+    return ROOT / "logs" / "hsp-mcp-payments" / f"{name}.json"
 
 
 def guard_wallet(data_dir: Path, address: str) -> dict[str, Any]:
@@ -85,11 +109,19 @@ def show(res: PayResult) -> None:
 
 
 def save(res: PayResult) -> None:
-    out = ROOT / "logs" / "hsp-mcp-payments"
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / f"{res.flow_id}.json"
+    path = record_path(res.flow_id or "")
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"saved_at": now().isoformat(), **res.to_dict()}, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"  기록 {path}")
+
+
+def prior_signature(flow_id: str) -> int | None:
+    """Deadline of a signature an earlier run made for this flow, if we recorded one."""
+    try:
+        until = json.loads(record_path(flow_id).read_text(encoding="utf-8")).get("signed_until")
+    except (OSError, ValueError):
+        return None
+    return until if isinstance(until, int) else None
 
 
 async def main() -> int:
@@ -159,18 +191,20 @@ async def main() -> int:
             if a.dry_run:
                 print("  --dry-run: 여기서 멈춥니다. 서명하지 않습니다")
                 return False
-            return ask("서명합니까?" if step == "sign" else "HSP 에 제출합니까? 실제로 토큰이 나갑니다")
+            amount = facts["token_amount"].split()[0]
+            return ask_typed("서명합니다." if step == "sign" else "HSP 에 제출합니다. 실제로 토큰이 나갑니다.", amount)
 
         def sign(to_sign: dict[str, Any]) -> str:
             return sign_typed_data(Custody(Path(a.data_dir) / "guard").unseal(wallet["enc_key"]), to_sign)
 
         exp = Expected(a.merchant, a.pay_to, a.amount, wallet["address"], token.chain_id, token.contract)
         try:
-            res = await pay_order(client, flow_id, exp, sign=sign, approve=approve, timeout=a.timeout)
+            res = await pay_order(client, flow_id, exp, sign=sign, approve=approve, timeout=a.timeout,
+                                  prior_signed_until=prior_signature(flow_id))
         except HspMcpError as e:
             sys.exit(f"{BAD} HSP 오류: {e}")
         show(res)
-        if not a.dry_run:
+        if res.signed_until:  # whenever a signature exists, keep its deadline: the next run must not sign over it
             save(res)
         return 0 if res.outcome in ("settled", "pending") or a.dry_run else 1
 

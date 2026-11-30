@@ -8,9 +8,12 @@ the signature, so the key never enters this module. ``approve`` is the human: th
 a confirmation of pay_to, the payer address and the amount before signing and again before submitting. A
 ``block`` finding stops the payment and is never offered for approval.
 
-Two rules keep one order from being paid twice:
-- a new quote is signed only after the previous signature can no longer be used (its deadline has passed);
-- once submit_payment was sent, an error is reported as ``unknown`` (it may have been accepted), never ``failed``.
+Rules that keep one order from being paid twice:
+- a new quote is signed only after the previous signature can no longer be used (its deadline plus a margin for
+  clock differences has passed). ``PayResult.signed_until`` says when that is; pass it back as
+  ``prior_signed_until`` when the same order is paid again in a later run;
+- once a request that carries the signature got no answer (finalize or submit), the outcome is ``unknown``
+  (the server may have it), never ``failed``.
 """
 from __future__ import annotations
 
@@ -45,6 +48,7 @@ Signer = Callable[[dict[str, Any]], Awaitable[str] | str]
 Approver = Callable[[str, dict[str, Any]], Awaitable[bool] | bool]  # step is "sign" or "submit"; True approves
 
 SETTLED = frozenset({"payment-included", "payment-safe", "payment-finalized"})
+CLOCK_MARGIN_SEC = 120  # our clock may run ahead of the chain's: wait this much past a signature's deadline
 
 
 @dataclass
@@ -57,6 +61,7 @@ class PayResult:
     status: str | None = None
     attribution_verified: bool | None = None
     payment: dict[str, Any] | None = None
+    signed_until: int | None = None  # unix time until which a signature made in this run stays usable
     checks: list[Check] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -106,10 +111,18 @@ def _facts(expected: Expected, tok: Token, prepared: dict[str, Any], to_sign: di
             "warnings": [f"[{c.code}] {c.detail}" for c in violations(checks)]}
 
 
+def _alive(until: int | None, at: datetime) -> int:
+    """Seconds a signature with deadline ``until`` must still be treated as usable (0 when it is safely dead)."""
+    return max(0, (until or 0) + CLOCK_MARGIN_SEC - int(at.timestamp()))
+
+
 async def pay_order(client: HspMcpClient, flow_id: str, expected: Expected, *, sign: Signer, approve: Approver,
                     clock: Callable[[], datetime] = now, wait_for: frozenset[str] = SETTLED,
-                    timeout: float = 120.0, poll: float = 2.0) -> PayResult:
-    res = PayResult("failed", flow_id=flow_id)
+                    timeout: float = 120.0, poll: float = 2.0, prior_signed_until: int | None = None) -> PayResult:
+    res = PayResult("failed", flow_id=flow_id, signed_until=prior_signed_until)
+    if _alive(prior_signed_until, clock()):
+        return res.stop("failed", f"이 주문에는 앞서 만든 서명이 아직 {_alive(prior_signed_until, clock())}초 유효합니다. "
+                                  "이중 결제를 막기 위해 그 뒤에 다시 결제하세요")
     try:
         cfg = await client.get_chain_config()
         order = await client.get_order(flow_id)
@@ -135,17 +148,24 @@ async def pay_order(client: HspMcpClient, flow_id: str, expected: Expected, *, s
                     continue
                 return res.stop("failed", "승인을 기다리는 동안 견적이 만료되었습니다")
             signature = await _maybe(sign(to_sign))
-            valid_until = signed_deadline(to_sign) or 0
-            final = await client.finalize_payment(signature, prepared)
+            res.signed_until = signed_deadline(to_sign) or 0
+            # from here on the server may hold a usable signature, whatever happens next
+            kept = "서명은 만들어져 서버로 갔고 제출은 하지 않았습니다. 서명이 만료될 때까지 이 주문을 다시 결제하지 마세요"
+            try:
+                final = await client.finalize_payment(signature, prepared)
+            except HspMcpError as e:
+                if e.kind == "tool":
+                    raise
+                return res.stop("unknown", f"finalize_payment 응답을 받지 못했습니다({e}). {kept}")
             final_checks = check_final(expected, to_sign, final, int(facts["token_total_raw"]))
             res.checks = res.checks + final_checks
             mandate_json = final.get("payment_mandate_json")
             if verdict(final_checks) == "deny" or not isinstance(mandate_json, str):
-                return res.stop("blocked", summary(final_checks) + " — 서명은 만들어졌지만 제출하지 않았습니다")
+                return res.stop("blocked", f"{summary(final_checks)} — {kept}")
             facts = {**facts, "warnings": [f"[{c.code}] {c.detail}" for c in violations(res.checks)],
                      "final_verified": verdict(final_checks) == "allow"}
             if await _maybe(approve("submit", facts)) is not True:
-                return res.stop("declined", "제출 전 승인이 거절되었습니다. 서명은 만들어졌지만 제출하지 않았습니다")
+                return res.stop("declined", f"제출 전 승인이 거절되었습니다. {kept}")
             try:
                 await client.submit_payment(mandate_json)
                 break
@@ -154,7 +174,7 @@ async def pay_order(client: HspMcpClient, flow_id: str, expected: Expected, *, s
                     return res.stop("unknown", f"제출 응답을 받지 못했습니다({e}). 접수됐을 수 있으니 track_payment 로 확인하세요")
                 if not (e.quote_expired and attempt == 1):
                     raise
-                left = valid_until - int(clock().timestamp())
+                left = _alive(res.signed_until, clock())
                 if left > 0:
                     return res.stop("failed", f"견적이 만료됐지만 앞에서 만든 서명이 아직 {left}초 유효합니다. "
                                               "이중 결제를 막기 위해 그 뒤에 다시 결제하세요")

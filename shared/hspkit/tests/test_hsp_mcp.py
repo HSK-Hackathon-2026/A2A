@@ -8,7 +8,7 @@ from datetime import timedelta
 
 import pytest
 from hspkit.hsp_mcp import TOOLS, HspMcpClient, HspMcpError
-from hspkit.hsp_mcp_checks import Expected, check_quote, signed_deadline, verdict
+from hspkit.hsp_mcp_checks import Expected, _int, check_quote, signed_deadline, verdict
 from hspkit.hsp_mcp_fake import USDT, FakeHspMcp
 from hspkit.hsp_mcp_pay import cart_mandate, pay_order, track_payment
 from hspkit.mandate import new_wallet, sign_typed_data
@@ -64,11 +64,11 @@ class Rig:
         return order["flow_id"], Expected(merchant_name=TEAM, pay_to=SELLER, amount_usd=self.amount, payer=self.payer,
                                           chain_id=self.token.chain_id, token=self.token.contract)
 
-    async def run(self):
+    async def run(self, **kw):
         flow_id, expected = await self.order()
         try:
             return await pay_order(self.client, flow_id, expected, sign=self.sign, approve=self.approve,
-                                   clock=self.clock, poll=0)
+                                   clock=self.clock, poll=0, **kw)
         finally:
             await self.client.aclose()
 
@@ -223,11 +223,35 @@ def test_only_a_real_true_approves(answer):
     assert res.outcome == "declined" and rig.signed == []
 
 
-def test_decline_at_submit_sends_nothing():
+def test_decline_at_submit_sends_nothing_and_reports_the_live_signature():
     rig = Rig()
     rig.answers["submit"] = False
     res = asyncio.run(rig.run())
     assert res.outcome == "declined" and len(rig.signed) == 1 and rig.fake.submitted == []
+    assert res.signed_until == int(rig.signed[0]["message"]["validBefore"]) and "다시 결제하지" in res.reason
+
+
+def test_order_with_a_live_signature_from_an_earlier_run_is_not_signed_again():
+    rig = Rig()
+    alive = int(rig.clock().timestamp()) + 1800  # an earlier run signed; that signature has 30 minutes left
+    res = asyncio.run(rig.run(prior_signed_until=alive))
+    assert res.outcome == "failed" and "아직" in res.reason and rig.signed == [] and rig.asked == []
+    assert "prepare_payment" not in rig.fake.calls
+
+    rig = Rig()
+    dead = int(rig.clock().timestamp()) - 60  # expired a minute ago: still inside the clock margin
+    assert asyncio.run(rig.run(prior_signed_until=dead)).outcome == "failed"
+    rig = Rig()
+    assert asyncio.run(rig.run(prior_signed_until=int(rig.clock().timestamp()) - 600)).outcome == "settled"
+
+
+@pytest.mark.parametrize("fault", ["refuse", "drop"])
+def test_lost_finalize_reply_is_unknown_because_the_server_may_hold_the_signature(fault):
+    rig = Rig()
+    rig.fake.inject["finalize_payment"] = fault
+    res = asyncio.run(rig.run())
+    assert res.outcome == "unknown" and res.signed_until and "다시 결제하지" in res.reason
+    assert len(rig.signed) == 1 and rig.fake.submitted == [] and steps(rig) == ["sign"]
 
 
 # ---------------------------------------------------------------------------------------------- re-quote
@@ -303,7 +327,8 @@ def test_permit2_attack_is_stopped_before_signing(tamper, code):
     assert rig.signed == [] and rig.asked == [] and rig.fake.submitted == []
 
 
-@pytest.mark.parametrize("tamper", [{"final_pay_to": ATTACKER}, {"final_unreadable": True}])
+@pytest.mark.parametrize("tamper", [{"final_pay_to": ATTACKER}, {"final_unreadable": True},
+                                    {"final_pay_to": ATTACKER, "final_decoy": True}])  # honest copy as a decoy
 def test_permit2_final_mandate_must_be_verified(tamper):
     rig = Rig(coin="USDT", **tamper)  # permit2 does not bind the recipient, so the payload decides who is paid
     res = asyncio.run(rig.run())
@@ -350,6 +375,11 @@ def test_hex_chain_id_is_checked_and_signed_as_the_same_number():
     rig = Rig()
     asyncio.run(rig.run())
     assert rig.signed[0]["domain"]["chainId"] == str(rig.token.chain_id)  # the server sent "0xaa36a7"
+
+
+def test_numbers_outside_uint256_are_not_numbers():
+    assert _int(2**256 - 1) == 2**256 - 1 and _int(str(2**256)) is None and _int("0x" + "f" * 65) is None
+    assert _int(-1) is None and _int("１２３") is None and _int(True) is None  # full-width digits, booleans
 
 
 def test_signed_deadline_reads_both_protocols():
