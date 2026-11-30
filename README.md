@@ -204,12 +204,12 @@ Agent Market (HSP_MODE=live) ─ HMAC · Payment Mandate ─▶ 브리지(:4000)
 |---|---|
 | 이 PC의 출구 IP `218.50.109.101` → HSP QA | Cloudflare 403 차단 (허용목록에 없음) |
 | 고정 IP `168.110.28.95` (Oracle VM, SSH SOCKS5 `127.0.0.1:1080`) | 프록시 경유 출발지 일치. 평소 연결은 그대로. `hsp-live-check.py --proxy socks5h://…` 도 같은 IP로 나감 |
-| 고정 IP → HSP QA | Cloudflare 403 차단: HashKey에 허용 요청 전 |
+| 고정 IP → HSP QA | 허용됨: 인증 없는 요청이 HSP 앱까지 도달 (401 code 10002 `missing app_key`). 프록시 없이 보내면 여전히 차단 |
 | HSK 테스트넷 RPC (`testnet.hsk.xyz`) | 정상, chain id 133 |
 | 브리지 실서버 (upstream=qa, 실체인 RPC, 임시 포트) | 실체인 블록 조회 정상. HSP 요청은 차단을 감지해 code 10006 안내 반환 |
 | 전체 live 구성 (HSP 역할 게이트웨이 + 고정 IP 역할 프록시 + 브리지 + Agent Market live) | 결제는 HSP relayer, 환불·정산은 브리지 relayer가 실행. 모든 HSP 호출이 프록시를 거침 (`test_live_bridge.py`) |
-| 실제 HSP QA 인증·주문·결제 | 아직 검증 못 함: IP 허용과 자격증명 필요 |
+| 실제 HSP QA 인증·주문·결제 | 아직 검증 못 함: 가맹점 자격증명(`app_key`·`app_secret`) 필요 |
 
-남은 위험: HSP 결제자 API(`pay-mandate`)의 요청 형식은 공식 문서에 없어 샌드박스 정의를 보냅니다. IP 허용 뒤 `--create-order` 와 첫 결제로 확인해야 합니다. USDT(Permit2)는 HSP가 spender 주소를 주지 않으면 브리지로 결제할 수 없습니다.
+남은 위험: HSP 결제자 API(`pay-mandate`)의 요청 형식은 공식 문서에 없어 샌드박스 정의를 보냅니다. 자격증명을 받은 뒤 `--create-order` 와 첫 결제로 확인해야 합니다. USDT(Permit2)는 HSP가 spender 주소를 주지 않으면 브리지로 결제할 수 없습니다.
 
 이전 Node.js PoC는 `agent-market/legacy-node-poc/` 에 보존되어 있습니다.
