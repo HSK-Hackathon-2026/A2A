@@ -46,6 +46,7 @@ contract ReviewResolverTest {
     address constant SELLER = address(0x5E11E4);
     address constant PAYER = address(0xB0B);
     bytes32 constant REF = keccak256("flow-1");
+    bytes32 constant PAYMENT_TX = keccak256("settlement tx");
 
     function setUp() public {
         eas = new MockEAS();
@@ -63,7 +64,7 @@ contract ReviewResolverTest {
         a.recipient = seller;
         a.attester = attester;
         a.revocable = true;
-        a.data = abi.encode(ref, seller, payer, uint64(1_000_000), score, keccak256("good work"));
+        a.data = abi.encode(ref, PAYMENT_TX, uint64(11155111), seller, payer, uint64(1_000_000), score, keccak256("good work"));
     }
 
     function _good() internal view returns (Attestation memory) {
@@ -127,7 +128,7 @@ contract ReviewResolverTest {
 
     function testMalformedDataIsRejected() public {
         Attestation memory a = _good();
-        a.data = abi.encode(REF, SELLER, PAYER, uint64(1), uint8(5), keccak256("x"), uint256(1)); // an extra field
+        a.data = abi.encode(REF, PAYMENT_TX, uint64(1), SELLER, PAYER, uint64(1), uint8(5), keccak256("x"), uint256(1)); // an extra field
         require(_rejected(a), "extra field");
         a.data = hex"";
         require(_rejected(a), "empty data");
@@ -135,8 +136,18 @@ contract ReviewResolverTest {
         require(_rejected(a), "no payment reference");
         // a score that does not fit uint8, written straight into the encoded bytes
         a = _good();
-        a.data = abi.encode(REF, SELLER, PAYER, uint64(1), uint256(261), keccak256("x")); // 261 = 0x105, low byte 5
+        a.data = abi.encode(REF, PAYMENT_TX, uint64(1), SELLER, PAYER, uint64(1), uint256(261), keccak256("x")); // 261 = 0x105, low byte 5
         require(_rejected(a), "score with dirty high bits");
+    }
+
+    function testReviewMustPointAtARealPayment() public {
+        Attestation memory a = _good();
+        a.data = abi.encode(REF, bytes32(0), uint64(11155111), SELLER, PAYER, uint64(1_000_000), uint8(5), keccak256("x"));
+        require(_rejected(a), "no settlement transaction");
+        a.data = abi.encode(REF, PAYMENT_TX, uint64(0), SELLER, PAYER, uint64(1_000_000), uint8(5), keccak256("x"));
+        require(_rejected(a), "no settlement chain");
+        a.data = abi.encode(REF, PAYMENT_TX, uint64(11155111), SELLER, PAYER, uint64(0), uint8(5), keccak256("x"));
+        require(_rejected(a), "a payment of nothing");
     }
 
     function testNoEtherIsAccepted() public {
@@ -199,13 +210,21 @@ contract ReviewResolverTest {
         require(_rejected(a), "review that cannot be revoked");
     }
 
-    function testRemovedAttestersReviewCanStillBeRevokedAndBatchRevokeCounts() public {
+    function testRemovedAttesterCanNoLongerRevokeAndBatchRevokeCounts() public {
         Attestation[] memory list = new Attestation[](2);
         uint256[] memory values = new uint256[](2);
         list[0] = _good();
         list[1] = _att(keccak256("flow-2"), SELLER, address(0xCA401), 2, ATTESTER);
         require(eas.multiAttest(res, list, values), "two reviews");
-        res.setAttester(ATTESTER, false); // the attester is removed; what it wrote can still be withdrawn
+        res.setAttester(ATTESTER, false); // a leaked key is removed: it must not be able to wipe the reviews it wrote
+        try eas.multiRevoke(res, list, values) returns (bool) {
+            revert("a removed attester revoked reviews");
+        } catch {}
+        try eas.revoke(res, list[0]) returns (bool) {
+            revert("a removed attester revoked a review");
+        } catch {}
+        require(res.reviewCount(SELLER) == 2 && res.scoreSum(SELLER) == 6, "both still stand");
+        res.setAttester(ATTESTER, true); // the operator, as a registered attester, can still withdraw them
         require(eas.multiRevoke(res, list, values), "batch revoke");
         require(res.reviewCount(SELLER) == 0 && res.scoreSum(SELLER) == 0, "both removed");
         try eas.multiRevoke(res, list, values) returns (bool) {

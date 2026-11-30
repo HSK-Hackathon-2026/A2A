@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -31,7 +32,7 @@ import httpx
 from eth_abi import decode, encode
 from eth_account import Account
 from eth_utils import keccak, to_checksum_address
-from hsp_gateway.onchain import load_relayer_key, relayer_key_file
+from hsp_gateway.onchain import DEFAULT_RELAYER_KEY_FILE, load_relayer_key, relayer_key_file
 from hspkit.attestation import (
     EAS_ADDRESS,
     REVIEW_SCHEMA,
@@ -72,7 +73,8 @@ class Chain:
         tx = {"from": sender, "data": data, **({"to": to} if to else {})}
         return int(self.rpc("eth_estimateGas", [tx]), 16), int(self.rpc("eth_gasPrice", []), 16)
 
-    def send(self, key: str, to: str | None, data: str) -> dict[str, Any]:
+    def send(self, key: str, to: str | None, data: str, on_sent: Any = None) -> dict[str, Any]:
+        """``on_sent(tx_hash)`` runs as soon as the node has the transaction, before the wait for its receipt."""
         sender = Account.from_key(key).address
         gas, price = self.estimate(sender, to, data)
         tx = {"chainId": self.spec["chain_id"], "nonce": int(self.rpc("eth_getTransactionCount", [sender, "pending"]), 16),
@@ -80,6 +82,8 @@ class Chain:
         signed = Account.sign_transaction(tx, key)
         tx_hash = self.rpc("eth_sendRawTransaction", ["0x" + bytes(signed.raw_transaction).hex()])
         print(f"  보냄 {tx_hash}")
+        if on_sent is not None:
+            on_sent(tx_hash)
         for _ in range(90):
             receipt = self.rpc("eth_getTransactionReceipt", [tx_hash])
             if receipt:
@@ -123,13 +127,31 @@ def creation_code(owner: str, attester: str) -> str:
     return bytecode + encode(["address", "address", "address"], [EAS_ADDRESS, owner, attester]).hex()
 
 
+def relayer_addresses() -> set[str]:
+    """Addresses of the gateway's testnet relayer key: the one in the environment and the one in its file. A key
+    file that exists but cannot be read stops the run, because it could not be compared."""
+    found = set()
+    if os.environ.get("HSK_RELAYER_KEY"):
+        found.add(Account.from_key(os.environ["HSK_RELAYER_KEY"]).address)
+    for path in {relayer_key_file(), Path(DEFAULT_RELAYER_KEY_FILE)}:  # the configured file and the usual place
+        if path.exists():
+            try:
+                found.add(Account.from_key(json.loads(path.read_text(encoding="utf-8"))["key"]).address)
+            except (OSError, ValueError, KeyError, TypeError):
+                sys.exit(f"{BAD} relayer 키 파일을 읽을 수 없어 비교하지 못했습니다: {path}")
+    return found
+
+
 def signing_key(key_file: str | None, mainnet: bool) -> str:
     """With --key-file, that file and nothing else. Otherwise the gateway relayer key, which is testnet-only."""
     if key_file:
         path = Path(key_file)
         if not path.exists():
             sys.exit(f"{BAD} 키 파일이 없습니다: {path}")
-        return json.loads(path.read_text(encoding="utf-8"))["key"]
+        key = json.loads(path.read_text(encoding="utf-8"))["key"]
+        if mainnet and Account.from_key(key).address in relayer_addresses():
+            sys.exit(f"{BAD} 이 키는 게이트웨이 relayer(테스트용) 키와 같습니다. 메인넷에서는 전용 키를 쓰세요")
+        return key
     if mainnet:
         sys.exit(f"{BAD} 메인넷에서는 게이트웨이 relayer 키를 쓰지 않습니다. --key-file 로 전용 키를 지정하세요")
     if not relayer_key_file().exists():
@@ -150,6 +172,32 @@ def verify_deployment(chain: Chain, resolver: str, owner: str) -> str:
     return expected
 
 
+def write_record(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+
+
+def finish_deployment(chain: Chain, path: Path, record: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
+    resolver = to_checksum_address(receipt["contractAddress"])
+    record.update({"resolver": resolver, "schema_uid": verify_deployment(chain, resolver, record["owner"])})
+    write_record(path, record)
+    print(f"{OK} ReviewResolver {resolver}")
+    return record
+
+
+def resume_deployment(chain: Chain, path: Path, record: dict[str, Any]) -> dict[str, Any]:
+    """An earlier run sent the deployment and stopped before its receipt. Find out what became of it: sending a
+    second deployment would leave two contracts and pay the gas twice."""
+    tx = record.get("deploy_tx")
+    receipt = chain.rpc("eth_getTransactionReceipt", [tx]) if tx else None
+    if not receipt:
+        sys.exit(f"{WARN} 앞서 보낸 배포 거래 {tx} 가 아직 처리되지 않았습니다. 새로 배포하지 않습니다.\n"
+                 f"  잠시 뒤 다시 실행하세요. 계속 이 상태면 탐색기에서 확인한 뒤 기록 파일을 옮기세요: {path}")
+    if int(receipt["status"], 16) != 1:
+        sys.exit(f"{BAD} 앞서 보낸 배포 거래가 실패했습니다: {tx}\n  기록 파일을 옮긴 뒤 다시 배포하세요: {path}")
+    return finish_deployment(chain, path, record, receipt)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("command", choices=["plan", "deploy", "attest", "show"])
@@ -157,7 +205,9 @@ def main() -> int:
     ap.add_argument("--allow-mainnet", action="store_true")
     ap.add_argument("--key-file", help="JSON key file like the gateway relayer's (default: that file)")
     ap.add_argument("--owner", help="address that will manage attesters (default on testnet: the signer)")
-    ap.add_argument("--ref", help="payment reference: an invocation id or an HSP flow_id")
+    ap.add_argument("--ref", help="payment reference: the market's invocation id (lower case)")
+    ap.add_argument("--payment-tx", help="settlement transaction of the payment (0x…)")
+    ap.add_argument("--payment-chain", type=int, help="chain id that transaction is on, e.g. 11155111")
     ap.add_argument("--seller")
     ap.add_argument("--payer")
     ap.add_argument("--amount", help="price paid, USD")
@@ -195,6 +245,8 @@ def main() -> int:
         record = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
         if record and record.get("register_tx"):
             sys.exit(f"{WARN} 이미 배포돼 있습니다: {record['resolver']} (기록 {path}). 새로 배포하려면 그 파일을 옮기세요")
+        if record and not record.get("resolver"):
+            record = resume_deployment(chain, path, record)
         print(f"  소유자 {owner}" + ("  (서명 키와 같음: 테스트넷에서만 권장)" if owner == me else ""))
         if record is None:
             code = creation_code(owner, me)
@@ -206,15 +258,15 @@ def main() -> int:
                 return 0
             if not confirm(chain, "컨트랙트 배포 거래를"):
                 return 1
-            receipt = chain.send(key, None, code)
-            resolver = to_checksum_address(receipt["contractAddress"])
-            uid = verify_deployment(chain, resolver, owner)
-            record = {"network": chain.name, "chain_id": chain.spec["chain_id"], "resolver": resolver, "schema_uid": uid,
-                      "schema": REVIEW_SCHEMA, "eas": EAS_ADDRESS, "owner": owner, "attester": me,
-                      "deploy_tx": receipt["transactionHash"], "register_tx": None}
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")  # before the second transaction
-            print(f"{OK} ReviewResolver {resolver}")
+            pending = {"network": chain.name, "chain_id": chain.spec["chain_id"], "resolver": None, "schema_uid": None,
+                       "schema": REVIEW_SCHEMA, "eas": EAS_ADDRESS, "owner": owner, "attester": me,
+                       "deploy_tx": None, "register_tx": None}
+
+            def sent(tx_hash: str) -> None:  # written before the wait: a run that dies here can be picked up again
+                pending["deploy_tx"] = tx_hash
+                write_record(path, pending)
+
+            record = finish_deployment(chain, path, pending, chain.send(key, None, code, on_sent=sent))
         elif a.command == "plan":
             print(f"  {WARN} 컨트랙트는 배포됐고 스키마 등록이 남았습니다: {record['resolver']}. deploy 를 다시 실행하면 이어서 합니다")
             return 0
@@ -227,16 +279,21 @@ def main() -> int:
             if not confirm(chain, "스키마 등록 거래를"):
                 return 1
             record["register_tx"] = chain.send(key, SCHEMA_REGISTRY_ADDRESS, register_calldata(resolver))["transactionHash"]
-        path.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+        write_record(path, record)
         print(f"{OK} 스키마 {uid}\n  기록 {path}\n  {chain.spec['explorer']}/address/{resolver}")
         return 0
 
     d = load_deployment(chain)  # attest
-    if not (a.ref and a.seller and a.payer and a.amount and a.score):
-        sys.exit("--ref --seller --payer --amount --score 가 필요합니다")
-    data = review_data(ref=a.ref, seller=a.seller, payer=a.payer, amount_usd=a.amount, score=a.score, reason=a.reason)
+    if not (a.ref and a.payment_tx and a.payment_chain and a.seller and a.payer and a.amount and a.score):
+        sys.exit("--ref --payment-tx --payment-chain --seller --payer --amount --score 가 필요합니다")
+    try:
+        data = review_data(ref=a.ref, payment_tx=a.payment_tx, payment_chain_id=a.payment_chain, seller=a.seller,
+                           payer=a.payer, amount_usd=a.amount, score=a.score, reason=a.reason)
+    except ValueError as e:
+        sys.exit(f"{BAD} {e}")
     calldata = attest_calldata(d["schema_uid"], a.seller, data)
-    print(f"  리뷰: 결제 {a.ref} · 판매자 {a.seller} · 지불자 {a.payer} · {a.amount} USD · {a.score}점")
+    print(f"  리뷰: 결제 {a.ref} (tx {a.payment_tx}, chain {a.payment_chain}) · 판매자 {a.seller} · 지불자 {a.payer} "
+          f"· {a.amount} USD · {a.score}점")
     if not confirm(chain, "리뷰 보증서 거래를"):
         return 1
     receipt = chain.send(key, EAS_ADDRESS, calldata)

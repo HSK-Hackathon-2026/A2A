@@ -23,14 +23,19 @@ struct Attestation {
 ///    the payment exists, is settled, and that the reviewer is its payer);
 ///  - one review per payment, for good: a revoked review does not free the payment for another one;
 ///  - the score is 1 to 5, the seller is the attestation's recipient, and a seller cannot be its own payer.
-/// It also keeps a per-seller count and score sum, so anyone can read a seller's record from the chain.
+///  - every review names the settlement transaction of its payment (`paymentTx` on `paymentChainId`) and the
+///    amount paid, so anyone can look the payment up and check the review against it.
+/// It also keeps a per-seller count and score sum. These are the raw record: every review that stands counts
+/// the same here, while the market's credit tiers apply further rules off-chain (minimum amount, a cap per payer).
 /// @dev The owner only manages attesters. Keep the owner key apart from the attester key: an attester key that
-/// leaks can write and revoke reviews until the owner removes it, and what it revoked stays revoked.
+/// leaks can write and revoke reviews until the owner removes it. After removal it can do neither, so reviews it
+/// wrote can no longer be revoked, and what it revoked before stays revoked.
 contract ReviewResolver {
-    /// @notice The EAS schema this resolver expects. `reasonHash` is the keccak256 of the review text, which
-    /// stays off-chain; `amountMicros` is the price paid in millionths of a US dollar.
+    /// @notice The EAS schema this resolver expects. `paymentRef` is the keccak256 of the market's id for the
+    /// paid call; `paymentTx` and `paymentChainId` say where the payment settled; `amountMicros` is the price
+    /// paid in millionths of a US dollar; `reasonHash` commits to the review text, which stays off-chain.
     string public constant SCHEMA =
-        "bytes32 paymentRef,address seller,address payer,uint64 amountMicros,uint8 score,bytes32 reasonHash";
+        "bytes32 paymentRef,bytes32 paymentTx,uint64 paymentChainId,address seller,address payer,uint64 amountMicros,uint8 score,bytes32 reasonHash";
     string public constant version = "1.0.0";
 
     address public immutable eas;
@@ -48,6 +53,8 @@ contract ReviewResolver {
 
     struct Review {
         bytes32 paymentRef;
+        bytes32 paymentTx;
+        uint64 paymentChainId;
         address seller;
         address payer;
         uint64 amountMicros;
@@ -59,7 +66,14 @@ contract ReviewResolver {
     event OwnershipTransferStarted(address indexed owner, address indexed pendingOwner);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event ReviewRecorded(
-        bytes32 indexed paymentRef, address indexed seller, address indexed payer, uint8 score, uint64 amountMicros, bytes32 uid
+        bytes32 indexed paymentRef,
+        address indexed seller,
+        address indexed payer,
+        uint8 score,
+        uint64 amountMicros,
+        bytes32 paymentTx,
+        uint64 paymentChainId,
+        bytes32 uid
     );
     event ReviewRevoked(bytes32 indexed paymentRef, address indexed seller, bytes32 uid);
 
@@ -178,9 +192,8 @@ contract ReviewResolver {
 
     // ------------------------------------------------------------------ rules
     function _decode(bytes calldata data) private pure returns (Review memory r) {
-        if (data.length != 192) revert BadData(); // six static fields, nothing more
-        (r.paymentRef, r.seller, r.payer, r.amountMicros, r.score, r.reasonHash) =
-            abi.decode(data, (bytes32, address, address, uint64, uint8, bytes32));
+        if (data.length != 256) revert BadData(); // eight static fields, nothing more
+        r = abi.decode(data, (Review));
     }
 
     function _record(Attestation calldata a) private {
@@ -191,6 +204,8 @@ contract ReviewResolver {
         if (!isAttester[a.attester]) revert NotAttester();
         Review memory r = _decode(a.data);
         if (r.paymentRef == bytes32(0) || r.seller == address(0) || r.payer == address(0)) revert BadData();
+        // a review without a payment to point at, or of a payment of nothing, is not a review of a paid call
+        if (r.paymentTx == bytes32(0) || r.paymentChainId == 0 || r.amountMicros == 0) revert BadData();
         if (r.score < 1 || r.score > 5) revert BadScore();
         if (r.seller == r.payer) revert SelfReview();
         if (a.recipient != r.seller) revert RecipientNotSeller();
@@ -198,10 +213,12 @@ contract ReviewResolver {
         reviewOf[r.paymentRef] = a.uid;
         reviewCount[r.seller] += 1;
         scoreSum[r.seller] += r.score;
-        emit ReviewRecorded(r.paymentRef, r.seller, r.payer, r.score, r.amountMicros, a.uid);
+        emit ReviewRecorded(r.paymentRef, r.seller, r.payer, r.score, r.amountMicros, r.paymentTx, r.paymentChainId, a.uid);
     }
 
     function _unrecord(Attestation calldata a) private {
+        // EAS lets only the original attester revoke; a key the owner removed may not undo reviews either
+        if (!isAttester[a.attester]) revert NotAttester();
         Review memory r = _decode(a.data);
         if (a.uid == bytes32(0) || reviewOf[r.paymentRef] != a.uid) revert UnknownReview();
         reviewOf[r.paymentRef] = REVOKED; // still set: the payment cannot be reviewed again, nor revoked twice

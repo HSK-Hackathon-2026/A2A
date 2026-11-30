@@ -19,6 +19,14 @@ from hspkit.attestation import (
 SELLER = "0x00000000000000000000000000000000005e11e4"
 PAYER = "0x0000000000000000000000000000000000000b0b"
 RESOLVER = "0x1111111111111111111111111111111111111111"
+TX = "0x" + "ab" * 32
+SEPOLIA = 11155111
+
+
+def review(**kw):
+    args = {"ref": "inv_1", "payment_tx": TX, "payment_chain_id": SEPOLIA, "seller": SELLER, "payer": PAYER,
+            "amount_usd": "1", "score": 5, "reason": "x"}
+    return review_data(**{**args, **kw})
 
 
 def test_selectors_are_the_ones_eas_exposes():
@@ -27,11 +35,12 @@ def test_selectors_are_the_ones_eas_exposes():
     assert selector("register(string,address,bool)").hex() == "60d7a278"
 
 
-def test_review_data_is_six_static_words_and_round_trips():
-    data = review_data(ref="inv_1", seller=SELLER, payer=PAYER, amount_usd="1.000201", score=4, reason="정확했다")
-    assert len(data) == 192  # ReviewResolver rejects any other length
+def test_review_data_is_eight_static_words_and_round_trips():
+    data = review(amount_usd="1.000201", score=4, reason="정확했다")
+    assert len(data) == 256  # ReviewResolver rejects any other length
     r = decode_review(data)
     assert r["payment_ref"] == "0x" + payment_ref("inv_1").hex() and r["amount_micros"] == 1_000_201 and r["score"] == 4
+    assert r["payment_tx"] == TX and r["payment_chain_id"] == SEPOLIA  # where to look the payment up
     assert r["seller"].lower() == SELLER and r["payer"].lower() == PAYER
     assert r["reason_hash"] == "0x" + keccak(text="정확했다").hex()  # the text itself is not on-chain
 
@@ -39,7 +48,17 @@ def test_review_data_is_six_static_words_and_round_trips():
 @pytest.mark.parametrize("score", [0, 6, True, "5", 4.0])
 def test_score_outside_one_to_five_is_not_encoded(score):
     with pytest.raises(ValueError):
-        review_data(ref="inv_1", seller=SELLER, payer=PAYER, amount_usd="1", score=score, reason="x")
+        review(score=score)
+
+
+@pytest.mark.parametrize("bad", [
+    {"payment_tx": "0x" + "00" * 32}, {"payment_tx": "0xabc"}, {"payment_tx": "ab" * 32}, {"payment_tx": None},
+    {"payment_chain_id": 0}, {"payment_chain_id": "133"}, {"payment_chain_id": True}, {"payment_chain_id": 2**64},
+    {"amount_usd": "0"}, {"amount_usd": "0.0000001"},
+])
+def test_review_without_a_payment_to_point_at_is_not_encoded(bad):
+    with pytest.raises(ValueError):  # the contract would reject these too; fail before a transaction is paid for
+        review(**bad)
 
 
 def test_schema_is_the_one_in_the_contract_and_the_uid_follows_eas_formula():
@@ -50,7 +69,8 @@ def test_schema_is_the_one_in_the_contract_and_the_uid_follows_eas_formula():
     assert schema_uid(REVIEW_SCHEMA, RESOLVER) == "0x" + keccak(packed).hex()
 
 
-@pytest.mark.parametrize("ref", ["", " inv_1", "inv_1 ", "inv 1", "inv_1\n", "inv\u200b_1", "x" * 129, None, 123])
+@pytest.mark.parametrize("ref", ["", " inv_1", "inv_1 ", "inv 1", "inv_1\n", "inv​_1", "INV_1", "Inv_1", "x" * 129,
+                                 None, 123])
 def test_payment_reference_has_one_spelling(ref):
     with pytest.raises(ValueError):
         payment_ref(ref)
@@ -62,7 +82,7 @@ def test_schema_uid_changes_with_the_resolver():
 
 
 def test_attest_calldata_carries_the_schema_recipient_and_data():
-    data = review_data(ref="inv_1", seller=SELLER, payer=PAYER, amount_usd="1", score=5, reason="x")
+    data = review()
     uid = schema_uid(REVIEW_SCHEMA, RESOLVER)
     raw = bytes.fromhex(attest_calldata(uid, SELLER, data)[2:])
     assert raw[:4].hex() == "f17325e7"

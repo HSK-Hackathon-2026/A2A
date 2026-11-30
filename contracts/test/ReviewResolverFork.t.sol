@@ -75,7 +75,8 @@ contract ReviewResolverForkTest {
         view
         returns (AttestationRequest memory)
     {
-        bytes memory data = abi.encode(ref, seller, payer, uint64(1_000_201), score, keccak256("good work"));
+        bytes memory data =
+            abi.encode(ref, keccak256("settlement tx"), uint64(11155111), seller, payer, uint64(1_000_201), score, keccak256("good work"));
         return AttestationRequest(schema, AttestationRequestData(seller, 0, true, bytes32(0), data, 0));
     }
 
@@ -88,7 +89,8 @@ contract ReviewResolverForkTest {
     function testForkOtherSchemaOnThisResolverIsRejected() public {
         if (!forked) return VM.skip(true);
         bytes32 other = REGISTRY.register(res.SCHEMA(), address(res), false); // same fields, not revocable
-        bytes memory data = abi.encode(keccak256("flow-fork-7"), SELLER, PAYER, uint64(1), uint8(5), keccak256("x"));
+        bytes memory data =
+            abi.encode(keccak256("flow-fork-7"), keccak256("tx"), uint64(11155111), SELLER, PAYER, uint64(1), uint8(5), keccak256("x"));
         AttestationRequest memory req = AttestationRequest(other, AttestationRequestData(SELLER, 0, false, bytes32(0), data, 0));
         try EAS.attest(req) returns (bytes32) {
             revert("a review under another schema was counted");
