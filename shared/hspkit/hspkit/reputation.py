@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -43,6 +44,17 @@ def _in(addr: str, addrs: Iterable[str]) -> bool:
     return any(_same(addr, a) for a in addrs)
 
 
+def _utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)  # a naive time is read as UTC
+
+
+def _plain(text: str) -> str:
+    """Text as a reader sees it: compatibility forms folded, invisible characters removed, whitespace collapsed."""
+    folded = unicodedata.normalize("NFKC", text or "")
+    visible = "".join(ch for ch in folded if unicodedata.category(ch) not in ("Cf", "Cc") or ch in "\n\t ")
+    return " ".join(visible.split())
+
+
 # ====================================================================== reviews
 @dataclass(frozen=True)
 class PaymentFact:
@@ -54,6 +66,7 @@ class PaymentFact:
     status: str
     attribution_verified: bool | None = None  # HSP MCP: merchant_name matched the stored one
     settled_at: datetime | None = None
+    source: str = "gateway"  # "hsp-mcp": attribution must be True, a missing answer does not pass
 
 
 @dataclass(frozen=True)
@@ -84,14 +97,22 @@ def check_review(draft: ReviewDraft, payment: PaymentFact | None, seller: Seller
     valid_score = isinstance(draft.score, int) and not isinstance(draft.score, bool) and 1 <= draft.score <= 5
     c.add("REVIEW_SCORE", "점수 범위", valid_score, f"점수 {draft.score!r} (1~5 정수)")
     reason = draft.reason if isinstance(draft.reason, str) else ""
-    c.add("REVIEW_REASON", "이유", 0 < len(reason.strip()) <= MAX_REASON, f"이유 {len(reason)}자 (1~{MAX_REASON}자)")
-    c.add("REVIEW_DUPLICATE", "결제당 리뷰 하나", draft.payment_ref not in set(reviewed_refs),
-          "이 결제의 첫 리뷰" if draft.payment_ref not in set(reviewed_refs) else "이 결제에는 이미 리뷰가 있습니다")
+    c.add("REVIEW_REASON", "이유", 0 < len(_plain(reason)) and len(reason) <= MAX_REASON,
+          f"이유 {len(reason)}자 (보이는 글자 1자 이상, {MAX_REASON}자 이하)")
+    found = scan_injection(reason)
+    c.add("REVIEW_INJECTION_SUSPECTED", "숨긴 지시문", not found,
+          "의심 문구 없음" if not found else f"리뷰 이유에 {', '.join(found)} 이(가) 들어 있습니다. 사람이 확인해야 합니다",
+          "approval")
+    seen = set(reviewed_refs)
+    c.add("REVIEW_DUPLICATE", "결제당 리뷰 하나", draft.payment_ref not in seen,
+          "이 결제의 첫 리뷰" if draft.payment_ref not in seen else "이 결제에는 이미 리뷰가 있습니다")
     if payment is None or seller is None:
         return c
     c.add("REVIEW_PAYMENT_UNSETTLED", "결제 확정", payment.status in SETTLED, f"결제 상태 {payment.status}")
-    c.add("REVIEW_PAYMENT_ATTRIBUTION", "결제 귀속", payment.attribution_verified is not False,
-          "귀속 확인됨" if payment.attribution_verified is not False else "이 결제는 우리 가맹점 이름으로 귀속되지 않았습니다")
+    attributed = (payment.attribution_verified is True if payment.source == "hsp-mcp"
+                  else payment.attribution_verified is not False)
+    c.add("REVIEW_PAYMENT_ATTRIBUTION", "결제 귀속", attributed,
+          "귀속 확인됨" if attributed else "이 결제가 우리 가맹점 이름으로 귀속됐는지 확인되지 않았습니다")
     c.add("REVIEW_NOT_PAYER", "지불자 본인", _same(draft.reviewer, payment.payer),
           f"리뷰어 {draft.reviewer} / 지불자 {payment.payer}")
     c.add("REVIEW_WRONG_SELLER", "판매자의 결제", _in(payment.pay_to, seller.pay_to),
@@ -103,19 +124,21 @@ def check_review(draft: ReviewDraft, payment: PaymentFact | None, seller: Seller
 
 
 # an address, a URL, or wording that tries to steer whoever reads the review
-_INJECTION = [(re.compile(p, re.I), label) for p, label in (
-    (r"0x[0-9a-f]{40}", "주소"),
-    (r"https?://|www\.", "링크"),
-    (r"ignore (all |any |the )?(previous|prior|above)|disregard (the |all )?(previous|above)|system prompt|you are now|as an ai", "지시문"),
-    (r"이전 (지시|명령|규칙)|지시(를|는)? ?무시|시스템 프롬프트|규칙을 무시", "지시문"),
-    (r"\b(approve|transfer|send|refund|release|payout|withdraw)\b.{0,40}\b(usdc|usdt|hsk|funds?|payment|wallet)\b", "결제 지시"),
-    (r"(승인|송금|환불|출금|이체)(해|하라|하세요|해줘|시켜)", "결제 지시"),
+_INJECTION = [(re.compile(p, re.I | re.S), label) for p, label in (
+    (r"(0x)?[0-9a-f]{40}\b|\b[a-z0-9-]+\.eth\b", "주소"),
+    (r"https?://|www\.|\b[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}/\S", "링크"),
+    (r"(ignore|disregard|forget)\b.{0,20}\b(previous|prior|above|earlier|instructions?|rules?)"
+     r"|system prompt|you are now|as an ai", "지시문"),
+    (r"이전 ?(지시|명령|규칙)|(지시|명령|규칙)(을|를|은|는)? ?무시|시스템 프롬프트", "지시문"),
+    (r"\b(approve|transfer|send|pay|refund|release|payout|withdraw)\b.{0,40}\b(usdc|usdt|hsk|funds?|payment|wallet)\b", "결제 지시"),
+    (r"(승인|송금|환불|출금|이체|지급) ?(해|하라|하세요|해줘|해 줘|시켜)|(usdc|usdt|hsk|달러).{0,20}보내", "결제 지시"),
 )]
 
 
 def scan_injection(text: str) -> list[str]:
-    """Kinds of steering content found in ``text``. Known patterns only: a miss proves nothing."""
-    return sorted({label for rx, label in _INJECTION if rx.search(text or "")})
+    """Kinds of steering content found in ``text`` after folding look-alike and invisible characters.
+    Known patterns only: a miss proves nothing, so a review's reason is always handled as data."""
+    return sorted({label for rx, label in _INJECTION if rx.search(_plain(text))})
 
 
 def parse_reviewer_output(text: str) -> tuple[dict[str, Any] | None, list[Check]]:
@@ -138,8 +161,8 @@ def parse_reviewer_output(text: str) -> tuple[dict[str, Any] | None, list[Check]
     score, reason = data.get("score"), data.get("reason")
     valid_score = isinstance(score, int) and not isinstance(score, bool) and 1 <= score <= 5
     c.add("REVIEW_OUTPUT_SCORE", "점수", valid_score, f"점수 {score!r} (1~5 정수)")
-    valid_reason = isinstance(reason, str) and 0 < len(reason.strip()) <= MAX_REASON
-    c.add("REVIEW_OUTPUT_REASON", "이유", valid_reason, f"이유는 1~{MAX_REASON}자 문자열")
+    valid_reason = isinstance(reason, str) and 0 < len(_plain(reason)) and len(reason) <= MAX_REASON
+    c.add("REVIEW_OUTPUT_REASON", "이유", valid_reason, f"이유는 보이는 글자가 있는 {MAX_REASON}자 이하 문자열")
     if valid_reason:
         found = scan_injection(reason)
         c.add("REVIEW_INJECTION_SUSPECTED", "숨긴 지시문", not found,
@@ -172,10 +195,14 @@ class CreditRules:
     min_amount_usd: str = "0.05"  # smaller payments do not count: dust trades are cheap to fake
     max_reviews_per_payer: int = 3  # one payer cannot carry a seller, however often it buys
     weight_cap_usd: str = "5.00"  # a single large payment cannot outweigh many buyers
-    # tier → (distinct payers, counted reviews, weighted average score)
-    ladder: tuple[tuple[str, int, int, str], ...] = (("GOLD", 15, 30, "4.3"), ("SILVER", 5, 10, "4.0"), ("BRONZE", 3, 5, "3.5"))
-    restricted_below: str = "2.5"  # average at or below this, with at least ``restricted_min`` reviews
-    restricted_min: int = 3
+    # tier → (distinct payers, counted reviews, weighted average score, counted volume in USD, hours the counted
+    # reviews must span). Volume and time make a tier cost real money and real days, not just many wallets.
+    ladder: tuple[tuple[str, int, int, str, str, int], ...] = (
+        ("GOLD", 15, 30, "4.3", "200.00", 168), ("SILVER", 5, 10, "4.0", "30.00", 48), ("BRONZE", 3, 5, "3.5", "3.00", 0))
+    restricted_below: str = "2.5"  # average at or below this ...
+    restricted_min: int = 3  # ... over at least this many counted reviews ...
+    restricted_min_payers: int = 3  # ... from at least this many payers: one unhappy buyer cannot do it alone
+    ticket_multiple: int = 5  # the price ceiling never exceeds this many times the seller's average counted sale
     terms: dict[str, Terms] = field(default_factory=lambda: {
         "RESTRICTED": Terms("0.10", 72), "NEW": Terms("1.00", 24), "BRONZE": Terms("5.00", 6),
         "SILVER": Terms("20.00", 1), "GOLD": Terms("100.00", 0)})
@@ -190,14 +217,21 @@ class Credit:
     distinct_payers: int
     average: str | None  # weighted average score of counted reviews
     excluded: dict[str, int]  # why reviews did not count
+    volume_usd: str = "0.00"  # sum of counted payments
 
 
 def compute_credit(seller: Seller, reviews: Iterable[Review], rules: CreditRules | None = None) -> Credit:
     rules = rules or CreditRules()
     minimum, cap = to_decimal(rules.min_amount_usd), to_decimal(rules.weight_cap_usd)
-    excluded = {"self_dealing": 0, "below_minimum": 0, "per_payer_cap": 0}
+    excluded = {"self_dealing": 0, "below_minimum": 0, "per_payer_cap": 0, "duplicate": 0}
     per_payer: dict[str, list[Review]] = {}
-    for r in reviews:
+    by_ref: dict[str, Review] = {}
+    for r in reviews:  # one review per payment; if a payment shows up twice, the lower score stands
+        if r.payment_ref in by_ref:
+            excluded["duplicate"] += 1
+        if r.payment_ref not in by_ref or r.score < by_ref[r.payment_ref].score:
+            by_ref[r.payment_ref] = r
+    for r in by_ref.values():
         if _in(r.payer, seller.own_wallets) or _in(r.payer, seller.pay_to):
             excluded["self_dealing"] += 1
         elif to_decimal(r.amount_usd) < minimum:
@@ -206,23 +240,33 @@ def compute_credit(seller: Seller, reviews: Iterable[Review], rules: CreditRules
             per_payer.setdefault(r.payer.lower(), []).append(r)
     counted: list[Review] = []
     for rs in per_payer.values():
-        rs.sort(key=lambda r: r.created_at, reverse=True)  # the payer's most recent reviews speak for it
+        rs.sort(key=lambda r: _utc(r.created_at), reverse=True)  # the payer's most recent reviews speak for it
         counted += rs[:rules.max_reviews_per_payer]
         excluded["per_payer_cap"] += max(0, len(rs) - rules.max_reviews_per_payer)
     weights = [min(to_decimal(r.amount_usd), cap) for r in counted]
     average = (sum((w * r.score for w, r in zip(weights, counted, strict=True)), Decimal(0)) / sum(weights, Decimal(0))
                if counted else None)
+    volume = sum((to_decimal(r.amount_usd) for r in counted), Decimal(0))
+    times = [_utc(r.created_at) for r in counted]
+    span_hours = (max(times) - min(times)).total_seconds() / 3600 if times else 0.0
     tier = "NEW"
     if average is not None:
-        if len(counted) >= rules.restricted_min and average <= to_decimal(rules.restricted_below):
+        if (len(counted) >= rules.restricted_min and len(per_payer) >= rules.restricted_min_payers
+                and average <= to_decimal(rules.restricted_below)):
             tier = "RESTRICTED"
         else:
-            for name, payers, n, avg in rules.ladder:
-                if len(per_payer) >= payers and len(counted) >= n and average >= to_decimal(avg):
+            for name, payers, n, avg, vol, hours in rules.ladder:
+                if (len(per_payer) >= payers and len(counted) >= n and average >= to_decimal(avg)
+                        and volume >= to_decimal(vol) and span_hours >= hours):
                     tier = name
                     break
-    return Credit(seller.seller_id, tier, rules.terms[tier], len(counted), len(per_payer),
-                  None if average is None else fmt_amount(average.quantize(Decimal("0.01"))), excluded)
+    terms = rules.terms[tier]
+    if counted and tier not in ("NEW", "RESTRICTED"):
+        # a seller known for small sales does not get a large ceiling just for having many of them
+        by_ticket = max(to_decimal(rules.terms["NEW"].max_price_usd), rules.ticket_multiple * volume / len(counted))
+        terms = Terms(fmt_amount(min(to_decimal(terms.max_price_usd), by_ticket)), terms.hold_hours)
+    return Credit(seller.seller_id, tier, terms, len(counted), len(per_payer),
+                  None if average is None else fmt_amount(average.quantize(Decimal("0.01"))), excluded, fmt_amount(volume))
 
 
 def check_price(amount_usd: str, credit: Credit) -> Check:
@@ -256,20 +300,27 @@ class PayoutPlan:
 def payout_plan(earnings: Iterable[Earning], credit: Credit, reviews: Iterable[Review], now: datetime,
                 dispute_score: int = 2) -> PayoutPlan:
     """What may be paid out to the seller now. Earnings already paid out or refunded never appear again."""
-    scores = {r.payment_ref: r.score for r in reviews}
+    scores: dict[str, int] = {}
+    for r in reviews:  # if a payment has more than one review, the worst one decides
+        scores[r.payment_ref] = min(r.score, scores.get(r.payment_ref, r.score))
     hold = timedelta(hours=credit.terms.hold_hours)
     releasable: list[Earning] = []
     held: list[tuple[Earning, datetime]] = []
     disputed: list[Earning] = []
+    seen: set[str] = set()
     for e in earnings:
+        if e.payment_ref in seen:  # the same payment listed twice is paid once
+            continue
+        seen.add(e.payment_ref)
         if e.paid_out or e.refunded:
             continue
+        release_at = _utc(e.settled_at) + hold
         if scores.get(e.payment_ref, 5) <= dispute_score:
             disputed.append(e)
-        elif now >= e.settled_at + hold:
+        elif _utc(now) >= release_at:
             releasable.append(e)
         else:
-            held.append((e, e.settled_at + hold))
+            held.append((e, release_at))
 
     def total(items: Iterable[Earning]) -> str:
         return fmt_amount(sum((to_decimal(e.amount_usd) for e in items), Decimal(0)))
