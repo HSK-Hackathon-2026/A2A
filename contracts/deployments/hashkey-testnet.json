@@ -1,0 +1,12 @@
+{
+ "network": "hashkey-testnet",
+ "chain_id": 133,
+ "resolver": "0xA3E7E259021f83e83967Fd25605490911B0b2C2e",
+ "schema_uid": "0xb7f7e99733d3c2dd4cfd72e171fa2b58452362891cc49a1c2a65a6aed15356ba",
+ "schema": "bytes32 paymentRef,bytes32 paymentTx,uint64 paymentChainId,address seller,address payer,uint64 amountMicros,uint8 score,bytes32 reasonHash",
+ "eas": "0x4200000000000000000000000000000000000021",
+ "owner": "0x9d01B593A9e901bF0B3512e212e4CCdbFe0E8A82",
+ "attester": "0x9d01B593A9e901bF0B3512e212e4CCdbFe0E8A82",
+ "deploy_tx": "0xb3fae27b777cdde20a137fe695da1a05fc7c02bb56f1a12ff1760ba138c5cef8",
+ "register_tx": "0x4d225fc128a7fd469621160726a030407f839c746c1112ebd8fd4ca3772d6bc4"
+}
