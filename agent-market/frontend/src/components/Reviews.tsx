@@ -40,6 +40,7 @@ export function ReviewSourceBadge({ source }: { source: string }) {
 const ONCHAIN: Record<OnchainStatus, { label: string; tone: Tone }> = {
   recorded: { label: "체인 기록됨", tone: "success" },
   unsigned: { label: "구매자 서명 대기", tone: "neutral" },
+  legacy: { label: "이전 컨트랙트 기록", tone: "neutral" },
   waiting: { label: "기록 대기", tone: "info" },
   pending: { label: "기록 대기", tone: "info" },
   none: { label: "체인 기록 없음", tone: "neutral" },

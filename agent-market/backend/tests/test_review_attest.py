@@ -398,6 +398,7 @@ def test_a_withdrawn_review_is_revoked_whatever_the_row_says(stack):
 
     legacy = paid_review(score=5, signed=False)  # recorded under the earlier contract: a uid, and no voucher of ours
     rep.db.update("review_attestations", "review_id", legacy["id"], {"status": "recorded", "uid": "0x" + "1e" * 32})
+    assert onchain(legacy["id"], retry=False)["status"] == "legacy"  # not claimed as a record of the contract in use
     assert admin.post(f"/api/v1/admin/reviews/{legacy['id']}/drop").status_code == 200
     out = settle(legacy["id"], {"revoke_stuck"})  # not "never recorded": the operator is told it cannot be voided here
     assert "이전 방식" in out["error"] and legacy["invocation_id"] not in fake.revoked

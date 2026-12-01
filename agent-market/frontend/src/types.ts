@@ -201,6 +201,8 @@ export type ReviewSource = "human" | "agent" | "seed";
 export type OnchainStatus =
   | "none"
   | "unsigned"
+  /** recorded under the earlier contract (written by the market alone), not in the one in use now */
+  | "legacy"
   | "waiting"
   | "pending"
   | "recorded"

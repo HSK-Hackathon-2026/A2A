@@ -10,6 +10,6 @@
   "min_reviews": 3,
   "new_seller_max_usd": "0.02",
   "review_rpc": "https://testnet.hsk.xyz",
-  "review_resolver": "0xA3E7E259021f83e83967Fd25605490911B0b2C2e",
+  "review_resolver": "0x60f3df95E20386e0Bb17D65B95f43CEd3Ef83217",
   "min_onchain_reviews": 1
 }

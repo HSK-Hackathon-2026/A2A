@@ -190,7 +190,10 @@ class Reputation:
         if not a:
             return {"status": "none", "network": self.attester.network}
         base = self.attester.explorer
-        return {"status": a["status"], "network": self.attester.network, "uid": a["uid"], "tx_hash": a["tx_hash"],
+        # recorded without a voucher of ours: written under the earlier contract, where the market's key wrote
+        # alone. The contract in use now does not hold it, so it is not shown as a record of this one.
+        status = "legacy" if a["status"] == "recorded" and not a["data"] else a["status"]
+        return {"status": status, "network": self.attester.network, "uid": a["uid"], "tx_hash": a["tx_hash"],
                 "tx_url": f"{base}/tx/{a['tx_hash']}" if base and a["tx_hash"] else None,
                 "revoke_tx": a["revoke_tx"], "payment_tx": a["payment_tx"], "payment_chain_id": a["payment_chain_id"],
                 **({"error": a["error"], "attempts": a["attempts"], "looks": a["looks"]} if detail else {})}

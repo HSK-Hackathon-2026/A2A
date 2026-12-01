@@ -16,7 +16,8 @@ deploys the resolver and is its gate: the key the market vouches for payments wi
 different address, and the relayer key is not accepted there.
 
 Commands that send a transaction show what they send and ask for the network name to be typed back; without a
-terminal they refuse. Mainnet needs --allow-mainnet. Results are kept in contracts/deployments/<network>.json,
+terminal they refuse. On a testnet --yes skips that question (for unattended test runs); on mainnet it is refused.
+Mainnet needs --allow-mainnet. Results are kept in contracts/deployments/<network>.json,
 written as soon as the contract is deployed, so a run that stopped before the schema was registered resumes.
 """
 from __future__ import annotations
@@ -107,8 +108,15 @@ class Chain:
         raise RuntimeError(f"영수증을 받지 못했습니다(아직 처리 중일 수 있음): {tx_hash}")
 
 
+ASSUME_YES = False  # --yes: testnet only
+
+
 def confirm(chain: Chain, what: str) -> bool:
-    """Only the network name typed back in a terminal lets a transaction go out."""
+    """On mainnet only the network name typed back in a terminal lets a transaction go out. On a testnet --yes
+    stands in for that: the gas there is worth nothing, and tests have to run with nobody at the keyboard."""
+    if ASSUME_YES and not chain.spec.get("mainnet"):
+        print(f"  {what} 보냅니다 (--yes, {chain.name})")
+        return True
     if not sys.stdin.isatty():
         print(f"{BAD} {what} → 터미널이 아니라서 보내지 않습니다")
         return False
@@ -218,12 +226,17 @@ def main() -> int:
     ap.add_argument("command", choices=["plan", "deploy", "show"])
     ap.add_argument("--network", default="hashkey-testnet", choices=sorted(NETWORKS))
     ap.add_argument("--allow-mainnet", action="store_true")
+    ap.add_argument("--yes", action="store_true", help="testnet only: send without typing the network name back")
     ap.add_argument("--key-file", help="JSON key file like the gateway relayer's (default: that file)")
     ap.add_argument("--owner", help="address that will manage gates (default on testnet: the signer)")
     ap.add_argument("--ref", help="show: payment reference, the market's invocation id (lower case)")
     ap.add_argument("--seller", help="show: a seller's payout address")
     a = ap.parse_args()
     chain = Chain(a.network)
+    if a.yes and chain.spec.get("mainnet"):
+        sys.exit(f"{BAD} --yes 는 테스트넷에서만 씁니다. 메인넷은 네트워크 이름을 직접 입력해야 나갑니다")
+    global ASSUME_YES
+    ASSUME_YES = a.yes
     if chain.spec.get("mainnet") and not a.allow_mainnet and a.command == "deploy":
         sys.exit(f"{BAD} 메인넷은 --allow-mainnet 을 붙여야 합니다. 실제 HSK 가 가스로 나갑니다")
 
