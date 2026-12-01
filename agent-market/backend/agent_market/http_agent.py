@@ -5,7 +5,11 @@ after payment:  X-Market-Signature = hex(HMAC-SHA256(secret, f"{timestamp}.{raw_
 """
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import json
+import os
+import socket
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -18,15 +22,35 @@ class HttpAgentError(RuntimeError):
     pass
 
 
-def validate_endpoint(url: str) -> str:
+def _origin(url: str) -> tuple[str, str, int]:
     u = urlparse(url)
-    if u.scheme not in ("http", "https") or not u.netloc:
+    return u.scheme, (u.hostname or "").lower(), u.port or (443 if u.scheme == "https" else 80)
+
+
+def validate_endpoint(url: str, own_origin: str | None = None) -> str:
+    """A seller names the URL the market will call. It must not be a way to make the market call its own
+    network: loopback, private and link-local addresses (the gateway, cloud metadata, the admin's machine) are
+    refused, whatever name they hide behind. The market's own origin is allowed (its example endpoints live
+    there). ``AGENT_ENDPOINT_ALLOW_PRIVATE=1`` turns the check off for development on one machine."""
+    u = urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
         raise HttpAgentError("엔드포인트는 http(s) URL 이어야 합니다")
+    if (own_origin and _origin(url) == _origin(own_origin)) or os.environ.get("AGENT_ENDPOINT_ALLOW_PRIVATE") == "1":
+        return url
+    try:
+        found = socket.getaddrinfo(u.hostname, _origin(url)[2], type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError) as e:
+        raise HttpAgentError("엔드포인트 호스트를 찾을 수 없습니다") from e
+    for info in found:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if not ip.is_global:
+            raise HttpAgentError("내부·사설 주소는 엔드포인트로 쓸 수 없습니다")
     return url
 
 
 async def call_http_agent(endpoint: str, secret: str | None, *, agent_id: str, invocation_id: str,
-                          input_: dict[str, Any], timeout: float = 25.0) -> Any:
+                          input_: dict[str, Any], timeout: float = 25.0, own_origin: str | None = None) -> Any:
+    validate_endpoint(endpoint, own_origin)  # again at call time: the name may point somewhere else by now
     body = json.dumps({"input": input_, "invocation_id": invocation_id, "agent_id": agent_id}, ensure_ascii=False)
     ts = str(int(time.time()))
     headers = {"Content-Type": "application/json", "X-Market-Agent": agent_id, "X-Market-Invocation": invocation_id,
@@ -58,4 +82,4 @@ def verify_market_signature(secret: str, raw_body: bytes, ts: str | None, sig: s
             return False
     except ValueError:
         return False
-    return hmac_hex(secret, f"{ts}.{raw_body.decode('utf-8')}") == sig
+    return hmac.compare_digest(hmac_hex(secret, f"{ts}.{raw_body.decode('utf-8')}"), sig)

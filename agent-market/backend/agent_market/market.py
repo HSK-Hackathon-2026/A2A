@@ -214,10 +214,11 @@ class Market:
                 raise HTTPException(400, {"message": "샘플 입력 테스트 실행 실패", "test": test})
         else:
             try:
-                endpoint = validate_endpoint(body.get("endpoint") or "")
+                endpoint = validate_endpoint(body.get("endpoint") or "", self.public_url)
                 secret = body.get("endpoint_secret") or None
                 t0 = time.time()
-                out = await call_http_agent(endpoint, secret, agent_id=aid, invocation_id="healthcheck", input_=sample)
+                out = await call_http_agent(endpoint, secret, agent_id=aid, invocation_id="healthcheck", input_=sample,
+                                            own_origin=self.public_url)
                 test = {"ok": True, "result": out, "duration_ms": int((time.time() - t0) * 1000)}
             except HttpAgentError as e:
                 raise HTTPException(400, {"message": "엔드포인트 헬스체크 실패", "error": str(e)}) from e
@@ -356,7 +357,7 @@ class Market:
             return r["result"]
         if a["kind"] == "http":
             return await call_http_agent(a["endpoint"], a["endpoint_secret"], agent_id=a["id"], invocation_id=inv_id,
-                                         input_=input_)
+                                         input_=input_, own_origin=self.public_url)
         raise AgentRunError(f"unknown agent kind {a['kind']}")
 
     async def _fail(self, a: dict[str, Any], inv_id: str, order: dict[str, Any], error: str,

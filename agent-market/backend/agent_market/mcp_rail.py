@@ -167,7 +167,10 @@ class McpRail:
             a = m.agent(inv["agent_id"])
             if inv["status"] == "succeeded":
                 return 200, m._result_body(a, inv)
-            if inv["status"] != "payment_required":
+            # "running" with the payment already checked: the process stopped in the middle of the run. The lock
+            # is ours again, so the run is simply done again; the payment is not asked for twice.
+            resumed = inv["status"] == "running" and o["status"] == "paid"
+            if inv["status"] != "payment_required" and not resumed:
                 return 502, {"error": "agent_failed", "message": inv.get("error"), "invocation_id": invocation_id,
                              "refund": inv.get("refund"), "receipt": inv.get("receipt")}
             client = self._client()
@@ -194,9 +197,9 @@ class McpRail:
                 result = await m._execute(a, invocation_id, inv["input"])
             except (AgentRunError, AgentInputError, HttpAgentError) as e:
                 return self._failed(a, invocation_id, receipt, str(e), t0)
-            except Exception as e:  # noqa: BLE001
+            except Exception:  # noqa: BLE001  (what went wrong inside is for our log, not for the caller)
                 log.exception("agent %s crashed", a["id"])
-                return self._failed(a, invocation_id, receipt, f"내부 오류: {e}", t0)
+                return self._failed(a, invocation_id, receipt, "에이전트 실행 중 내부 오류가 났습니다", t0)
             ms, q = int((time.time() - t0) * 1000), inv["quote"] or {}
             self.db.update("invocations", "id", invocation_id, {
                 "status": "succeeded", "result": dumps(result), "duration_ms": ms, "receipt": dumps(receipt),

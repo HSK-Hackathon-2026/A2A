@@ -521,9 +521,11 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         return JSONResponse(out, status_code=status, headers=headers)
 
     @app.get("/api/v1/invocations/{inv_id}")
-    async def invocation(inv_id: str) -> dict:
+    async def invocation(inv_id: str, user: dict | None = Depends(optional)) -> dict:
+        """One call's record: its input, result, receipt and refund. For the buyer and the operator only; to
+        anyone else it does not exist (ids appear in public listings, so knowing one must not be enough)."""
         inv = market.invocation(inv_id)
-        if not inv:
+        if not inv or not user or (inv.get("user_id") != user["id"] and user.get("role") != "admin"):
             raise HTTPException(404, "invocation not found")
         inv.pop("input_hash", None)
         return inv

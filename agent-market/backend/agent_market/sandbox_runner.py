@@ -57,6 +57,47 @@ try:
 except ImportError:
     pass
 data = json.loads(sys.stdin.read())
+# This process exists for one agent run. Whichever way the code reaches them, the functions that open files
+# only open the Python runtime's own files (imports keep working), and the ones that start programs, change
+# files or signal processes are gone. The upload check is the first line; this is the second.
+import os, _io
+os.environ.clear()
+try:
+    resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))  # the kernel refuses any new process
+except Exception:
+    pass
+_real = os.path.realpath
+_ROOTS = tuple({_real(p) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, os.path.dirname(_real(sys.executable)))})
+def _blocked(*a, **k):
+    raise PermissionError("not allowed in the agent sandbox")
+def _runtime_only(real):
+    def call(path, *a, **k):
+        try:
+            p = os.fsdecode(_real(os.fspath(path)))
+        except TypeError:  # a file descriptor number, or not a path at all
+            _blocked()
+        if not any(p == r or p.startswith(r + os.sep) for r in _ROOTS):
+            _blocked()
+        return real(path, *a, **k)
+    return call
+for _mod, _names in ((_io, ("open", "open_code", "FileIO")), (io, ("open", "open_code", "FileIO")),
+                     (builtins, ("open",)), (os, ("listdir", "scandir")), (sys.modules.get("posix"), ("listdir", "scandir"))):
+    for _n in _names:
+        if _mod is not None and hasattr(_mod, _n):
+            setattr(_mod, _n, _runtime_only(getattr(_mod, _n)))
+_GONE = ("system", "popen", "open", "openpty", "posix_spawn", "posix_spawnp", "fork", "forkpty", "kill", "killpg",
+         "remove", "unlink", "rename", "replace", "chmod", "chown", "symlink", "link", "mkdir", "makedirs", "rmdir",
+         "putenv", "unsetenv", "pipe", "dup", "dup2", "sendfile", "startfile", "truncate", "mkfifo", "mknod"
+         ) + tuple(n for n in dir(os) if n.startswith(("exec", "spawn")))
+for _mod in (os, sys.modules.get("posix")):
+    for _n in _GONE:
+        if _mod is not None and hasattr(_mod, _n):
+            setattr(_mod, _n, _blocked)
+try:
+    import _posixsubprocess
+    _posixsubprocess.fork_exec = _blocked
+except ImportError:
+    pass
 real_import = builtins.__import__
 def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
     if level != 0 or (name not in ALLOWED and name.split(".")[0] not in {m for m in ALLOWED if "." not in m}):
@@ -84,6 +125,38 @@ SANDBOX_PROFILE = (
     '(deny file-write*)'
     '(allow file-write* (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr"))'
 )
+# Attribute names (and names in "from x import …") that lead out of the sandbox: an allowed module that itself
+# imported os or sys hands them over as a plain attribute (uuid.os, random._os, dataclasses.sys), io.open reads
+# any file, and operator.attrgetter reaches dunder attributes through a string. A name list cannot be complete:
+# the limits on the process (the harness above, the profile below) are what the isolation rests on.
+BANNED_ATTRS = {
+    "os", "_os", "sys", "_sys", "io", "_io", "builtins", "posix", "nt", "subprocess", "socket", "_socket", "ssl",
+    "importlib", "ctypes", "gc", "inspect", "pathlib", "shutil", "tempfile", "codecs", "linecache", "tokenize",
+    "fileinput", "signal", "threading", "_thread", "multiprocessing", "asyncio", "pickle", "marshal", "runpy",
+    "modules", "meta_path", "path_hooks", "open", "open_code", "FileIO", "fdopen", "system", "popen", "spawn",
+    "fork", "environ", "getenv", "putenv", "attrgetter", "methodcaller", "f_globals", "f_builtins", "f_back",
+    "f_locals", "gi_frame", "cr_frame", "ag_frame", "tb_frame", "tb_next", "func_globals", "co_consts",
+}
+
+
+def _sbpl(path: str) -> str:
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def sandbox_profile(workdir: str) -> str:
+    """The macOS profile for one run: no network, no writes, no new processes, and no reading of file contents
+    where people keep things (home directories, other volumes, the market's own directory and data) — only the
+    Python runtime and the run's temporary directory. Uploaded code runs as the market's user: without this it
+    could read the wallet keys the market keeps on disk."""
+    deny = ["/Users", "/Volumes", "/private/var/root", "/home", os.path.realpath(str(Path(__file__).resolve().parents[2]))]
+    if os.environ.get("DATA_DIR"):
+        deny.append(os.path.realpath(os.environ["DATA_DIR"]))
+    allow = {os.path.realpath(p) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix,
+                                           os.path.dirname(os.path.realpath(sys.executable)), workdir)}
+    return (SANDBOX_PROFILE
+            + "(deny file-read-data " + " ".join(f"(subpath {_sbpl(p)})" for p in deny) + ")"
+            + "(allow file-read-data " + " ".join(f"(subpath {_sbpl(p)})" for p in sorted(allow)) + ")"
+            + "(deny process-fork)")
 
 
 class CodePolicyError(ValueError):
@@ -115,12 +188,20 @@ def check_code(code: str) -> list[str]:
             mod = node.module or ""
             if node.level or (mod not in ALLOWED_MODULES and mod.split(".")[0] not in {m for m in ALLOWED_MODULES if "." not in m}):
                 issues.append(f"허용되지 않은 import: from {mod} (line {node.lineno})")
+            for a in node.names:
+                if a.name in BANNED_ATTRS or a.name == "*":
+                    issues.append(f"허용되지 않은 import: from {mod} import {a.name} (line {node.lineno})")
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in BANNED_CALLS:
             issues.append(f"금지된 함수 호출: {node.func.id}() (line {node.lineno})")
         elif isinstance(node, ast.Name) and node.id in BANNED_CALLS and isinstance(node.ctx, ast.Load):
             issues.append(f"금지된 이름 참조: {node.id} (line {node.lineno})")
         elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
             issues.append(f"던더 속성 접근 금지: .{node.attr} (line {node.lineno})")
+        elif isinstance(node, ast.Attribute) and node.attr in BANNED_ATTRS:
+            issues.append(f"금지된 속성 접근: .{node.attr} (line {node.lineno})")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "__" in node.value and "{" in node.value:
+            # "{0.__class__…}".format(x) walks attributes from inside a string, where the checks above cannot look
+            issues.append(f"던더 이름이 든 서식 문자열 금지 (line {node.lineno})")
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             pass
     if not has_run:
@@ -132,7 +213,7 @@ def _sandbox_cmd(script: Path) -> tuple[list[str], str]:
     py = [sys.executable, "-I", "-S", "-B", str(script), json.dumps(sorted(ALLOWED_MODULES)), json.dumps(SAFE_BUILTINS)]
     se = shutil.which("sandbox-exec")
     if sys.platform == "darwin" and se and os.environ.get("AGENT_SANDBOX_EXEC", "1") != "0":
-        return [se, "-p", SANDBOX_PROFILE, *py], "sandbox-exec+rlimit"
+        return [se, "-p", sandbox_profile(os.path.realpath(str(script.parent))), *py], "sandbox-exec+rlimit"
     return py, "rlimit"
 
 
