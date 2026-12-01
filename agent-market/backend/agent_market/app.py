@@ -414,6 +414,14 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     def admin(request: Request) -> dict[str, Any]:
         return auth.require_admin(request)
 
+    def admin_view(request: Request) -> dict[str, Any]:
+        """Reading the operator's queues: an admin's own login session. No CSRF token is asked for, because
+        nothing changes (the browser sends that token only with requests that change something)."""
+        user, ctx = auth.require(request), auth.context(request)
+        if not ctx or not ctx.human or user.get("role") != "admin":
+            raise HTTPException(403, "운영자(admin)만 볼 수 있습니다")
+        return user
+
     def set_session(response: Response, token: str, csrf: str) -> None:
         age = SESSION_DAYS * 86400
         response.set_cookie(SESSION_COOKIE, token, httponly=True, samesite="lax", max_age=age)
@@ -756,7 +764,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         return [{**reputation.payout_view(p["id"]), "credit": reputation.credit_view(p["id"])} for p in mine]
 
     @app.get("/api/v1/admin/reviews/held")
-    async def held_reviews(user: dict = Depends(admin)) -> list:
+    async def held_reviews(user: dict = Depends(admin_view)) -> list:
         return reputation.list(status="held")
 
     @app.post("/api/v1/admin/reviews/{review_id}/attest")
@@ -784,7 +792,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         return out
 
     @app.get("/api/v1/admin/disputes")
-    async def disputes(user: dict = Depends(admin)) -> list:
+    async def disputes(user: dict = Depends(admin_view)) -> list:
         """Payments a bad review keeps back from the seller, waiting for the operator: refund or release."""
         return reputation.open_disputes()
 
@@ -809,7 +817,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         return JSONResponse(out, status_code=status)
 
     @app.get("/api/v1/admin/rail")
-    async def rail_attention(user: dict = Depends(admin)) -> list:
+    async def rail_attention(user: dict = Depends(admin_view)) -> list:
         """HSP MCP rail: paid calls that failed, runs cut off, sales whose money is not in the treasury yet."""
         return app.state.mcp_rail.attention() if app.state.mcp_rail is not None else []
 

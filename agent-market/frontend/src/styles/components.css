@@ -1780,3 +1780,244 @@ textarea::placeholder {
   max-width: 260px;
   text-align: right;
 }
+
+/* ---------------------------------------------------------------- seller credit tier */
+.badge.tier-badge {
+  box-shadow: inset 0 0 0 1px rgba(18, 21, 40, 0.06);
+}
+
+.badge.tier-platform {
+  background: var(--accent-soft);
+  color: var(--accent-700);
+}
+
+.badge.tier-new {
+  background: var(--surface-3);
+  color: var(--text-2);
+}
+
+.badge.tier-new .badge-dot {
+  background: var(--muted);
+}
+
+.badge.tier-bronze {
+  background: #f8eee6;
+  color: #86491d;
+}
+
+.badge.tier-bronze .badge-dot {
+  background: #b8733a;
+}
+
+.badge.tier-silver {
+  background: #eef1f6;
+  color: #46526a;
+}
+
+.badge.tier-silver .badge-dot {
+  background: #8f9bb0;
+}
+
+.badge.tier-gold {
+  background: #fdf4d6;
+  color: #7f5b06;
+}
+
+.badge.tier-gold .badge-dot {
+  background: #d9a514;
+}
+
+.badge.tier-restricted {
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+
+.card-rating {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.card-rating .muted {
+  font-weight: 500;
+}
+
+/* ---------------------------------------------------------------- reviews */
+.stars {
+  display: inline-flex;
+  gap: 1px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.star {
+  color: #d9dce7;
+}
+
+.star.on {
+  color: #f5a623;
+}
+
+.review-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.review-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.review-item:first-child {
+  padding-top: 0;
+}
+
+.review-item:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.review-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.review-score {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.review-chain {
+  margin-left: auto;
+  display: inline-flex;
+  min-width: 0;
+}
+
+.onchain-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+a.onchain-link:hover {
+  text-decoration: none;
+  box-shadow: inset 0 0 0 1px #b7e2cb;
+}
+
+.review-reason {
+  font-size: 14px;
+  color: var(--text);
+  white-space: pre-wrap;
+}
+
+.review-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--accent-soft-2);
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, #fcfcff, #f7f8fd);
+  animation: pop-in 0.2s ease-out;
+}
+
+.review-form-head {
+  display: flex;
+  align-items: baseline;
+  gap: 4px 8px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+
+.star-input {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.star-btn {
+  border: 0;
+  background: none;
+  padding: 0 2px;
+  font-size: 24px;
+  line-height: 1;
+  color: #d9dce7;
+  cursor: pointer;
+  border-radius: 6px;
+  transition: color 0.12s, transform 0.12s;
+}
+
+.star-btn.on {
+  color: #f5a623;
+}
+
+.star-btn:hover:not(:disabled) {
+  transform: scale(1.12);
+}
+
+.star-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+.star-btn:disabled {
+  cursor: default;
+}
+
+.star-input-label {
+  margin-left: 8px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.review-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.review-violations {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.review-credit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  color: var(--text-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .star-btn,
+  .review-form {
+    transition: none;
+    animation: none;
+  }
+}

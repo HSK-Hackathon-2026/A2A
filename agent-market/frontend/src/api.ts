@@ -4,6 +4,7 @@
 import type {
   AgentDetail,
   AgentRegistration,
+  AgentReviews,
   AgentSort,
   AgentSummary,
   ApiToken,
@@ -21,6 +22,9 @@ import type {
   ChatSessionDetail,
   CodeTestResult,
   DecisionQuery,
+  Dispute,
+  DisputeAction,
+  DisputeActionResult,
   GuardDecision,
   GuardOverview,
   InstalledAgent,
@@ -35,8 +39,11 @@ import type {
   PolicyStudio,
   PolicyUpdate,
   ProviderDashboard,
+  ProviderPayout,
   Quote,
   RegisterResult,
+  Review,
+  ReviewSubmitted,
   Settlement,
   SpendPolicy,
   SystemInfo,
@@ -293,6 +300,23 @@ export const api = {
   providerDashboard: () => get<ProviderDashboard>("/api/v1/provider/dashboard"),
   ledger: () => get<Ledger>("/api/v1/ledger"),
   runSettlement: () => post<Settlement[]>("/api/v1/settlements/run"),
+  /** Releasable / held / disputed earnings of the providers this user owns. */
+  providerPayouts: () => get<ProviderPayout[]>("/api/v1/provider/payouts"),
+
+  // reviews & seller credit
+  agentReviews: (id: string) => get<AgentReviews>(`/api/v1/agents/${enc(id)}/reviews`),
+  /** Only the payer of a succeeded paid call, once. 403/422 carry `{ error, violations }`. */
+  submitReview: (invocation_id: string, score: number, reason: string) =>
+    post<ReviewSubmitted>("/api/v1/me/reviews", { invocation_id, score, reason }),
+  // operator (admin) only
+  heldReviews: () => get<Review[]>("/api/v1/admin/reviews/held"),
+  acceptReview: (id: string) => post<Review>(`/api/v1/admin/reviews/${enc(id)}/accept`),
+  dropReview: (id: string) => post<Review>(`/api/v1/admin/reviews/${enc(id)}/drop`),
+  /** Payments a bad review keeps back from the seller. */
+  disputes: () => get<Dispute[]>("/api/v1/admin/disputes"),
+  /** 4xx/5xx carry `{ error, message, dispute? }`; a refund that is out but not finished answers 202. */
+  decideDispute: (invocationId: string, action: DisputeAction) =>
+    post<DisputeActionResult>(`/api/v1/admin/disputes/${enc(invocationId)}/${action}`),
 
   // chat
   chatSessions: () => get<ChatSession[]>("/api/v1/chat/sessions"),
