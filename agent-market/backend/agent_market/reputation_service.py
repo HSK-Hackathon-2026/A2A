@@ -233,7 +233,7 @@ class Reputation:
                "provider_id": provider["id"], "user_id": user["id"], "payer": payment.payer,  # type: ignore[index,union-attr]
                "amount": inv["amount"], "score": score, "reason": reason.strip(),  # type: ignore[index]
                "status": "held" if held else "recorded", "source": source,
-               "flags": dumps([c.code for c in checks if not c.ok]), "created_at": iso_now()}
+               "flags": dumps(list(dict.fromkeys(c.code for c in checks if not c.ok))), "created_at": iso_now()}
         self.db.insert("reviews", row)
         self._note_payment(row, order or {})
         return 201, {**self.view(row), "credit": self.credit_view(provider["id"])}  # type: ignore[index]

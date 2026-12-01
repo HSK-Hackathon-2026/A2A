@@ -492,7 +492,8 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
             if pid and pid not in credits:
                 c = reputation.credit_view(pid)
                 credits[pid] = {"tier": c["tier"], "exempt": c["exempt"], "max_price_usd": c.get("max_price_usd"),
-                                "average": c.get("average"), "counted": c.get("counted", 0)}
+                                "average": c.get("average"), "counted": c.get("counted", 0),
+                                "seeded": c.get("seeded", False)}
             a["credit"] = credits.get(pid)
         return out
 
