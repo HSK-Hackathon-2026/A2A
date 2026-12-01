@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import HTTPException
 from hspkit.canonical import fmt_amount, to_decimal
 from hspkit.db import Database, dumps, loads
-from hspkit.guard_client import GuardError, PaymentBlocked
+from hspkit.guard_client import ApprovalPending, GuardError, PaymentBlocked
 from hspkit.llm import LlmClient
 from hspkit.runtime import HspRuntime
 from hspkit.util import iso, iso_now, new_id, now, parse_iso
@@ -397,9 +397,9 @@ class Market:
         return out
 
     def ledger_summary(self, provider_id: str | None = None) -> dict[str, Any]:
-        sql, args = "SELECT * FROM ledger", []
+        sql, args = "SELECT * FROM ledger WHERE status != 'refunded'", []  # a refunded sale earned nothing
         if provider_id:
-            sql += " WHERE provider_id = ?"
+            sql += " AND provider_id = ?"
             args.append(provider_id)
         rows = self.db.query(sql, args)
         per: dict[str, dict[str, Any]] = {}
@@ -514,6 +514,77 @@ class Market:
             self.db.insert("settlements", rec)
             results.append({**rec, "provider_name": prov["name"]})
         return results
+
+    async def refund_disputed(self, invocation_id: str, by: str) -> tuple[int, dict[str, Any]]:
+        """The operator finds for the buyer of a badly reviewed call: the whole payment goes back from the treasury
+        and the seller's ledger entry is void. Runs under the settlement lock, so the same money cannot be paid
+        out to the seller meanwhile. The decision is written before the transfer is asked for, and a transfer
+        whose outcome is not known is looked up, never sent a second time."""
+        rep = self.reputation
+        assert rep and self.rt.guard
+        async with self._settle_lock:
+            inv = self.invocation(invocation_id)
+            entry = self.db.one("SELECT * FROM ledger WHERE invocation_id = ?", (invocation_id,))
+            if not inv or not entry or not rep.bad_review(invocation_id):
+                return 404, {"error": "no_dispute", "message": "나쁜 리뷰로 보류된 결제가 아닙니다"}
+            d = rep.dispute(invocation_id)
+            if d and d["decision"] == "release":
+                return 409, {"error": "released", "message": "이미 판매자에게 지급하기로 한 결제입니다", "dispute": d}
+            if entry["status"] == "refunded":
+                return 200, {"dispute": d, "refund": inv.get("refund")}
+            if entry["status"] != "unsettled":
+                return 409, {"error": "already_settled", "message": "이미 판매자에게 지급된 결제입니다"}
+            if d and d["status"] != "blocked":  # sending | approval | unknown: a transfer may exist
+                if not d.get("decision_id"):
+                    return 409, {"error": "refund_unknown", "dispute": d,
+                                 "message": "이전 환불 요청의 결과를 알 수 없습니다. 가드 기록을 확인하세요"}
+                try:
+                    out = await self.rt.guard.get_decision(d["decision_id"])
+                except GuardError as e:
+                    return 502, {"error": "guard_unreachable", "message": str(e), "dispute": d}
+            else:
+                order = await self.rt.paywalls[MERCHANT_KEY].refresh(inv["payment_id"])
+                if not order or order.get("status") != "paid":
+                    return 409, {"error": "not_refundable", "message": "환불할 수 있는 결제 상태가 아닙니다"}
+                rep.note_dispute(invocation_id, "refund", "sending", by=by, amount=order["amount"], error=None,
+                                 decision_id=None)
+                try:
+                    out = await self.rt.refund(MERCHANT_KEY, order, memo=f"나쁜 리뷰 환불 {invocation_id}")
+                except PaymentBlocked as e:  # policy said no: nothing was sent, the operator may try again
+                    d = rep.note_dispute(invocation_id, "refund", "blocked", error=e.decision.get("summary") or str(e),
+                                         decision_id=e.decision.get("decision_id"))
+                    return 403, {"error": "refund_blocked", "message": d["error"], "dispute": d}
+                except ApprovalPending as e:  # it goes out when a person approves it in the guard
+                    d = rep.note_dispute(invocation_id, "refund", "approval", decision_id=e.decision.get("decision_id"),
+                                         error="가드에서 사람 승인을 기다립니다")
+                    return 202, {"dispute": d}
+                except ValueError as e:  # refused before anything was asked for (the order names no payer)
+                    d = rep.note_dispute(invocation_id, "refund", "blocked", error=str(e))
+                    return 409, {"error": "not_refundable", "message": str(e), "dispute": d}
+                except GuardError as e:  # no answer is not a refusal
+                    d = rep.note_dispute(invocation_id, "refund", "unknown", error=str(e))
+                    return 502, {"error": "refund_unknown", "message": str(e), "dispute": d}
+            status = out.get("execution_status")
+            if status == "executed":
+                d = rep.note_dispute(invocation_id, "refund", "done", tx_hash=out.get("tx_hash"), error=None,
+                                     decision_id=out.get("decision_id") or (d or {}).get("decision_id"))
+                refund = {"status": "executed", "tx_hash": out.get("tx_hash"), "amount": d["amount"],
+                          "decision_id": d["decision_id"], "reason": "bad_review"}
+                self.db.update("ledger", "invocation_id", invocation_id, {"status": "refunded"})
+                self.db.update("invocations", "id", invocation_id, {"status": "refunded", "refund": dumps(refund),
+                                                                    "error": "나쁜 리뷰로 운영자가 환불"})
+                self.db.execute("UPDATE agents SET revenue_usd = ? WHERE id = ?", (fmt_amount(max(
+                    Decimal(0), to_decimal(self.agent(inv["agent_id"])["revenue_usd"] or 0) - to_decimal(entry["net"]))),
+                    inv["agent_id"]))
+                return 200, {"dispute": d, "refund": refund}
+            if out.get("result") in ("deny", "rejected") or status in ("rejected", "failed"):
+                d = rep.note_dispute(invocation_id, "refund", "blocked", error=out.get("summary") or str(status),
+                                     decision_id=out.get("decision_id") or (d or {}).get("decision_id"))
+                return 403, {"error": "refund_blocked", "message": d["error"], "dispute": d}
+            d = rep.note_dispute(invocation_id, "refund", "approval" if out.get("approval_id") else "unknown",
+                                 decision_id=out.get("decision_id") or (d or {}).get("decision_id"),
+                                 error=f"아직 실행되지 않았습니다 ({status})")
+            return 202, {"dispute": d}
 
     def stats(self) -> dict[str, Any]:
         q = self.db.scalar

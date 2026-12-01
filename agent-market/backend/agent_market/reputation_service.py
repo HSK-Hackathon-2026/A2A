@@ -73,6 +73,24 @@ CREATE TABLE IF NOT EXISTS review_attestations (
   updated_at TEXT
 )"""
 ATTEST_ATTEMPTS = 3
+# what the operator decided about a badly reviewed payment that is kept back from the seller.
+#   release: the seller is paid after all (status done)
+#   refund:  the buyer gets the money back. sending → done | approval (a person must approve the transfer) |
+#            blocked (policy refused: nothing was sent) | unknown (no answer: look before sending again)
+DISPUTES_TABLE = """
+CREATE TABLE IF NOT EXISTS disputes (
+  invocation_id TEXT PRIMARY KEY,
+  decision TEXT NOT NULL,
+  status TEXT NOT NULL,
+  amount TEXT,
+  decision_id TEXT,
+  tx_hash TEXT,
+  error TEXT,
+  decided_by TEXT,
+  decided_at TEXT,
+  updated_at TEXT
+)"""
+DISPUTE_SCORE = 2  # a review at or below this keeps its payment back (the same line payout_plan draws)
 log = logging.getLogger("agent_market.reputation")
 
 
@@ -87,6 +105,7 @@ class Reputation:
         self._attesting = asyncio.Lock()
         db.execute(REVIEWS_TABLE)
         db.execute(ATTESTATIONS_TABLE)
+        db.execute(DISPUTES_TABLE)
         db.execute("CREATE INDEX IF NOT EXISTS idx_reviews_provider ON reviews(provider_id, status)")
 
     # ------------------------------------------------------------------ sellers and credit
@@ -304,8 +323,11 @@ class Reputation:
             return None
         earnings = [Earning(e["invocation_id"], e["net"], parse_iso(e["created_at"]) or self.clock()) for e in entries]
         # a bad review that is held for a human look (a complaint that asks for a refund reads like a payment
-        # instruction) keeps its payment back all the same: only credit waits for the operator
-        return payout_plan(earnings, credit, self._reviews(provider_id, held=True), self.clock())
+        # instruction) keeps its payment back all the same: only credit waits for the operator.
+        # A dispute the operator settled for the seller no longer keeps its payment back; the review still counts.
+        released = {d["invocation_id"] for d in self.db.query("SELECT invocation_id FROM disputes WHERE decision = 'release'")}
+        reviews = [r for r in self._reviews(provider_id, held=True) if r.payment_ref not in released]
+        return payout_plan(earnings, credit, reviews, self.clock(), dispute_score=DISPUTE_SCORE)
 
     def payable(self, provider_id: str, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Of a provider's unsettled ledger entries, those that may be paid out now."""
@@ -324,4 +346,50 @@ class Reputation:
         return {"provider_id": provider_id, "exempt": False, "releasable_usd": plan.releasable_usd,
                 "held_usd": plan.held_usd, "disputed_usd": plan.disputed_usd,
                 "held": [{"invocation_id": e.payment_ref, "amount": e.amount_usd, "release_at": iso(at)} for e, at in plan.held],
-                "disputed": [{"invocation_id": e.payment_ref, "amount": e.amount_usd} for e in plan.disputed]}
+                "disputed": [{"invocation_id": e.payment_ref, "amount": e.amount_usd,
+                              "refund": (self.dispute(e.payment_ref) or {}).get("status")} for e in plan.disputed]}
+
+    # ------------------------------------------------------------------ disputes (a bad review's payment)
+    def dispute(self, invocation_id: str) -> dict[str, Any] | None:
+        return self.db.one("SELECT * FROM disputes WHERE invocation_id = ?", (invocation_id,))
+
+    def bad_review(self, invocation_id: str) -> dict[str, Any] | None:
+        """The review that keeps this payment back, if there is one (held ones count, dropped ones do not)."""
+        return self.db.one("SELECT * FROM reviews WHERE invocation_id = ? AND status IN ('recorded', 'held') "
+                           "AND score <= ?", (invocation_id, DISPUTE_SCORE))
+
+    def open_disputes(self) -> list[dict[str, Any]]:
+        """Payments kept back by a bad review that the operator has not settled yet: refund the buyer or pay the seller."""
+        rows = self.db.query(
+            "SELECT l.invocation_id, l.provider_id, l.agent_id, l.gross, l.net, l.created_at AS paid_at, "
+            "r.id AS review_id, r.score, r.reason, r.status AS review_status, r.created_at AS reviewed_at, "
+            "d.decision, d.status AS dispute_status, d.error, d.decision_id "
+            "FROM ledger l JOIN reviews r ON r.invocation_id = l.invocation_id "
+            "LEFT JOIN disputes d ON d.invocation_id = l.invocation_id "
+            "WHERE l.status = 'unsettled' AND r.status IN ('recorded', 'held') AND r.score <= ? "
+            "AND (d.decision IS NULL OR d.decision != 'release') ORDER BY r.created_at", (DISPUTE_SCORE,))
+        return [{**r, "refund_usd": r["gross"]} for r in rows]
+
+    def note_dispute(self, invocation_id: str, decision: str, status: str, *, by: str | None = None,
+                     **fields: Any) -> dict[str, Any]:
+        """Write the operator's decision, or how its refund went. The first write for a payment creates the row."""
+        values = {"decision": decision, "status": status, "updated_at": iso_now(), **fields}
+        if self.dispute(invocation_id):
+            self.db.update("disputes", "invocation_id", invocation_id, values)
+        else:
+            self.db.insert("disputes", {"invocation_id": invocation_id, "decided_by": by, "decided_at": iso_now(), **values})
+        return self.dispute(invocation_id)  # type: ignore[return-value]
+
+    def release_dispute(self, invocation_id: str, by: str) -> tuple[int, dict[str, Any]]:
+        """The operator finds for the seller: the payment follows the normal hold again."""
+        entry = self.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (invocation_id,))
+        if not entry or not self.bad_review(invocation_id):
+            return 404, {"error": "no_dispute", "message": "나쁜 리뷰로 보류된 결제가 아닙니다"}
+        d = self.dispute(invocation_id)
+        if d and d["decision"] == "release":
+            return 200, d
+        if entry["status"] != "unsettled" or (d and d["status"] != "blocked"):
+            # a refund was sent, or may have been: the money cannot go to the seller as well
+            return 409, {"error": "refund_in_progress", "message": "환불이 진행됐거나 결과를 확인해야 하는 결제입니다",
+                         "dispute": d}
+        return 200, self.note_dispute(invocation_id, "release", "done", by=by, error=None)

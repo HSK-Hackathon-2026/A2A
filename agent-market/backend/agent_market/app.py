@@ -439,7 +439,15 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     # ------------------------------------------------------------ catalogue
     @app.get("/api/v1/agents")
     async def agents(q: str | None = None, category: str | None = None, sort: str = "featured") -> list:
-        return market.list_agents(q, category, sort)
+        out, credits = market.list_agents(q, category, sort), {}
+        for a in out:  # the seller's tier next to every listing: one lookup per provider
+            pid = (a.get("provider") or {}).get("id")
+            if pid and pid not in credits:
+                c = reputation.credit_view(pid)
+                credits[pid] = {"tier": c["tier"], "exempt": c["exempt"], "max_price_usd": c.get("max_price_usd"),
+                                "average": c.get("average"), "counted": c.get("counted", 0)}
+            a["credit"] = credits.get(pid)
+        return out
 
     @app.get("/api/v1/categories")
     async def categories() -> list:
@@ -698,6 +706,21 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
             raise HTTPException(404, "처리할 수 있는 리뷰가 아닙니다")
         attest_soon()
         return out
+
+    @app.get("/api/v1/admin/disputes")
+    async def disputes(user: dict = Depends(admin)) -> list:
+        """Payments a bad review keeps back from the seller, waiting for the operator: refund or release."""
+        return reputation.open_disputes()
+
+    @app.post("/api/v1/admin/disputes/{invocation_id}/{action}")
+    async def decide_dispute(invocation_id: str, action: str, user: dict = Depends(admin)) -> JSONResponse:
+        if action == "refund":
+            status, out = await market.refund_disputed(invocation_id, user["username"])
+        elif action == "release":
+            status, out = reputation.release_dispute(invocation_id, user["username"])
+        else:
+            raise HTTPException(400, "action 은 refund 또는 release 입니다")
+        return JSONResponse(out, status_code=status)
 
     # ------------------------------------------------------------ chat (gemma4 user agent)
     @app.get("/api/v1/chat/sessions")
