@@ -9,6 +9,13 @@
     # 4) 리뷰: 결제한 지갑의 리뷰로 기록되고, 체인 기록은 그 결제 거래를 가리킨다
     .venv/bin/python scripts/a2a-buy.py review --invocation inv_… --score 5 --reason "…"
 
+    # 한 번에(사람 입력 없음): 판매자 확인 → 주문 → 정책에 따른 자동 결제 → 결과 받기
+    .venv/bin/python scripts/a2a-buy.py buy --agent sign-explainer --payer 0x<결제 지갑> --input '{…}' \\
+        --policy policy.json --key-file <키 파일> [--proxy socks5h://127.0.0.1:1080]
+
+buy 는 지갑 주인이 쓴 정책 파일(hspkit.auto_pay)로만 움직인다. 등급이 낮거나 평점이 나쁜 판매자, 정책에 없는
+받는 주소, 한도를 넘는 가격이면 주문·결제 전에 멈춘다. 결제 직전의 대조와 체인 확인은 hsp-mcp-pay.py --auto 가 한다.
+
 이 스크립트는 키를 다루지 않는다. 마켓 계정으로 로그인만 한다(비밀번호는 MARKET_PASSWORD 환경변수 또는 입력).
 """
 from __future__ import annotations
@@ -17,7 +24,9 @@ import argparse
 import getpass
 import json
 import os
+import subprocess
 import sys
+from pathlib import Path
 
 import httpx
 
@@ -40,7 +49,7 @@ def show(title: str, body: dict) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("command", choices=["order", "redeem", "review"])
+    ap.add_argument("command", choices=["order", "redeem", "review", "buy"])
     ap.add_argument("--market", default=os.environ.get("MARKET_URL", "http://127.0.0.1:4100"))
     ap.add_argument("--user", default=os.environ.get("MARKET_USER", "demo"))
     ap.add_argument("--agent", help="판매 에이전트 id")
@@ -49,8 +58,68 @@ def main() -> int:
     ap.add_argument("--invocation", help="주문 때 받은 invocation_id")
     ap.add_argument("--score", type=int)
     ap.add_argument("--reason", default="")
+    ap.add_argument("--policy", help="buy: 지갑 주인의 정책 파일")
+    ap.add_argument("--key-file", help="buy: 결제 지갑의 키 파일(hsp-mcp-pay.py 에 그대로 넘긴다)")
+    ap.add_argument("--proxy", default=os.environ.get("HSP_PROXY_URL"), help="buy: HSP 고정 IP 프록시")
     a = ap.parse_args()
+    if a.command == "buy":
+        if not (a.agent and a.payer and a.policy and a.key_file):
+            sys.exit("buy 에는 --agent, --payer, --policy, --key-file 이 필요합니다")
+        import asyncio
+
+        from hspkit.auto_pay import ChainView, PolicyError, load_policy, seller_chain_reason, seller_ok
+        try:
+            rules, payload = load_policy(a.policy), json.loads(a.input)
+        except (PolicyError, ValueError) as e:
+            sys.exit(f"{BAD} {e}")
     c = login(a.market.rstrip("/"), a.user)
+
+    if a.command == "buy":
+        agent = c.get(f"/api/v1/agents/{a.agent}")
+        if agent.status_code != 200:
+            sys.exit(f"{BAD} 판매 에이전트를 찾지 못했습니다: {a.agent}")
+        info = agent.json()
+        credit, listed = info.get("credit"), (info.get("pricing") or {}).get("price")
+        print(f"판매자 확인: {info.get('name')} · 등급 {(credit or {}).get('tier', '직영')} · "
+              f"리뷰 {(credit or {}).get('counted', '-')}건 평균 {(credit or {}).get('average', '-')}")
+        why = seller_ok(rules, credit, listed) if listed else None
+        if not why and rules.review_rpc and credit and not credit.get("exempt"):
+            # the market's word is not taken for it: the review contract is asked about the seller's address
+            seller = (info.get("provider") or {}).get("payout_address") or ""
+            claimed = sum(1 for x in info.get("reviews") or [] if (x.get("onchain") or {}).get("status") == "recorded")
+            record = asyncio.run(ChainView(rules.review_rpc).review_record(rules.review_resolver, seller)) if seller else None
+            print("체인의 리뷰 기록: " + (f"{record[0]}건 평균 {record[1]}" if record else "읽지 못함")
+                  + f" (마켓이 체인에 기록했다고 한 것 {claimed}건, 주소 {seller or '없음'})")
+            why = seller_chain_reason(rules, record, claimed, listed or "0")
+        if why:
+            print(f"{BAD} 사지 않습니다: {why}")
+            return 1
+        r = c.post(f"/api/v1/agents/{a.agent}/hsp-order", json={"input": payload, "payer": a.payer})
+        body = r.json()
+        if r.status_code != 402:
+            show(f"{BAD} 주문을 만들지 못했습니다 (HTTP {r.status_code})", body)
+            return 1
+        why = seller_ok(rules, credit, body["amount_usd"])  # the price the market really asks, fee included
+        if not why and (body["merchant_name"] not in rules.merchants or str(body["pay_to"]).lower() not in rules.payees):
+            why = f"주문의 팀 이름·받는 주소가 정책에 없습니다: '{body['merchant_name']}' → {body['pay_to']}"
+        if why:
+            print(f"{BAD} 결제하지 않습니다: {why}")
+            return 1
+        print(f"{OK} 주문 {body['flow_id']} · {body['amount_usd']} USD · invocation {body['invocation_id']} → 정책에 따라 결제합니다")
+        pay = [sys.executable, str(Path(__file__).with_name("hsp-mcp-pay.py")), "--flow", body["flow_id"],
+               "--merchant", body["merchant_name"], "--pay-to", body["pay_to"], "--amount", body["amount_usd"],
+               "--network", body["network"], "--coin", body["coin"], "--key-file", a.key_file, "--payer", a.payer,
+               "--auto", "--policy", a.policy] + (["--proxy", a.proxy] if a.proxy else [])
+        paid = subprocess.run(pay, check=False).returncode
+        if paid in (2, 3):
+            # not "not paid": the money may have moved. Buying again would pay twice
+            print(f"{BAD} 결제 결과가 아직 확정되지 않았습니다. 다시 사지 마세요. 나중에 결과만 받습니다:\n"
+                  f"  .venv/bin/python scripts/a2a-buy.py redeem --invocation {body['invocation_id']}")
+            return 2
+        if paid != 0:
+            print(f"{BAD} 결제되지 않았습니다. 결과를 받지 않습니다 (invocation {body['invocation_id']})")
+            return 1
+        a.command, a.invocation = "redeem", body["invocation_id"]
 
     if a.command == "order":
         if not a.agent or not a.payer:
@@ -76,8 +145,9 @@ def main() -> int:
         r = c.post(f"/api/v1/invocations/{a.invocation}/redeem")
         body = r.json()
         if r.status_code == 402:
-            print(f"{BAD} 아직 실행하지 않았습니다: {body.get('message')} (HSP 상태 {body.get('hsp_status')})")
-            return 1
+            print(f"{BAD} 아직 실행하지 않았습니다: {body.get('message')} (HSP 상태 {body.get('hsp_status')})\n"
+                  f"  결제했다면 다시 사지 말고 같은 명령으로 다시 받으세요: redeem --invocation {a.invocation}")
+            return 2
         if r.status_code != 200:
             show(f"{BAD} 결과를 받지 못했습니다 (HTTP {r.status_code})", body)
             return 1

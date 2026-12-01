@@ -10,6 +10,10 @@
     # pay from a key file instead of a guard wallet (e.g. the gateway's testnet relayer wallet)
     .venv/bin/python scripts/hsp-mcp-pay.py --merchant "Team Name" --pay-to 0x… --key-file path/to/key.json --amount 1.00
 
+    # no questions (an agent runs it): the owner's policy file decides, and the payment chain is asked first
+    .venv/bin/python scripts/hsp-mcp-pay.py --merchant "Team Name" --pay-to 0x… --key-file key.json --amount 0.01 \\
+        --flow FLOW_ID --auto --policy policy.json
+
     # pay an order that already exists, or only look at its status
     .venv/bin/python scripts/hsp-mcp-pay.py --merchant "Team Name" --pay-to 0x… --payer 0x… --amount 1.00 --flow FLOW_ID
     .venv/bin/python scripts/hsp-mcp-pay.py --merchant "Team Name" --track FLOW_ID
@@ -25,6 +29,14 @@ this script.
 
 This path does not apply the wallet's Spend Guard policy yet (limits, allowed merchants). It refuses frozen
 wallets and mainnet tokens, and runs the pre-signature checks of hspkit.hsp_mcp_checks.
+
+``--auto --policy FILE`` is the same payment with nobody at the keyboard (hspkit.auto_pay). The policy file is the
+owner's: teams and addresses the wallet may pay, the most per payment and per 24 hours, and a node of the payment
+chain. Before signing, the chain is asked whether the token contract is the one being signed for, whether either
+address is frozen by the token's issuer, whether the money is there and whether the signature's number was used
+before. Whatever the policy does not allow is refused: there is nobody to ask. The policy guards against the
+other side (a lying seller, order or server) and against the agent's own mistakes. It does not guard against
+someone who can run programs as this user: they can read the key file.
 """
 from __future__ import annotations
 
@@ -37,12 +49,14 @@ import os
 import re
 import sys
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from agent_market.guard.custody import Custody
 from eth_account import Account
+from hspkit.auto_pay import AutoPolicy, ChainView, PolicyError, chain_reasons, decide, load_policy
 from hspkit.db import Database
 from hspkit.hsp_mcp import MCP_QA_URL, HspMcpClient, HspMcpError
 from hspkit.hsp_mcp_checks import HSP_QA_TOOL_PINS, Expected, check_tools
@@ -178,14 +192,22 @@ def save(res: PayResult, payer: str = "", *, paid_through: bool = False) -> None
     print(f"  기록 {path}")
 
 
-def note_signing(flow_id: str, payer: str, deadline: int) -> None:
-    """Written right before the wallet signs. If the run dies after this, the next run still sees the deadline."""
+def note_signing(flow_id: str, payer: str, deadline: int, meta: dict[str, Any] | None = None) -> None:
+    """Written right before the wallet signs. If the run dies after this, the next run still sees the deadline.
+    ``meta``: the signature's one-time number, token and amount, so a later run can ask the chain about it."""
     path = record_path(flow_id)
     old = read_record(path)
     if not same_payer(old, payer):
         sys.exit(f"{BAD} 이 주문의 기록은 다른 지갑({old['payer']})의 것입니다. 서명하지 않습니다: {path}")
-    write_record(path, {**old, "flow_id": flow_id, "payer": payer, "signing_until": deadline,
-                        "saved_at": now().isoformat()})
+    meta = meta or {}
+    record = {**old, **meta, "flow_id": flow_id, "payer": payer, "signing_until": deadline, "saved_at": now().isoformat()}
+    for stale in ("authorization_used", "authorization_checked_at"):  # those were about an earlier signature
+        record.pop(stale, None)
+    if meta.get("nonce"):
+        signed = [x for x in old.get("signatures") or [] if x.get("nonce") != meta["nonce"]]
+        record["signatures"] = signed + [{"nonce": meta["nonce"], "amount_token": meta.get("amount_token"),
+                                          "at": now().isoformat(), "until": deadline}]
+    write_record(path, record)
 
 
 def live_signature(payer: str) -> int | None:
@@ -203,8 +225,72 @@ def live_signature(payer: str) -> int | None:
             sys.exit(f"{BAD} 결제 기록을 읽을 수 없습니다: {path} ({e}). 내용을 확인하고 옮긴 뒤 다시 실행하세요")
         if (r.get("payer") or "").lower() not in ("", payer.lower()):  # a record without a payer counts for everyone
             continue
+        if r.get("authorization_used") is True:  # the chain shows its number spent: it cannot be used again
+            continue
         latest = max(latest, _deadline(r.get("signed_until")), _deadline(r.get("signing_until")))
     return latest or None
+
+
+def chain_view(rpc_url: str) -> ChainView:
+    return ChainView(rpc_url)
+
+
+async def refresh_spent(view: ChainView, payer: str, chain_id: int) -> int:
+    """Ask the chain about this wallet's signatures that may still be out. One whose number (EIP-3009 nonce) the
+    token contract reports as used can never move money again, so it need not be waited for. Returns how many
+    were found spent. No answer changes nothing."""
+    found = 0
+    if await view.chain_id() != chain_id:  # another chain's node would answer about another token
+        return 0
+    for path in sorted(RECORDS.glob("*.json")) if RECORDS.exists() else []:
+        r = read_record(path)
+        if (r.get("payer") or "").lower() != payer.lower() or r.get("authorization_used") is True:
+            continue
+        if not (r.get("nonce") and r.get("token") and r.get("chain_id") == chain_id and r.get("protocol") == "eip3009"):
+            continue
+        if max(_deadline(r.get("signed_until")), _deadline(r.get("signing_until"))) + 120 <= time.time():
+            continue
+        # "finalized": this answer takes a safeguard away, so it has to be one the chain will not take back
+        if await view.authorization_used(r["token"], payer, r["nonce"], "finalized") is True:
+            write_record(path, {**r, "authorization_used": True, "authorization_checked_at": now().isoformat()})
+            found += 1
+    return found
+
+
+def spent_24h(payer: str, decimals: int, but_nonce: str = "") -> Decimal:
+    """What this wallet signed for in the last 24 hours, from this machine's records. A signature counts whether
+    or not its payment went through: the limit is on what the wallet let out of its hands. ``but_nonce``: the
+    signature being decided on now (at the submit step it is already written down)."""
+    total, since = Decimal(0), time.time() - 86400
+    for path in sorted(RECORDS.glob("*.json")) if RECORDS.exists() else []:
+        r = read_record(path)
+        if (r.get("payer") or "").lower() != payer.lower():
+            continue
+        if not (_deadline(r.get("signed_until")) or _deadline(r.get("signing_until"))):
+            continue
+        try:
+            # records from before signatures were listed: one signature, at the time the record was saved
+            signed = r.get("signatures") or [{"nonce": r.get("nonce"), "at": r.get("saved_at"), "amount_token": r.get(
+                "amount_token") or str(Decimal(int(r["token_total_raw"])) / (Decimal(10) ** decimals))}]
+            for x in signed:
+                if x.get("nonce") and x["nonce"] == but_nonce:
+                    continue
+                if datetime.fromisoformat(str(x["at"])).timestamp() >= since:
+                    total += Decimal(str(x["amount_token"]))
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            sys.exit(f"{BAD} 결제 기록의 금액을 읽을 수 없어 24시간 한도를 계산할 수 없습니다: {path}")
+    return total
+
+
+def paid_but_open(payer: str) -> list[str]:
+    """Orders whose signature the chain shows as spent while our record does not say "settled": money that
+    probably moved for a result nobody has collected. Buying again would pay twice."""
+    out = []
+    for path in sorted(RECORDS.glob("*.json")) if RECORDS.exists() else []:
+        r = read_record(path)
+        if (r.get("payer") or "").lower() == payer.lower() and r.get("authorization_used") is True and r.get("outcome") != "settled":
+            out.append(str(r.get("flow_id")))
+    return out
 
 
 def _lock(name: str, what: str) -> Any:
@@ -243,11 +329,21 @@ async def main() -> int:
     ap.add_argument("--flow", help="pay this existing order instead of creating one")
     ap.add_argument("--track", metavar="FLOW_ID", help="only query the status of this order")
     ap.add_argument("--dry-run", action="store_true", help="stop before signing")
+    ap.add_argument("--auto", action="store_true", help="ask nothing: the policy file and the chain decide")
+    ap.add_argument("--policy", help="the owner's policy file for --auto (see hspkit.auto_pay)")
     ap.add_argument("--url", default=os.environ.get("HSP_MCP_URL") or MCP_QA_URL)
     ap.add_argument("--proxy", default=os.environ.get("HSP_PROXY_URL"), help="fixed-IP proxy, e.g. socks5h://127.0.0.1:1080")
     ap.add_argument("--data-dir", default=os.environ.get("DATA_DIR") or str(ROOT / "agent-market" / "data"))
     ap.add_argument("--timeout", type=float, default=180.0, help="seconds to wait for on-chain inclusion")
     a = ap.parse_args()
+    a.rules = None
+    if a.auto:
+        if not a.policy:
+            sys.exit("--auto 에는 --policy 가 필요합니다")
+        try:
+            a.rules = load_policy(a.policy)
+        except PolicyError as e:
+            sys.exit(f"{BAD} {e}")
 
     token = find_token(a.network, a.coin)
     if token is None:
@@ -296,6 +392,16 @@ async def main() -> int:
 
 async def pay(a: argparse.Namespace, client: HspMcpClient, token: Any, wallet: dict[str, Any], file_key: str | None) -> int:
     payer = wallet["address"]
+    rules: AutoPolicy | None = a.rules
+    view = chain_view(rules.rpcs[token.chain_id]) if rules and token.chain_id in rules.rpcs else None
+    if rules and payer.lower() != rules.payer:
+        sys.exit(f"{BAD} 이 정책은 지갑 {rules.payer} 의 것입니다. 내는 지갑 {payer} 에는 쓸 수 없습니다")
+    if view is not None and await refresh_spent(view, payer, token.chain_id):
+        print(f"{OK} 앞서 만든 서명은 체인에서 이미 쓰인 것으로 확인됐습니다(다시 쓰일 수 없음)")
+    open_flows = [f for f in paid_but_open(payer) if f != a.flow] if rules else []
+    if open_flows:
+        sys.exit(f"{BAD} 앞 주문 {', '.join(open_flows)} 의 서명이 체인에서 쓰였는데 결제 결과는 확인되지 않았습니다. 돈이 "
+                 f"나갔을 수 있으니 새로 결제하지 않습니다. 먼저 --track 으로 그 주문을 확인하고 결과를 받으세요")
     alive = live_signature(payer)
     if alive and alive + 120 > time.time():
         # before an order is created: a new order would not make the older signature harmless
@@ -306,18 +412,28 @@ async def pay(a: argparse.Namespace, client: HspMcpClient, token: Any, wallet: d
     if a.url.rstrip("/") == MCP_QA_URL.rstrip("/"):
         (pinned,) = check_tools(await client.list_tools(), HSP_QA_TOOL_PINS)
         print(f"{OK if pinned.ok else WARN} {pinned.name}: {pinned.detail}")
-        if not pinned.ok and not ask("이 클라이언트를 만들 때와 도구 정의가 다릅니다. 그래도 계속합니까?"):
-            return 1
+        if not pinned.ok and (rules or not ask("이 클라이언트를 만들 때와 도구 정의가 다릅니다. 그래도 계속합니까?")):
+            return 1  # with nobody to ask, a changed tool definition stops the payment
+    elif rules and a.url.rstrip("/") not in rules.servers:
+        sys.exit(f"{BAD} 도구 정의를 기록해 둔 서버가 아니고 정책의 servers 에도 없습니다: {a.url}")
     else:
         print(f"{WARN} 이 서버의 도구 정의는 기록해 둔 것이 없어 대조하지 않습니다")
 
-    # the server asks for each of these to be confirmed on its own
-    if not ask(f"가맹점(팀) 이름이 '{a.merchant}' 맞습니까?"):
-        return 1
-    if not ask(f"받는 주소가 {a.pay_to} 맞습니까?"):
-        return 1
-    if not ask(f"내는 지갑이 {wallet['address']} ({wallet['label']}) 맞습니까?"):
-        return 1
+    if rules:
+        # nobody is asked: the team and the recipient have to be in the owner's policy
+        if a.merchant not in rules.merchants or (a.pay_to or "").lower() not in rules.payees:
+            sys.exit(f"{BAD} 정책에 없는 팀 이름 또는 받는 주소입니다: '{a.merchant}' → {a.pay_to}")
+        if not token.stable:
+            sys.exit(f"{BAD} 자동 결제는 달러 스테이블코인만 다룹니다(한도가 달러입니다)")
+        print(f"{OK} 정책: 한 번에 {rules.max_usd} 달러, 24시간 {rules.daily_usd} 달러 · 내는 지갑 {wallet['address']}")
+    else:
+        # the server asks for each of these to be confirmed on its own
+        if not ask(f"가맹점(팀) 이름이 '{a.merchant}' 맞습니까?"):
+            return 1
+        if not ask(f"받는 주소가 {a.pay_to} 맞습니까?"):
+            return 1
+        if not ask(f"내는 지갑이 {wallet['address']} ({wallet['label']}) 맞습니까?"):
+            return 1
 
     flow_id = a.flow
     if flow_id and not same_payer(read_record(record_path(flow_id)), payer):
@@ -325,15 +441,19 @@ async def pay(a: argparse.Namespace, client: HspMcpClient, token: Any, wallet: d
         sys.exit(f"{BAD} 이 주문은 다른 지갑으로 서명한 기록이 있습니다. 그 지갑으로 진행하거나 새 주문을 만드세요 "
                  f"({record_path(flow_id)})")
     if not flow_id:
-        stamp = int(time.time())
+        stamp = f"{int(time.time())}-{os.urandom(3).hex()}"  # two orders in one second must not share an id
         cart = cart_mandate(order_id=f"order-{stamp}", payment_request_id=f"pr-{stamp}", label=a.label,
                             amount_usd=a.amount, token=token, cart_expiry=now() + timedelta(minutes=30))
         created = await client.create_order(a.merchant, a.pay_to, cart)
         flow_id = created["flow_id"]
         print(f"{OK} 주문 생성: flow_id {flow_id}\n  {created.get('payment_url')}")
 
-    def approve(step: str, facts: dict[str, Any]) -> bool:
+    meta: dict[str, Any] = {}  # what the signature is about, written down with its deadline before signing
+
+    async def approve(step: str, facts: dict[str, Any]) -> bool:
         title = "서명 전 확인" if step == "sign" else "제출 전 확인"
+        meta.update(nonce=facts.get("nonce"), token=facts.get("token_address"), chain_id=facts.get("chain_id"),
+                    protocol=facts.get("protocol"), amount_token=str(facts["token_amount"]).split()[0])
         print(f"\n── {title} ──")
         print(f"  받는 주소   {facts['pay_to']}  (서명에 들어가는 주소 {facts['signed_to']})")
         print(f"  내는 주소   {facts['payer']}")
@@ -342,9 +462,20 @@ async def pay(a: argparse.Namespace, client: HspMcpClient, token: Any, wallet: d
         print(f"  서명 유효   {facts['valid_for_sec']}초 · 견적 만료 {facts['quote_expires_at']}")
         for w in facts["warnings"]:
             print(f"  {WARN} {w}")
+        why = None
+        if rules:
+            why = decide(rules, step, facts, spent_24h(payer, token.decimals, str(facts.get("nonce") or "")))
+            if why is None and step == "sign":
+                if view is not None:
+                    why = "; ".join(await chain_reasons(view, facts)) or None
+                elif rules.chain_checks:
+                    why = f"정책에 결제 체인({token.chain_id})의 노드(rpcs)가 없어 체인에 물어볼 수 없습니다"
+            print(f"  {BAD} 자동 승인하지 않습니다: {why}" if why else f"  {OK} 정책과 체인 확인 통과: 자동 승인")
         if a.dry_run:
             print("  --dry-run: 여기서 멈춥니다. 서명하지 않습니다")
             return False
+        if rules:
+            return why is None
         amount = facts["token_amount"].split()[0]
         return ask_typed("서명합니다." if step == "sign" else "HSP 에 제출합니다. 실제로 토큰이 나갑니다.", amount)
 
@@ -354,13 +485,13 @@ async def pay(a: argparse.Namespace, client: HspMcpClient, token: Any, wallet: d
 
     flow_lock = lock_flow(flow_id)
     try:
-        return await pay_flow(a, client, token, payer, flow_id, alive, sign, approve)
+        return await pay_flow(a, client, token, payer, flow_id, alive, sign, approve, meta)
     finally:
         flow_lock.close()
 
 
 async def pay_flow(a: argparse.Namespace, client: HspMcpClient, token: Any, payer: str, flow_id: str,
-                   alive: int | None, sign: Any, approve: Any) -> int:
+                   alive: int | None, sign: Any, approve: Any, meta: dict[str, Any]) -> int:
     if not same_payer(read_record(record_path(flow_id)), payer):  # looked at again under the order's lock
         sys.exit(f"{BAD} 이 주문은 다른 지갑으로 서명한 기록이 있습니다 ({record_path(flow_id)})")
     exp = Expected(a.merchant, a.pay_to, a.amount, payer, token.chain_id, token.contract)
@@ -369,14 +500,19 @@ async def pay_flow(a: argparse.Namespace, client: HspMcpClient, token: Any, paye
     try:
         res = await pay_order(client, flow_id, exp, sign=sign, approve=approve, timeout=a.timeout,
                               prior_signed_until=alive,
-                              on_signing=lambda deadline: note_signing(flow_id, payer, deadline))
+                              on_signing=lambda deadline: note_signing(flow_id, payer, deadline, meta))
     except HspMcpError as e:
         sys.exit(f"{BAD} HSP 오류: {e}")
     show(res, track_cmd)
     if (res.signed_until and res.signed_until != alive) or record_path(flow_id).exists():
         # whenever a signature may exist, keep its deadline: the next run must not sign over it
         save(res, payer, paid_through=True)
-    return 0 if res.outcome in ("settled", "pending") or a.dry_run else 1
+        if a.rules:  # who let this one through
+            path = record_path(flow_id)
+            write_record(path, {**read_record(path), "approved_by": "policy", "policy_file": str(a.policy),
+                                "policy_limits": {"max_usd": str(a.rules.max_usd), "daily_usd": str(a.rules.daily_usd)}})
+    # 0 paid · 2 not final yet · 3 not known (it may have been paid: look, do not pay again) · 1 not paid
+    return 0 if res.outcome == "settled" or a.dry_run else {"pending": 2, "unknown": 3}.get(res.outcome, 1)
 
 
 if __name__ == "__main__":

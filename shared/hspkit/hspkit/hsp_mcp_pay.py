@@ -109,6 +109,8 @@ def _facts(expected: Expected, tok: Token, prepared: dict[str, Any], to_sign: di
             "network": tok.network, "chain_id": expected.chain_id, "token_total_raw": str(value),
             "token_amount": f"{fmt_amount(Decimal(value) / (Decimal(10) ** tok.decimals))} {tok.coin}",
             "signed_to": msg.get("to"), "spender": msg.get("spender"),
+            # for an approver that asks the chain: the domain the signature binds to, and its one-time number
+            "domain": dict(to_sign.get("domain") or {}), "nonce": msg.get("nonce"), "protocol": tok.protocol,
             "valid_for_sec": deadline - int(at.timestamp()), "quote_expires_at": prepared.get("quote_expires_at"),
             "warnings": [f"[{c.code}] {c.detail}" for c in violations(checks)]}
 
