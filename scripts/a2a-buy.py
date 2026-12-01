@@ -48,9 +48,17 @@ def note_purchase(body: dict, agent_id: str, seller: str, payer: str) -> None:
     if not _NAME.fullmatch(str(body.get("invocation_id") or "")):
         return
     PURCHASES.mkdir(parents=True, exist_ok=True)
-    (PURCHASES / f"{body['invocation_id']}.json").write_text(json.dumps({
-        "invocation_id": body["invocation_id"], "flow_id": body.get("flow_id"), "agent_id": agent_id, "seller": seller,
-        "payer": payer, "amount_usd": body.get("amount_usd")}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    for other in PURCHASES.glob("*.json"):  # one payment, one purchase: a flow this buyer already noted is not taken again
+        if other.stem != body["invocation_id"] and json.loads(other.read_text(encoding="utf-8")).get("flow_id") == body.get("flow_id"):
+            sys.exit(f"{BAD} 이 주문의 결제 id 는 내가 앞서 한 다른 구매({other.stem})의 것입니다. 진행하지 않습니다")
+    note = {"invocation_id": body["invocation_id"], "flow_id": body.get("flow_id"), "agent_id": agent_id, "seller": seller,
+            "payer": payer, "amount_usd": body.get("amount_usd")}
+    try:
+        with (PURCHASES / f"{body['invocation_id']}.json").open("x", encoding="utf-8") as f:  # never over an earlier note
+            f.write(json.dumps(note, ensure_ascii=False, indent=1) + "\n")
+    except FileExistsError:
+        if json.loads((PURCHASES / f"{body['invocation_id']}.json").read_text(encoding="utf-8")) != note:
+            sys.exit(f"{BAD} 주문 id {body['invocation_id']} 는 내가 앞서 다른 내용으로 적어 둔 구매입니다. 진행하지 않습니다")
 
 
 def bought(a: argparse.Namespace, payer: str) -> dict:
@@ -68,8 +76,12 @@ def bought(a: argparse.Namespace, payer: str) -> dict:
                 rec = json.loads(paid.read_text(encoding="utf-8"))
                 pay = rec.get("payment") or {}
                 if rec.get("outcome") == "settled" and str(rec.get("payer") or "").lower() == payer.lower():
-                    out.update(payment_tx=pay.get("tx_signature"), payment_chain_id=rec.get("chain_id"),
-                               paid_usd=pay.get("usd_pay_amount") or pay.get("usd_amount"))
+                    # the chain as HSP named it ("eip155:11155111"); the wallet's own note of it must not disagree
+                    named = re.fullmatch(r"eip155:(\d+)", str(pay.get("chain") or ""))
+                    chain = int(named.group(1)) if named else None
+                    if chain is not None and rec.get("chain_id") in (None, chain):
+                        out["payment_chain_id"] = chain
+                    out.update(payment_tx=pay.get("tx_signature"), paid_usd=pay.get("usd_pay_amount") or pay.get("usd_amount"))
     for key, flag in (("seller", a.seller), ("payment_tx", a.payment_tx), ("payment_chain_id", a.payment_chain),
                       ("paid_usd", a.paid_usd)):
         if flag is not None:
@@ -262,6 +274,9 @@ def sign_review(c: httpx.Client, a: argparse.Namespace, review_id: str) -> int:
     for _attempt in range(4):
         r = c.post(f"/api/v1/me/reviews/{review_id}/ticket")
         ticket = r.json()
+        if r.status_code == 409 and ticket.get("error") == "already_out" and ticket.get("status") == "revoked":
+            print(f"{BAD} 이 결제의 리뷰는 체인에서 무효 처리됐습니다. 다시 올릴 수 없습니다")
+            return 1
         if r.status_code == 409 and ticket.get("error") in ("wallet_busy", "already_out"):
             # on its way (this review, or another one of this wallet whose turn comes first): look, then ask again
             if on_chain(20):

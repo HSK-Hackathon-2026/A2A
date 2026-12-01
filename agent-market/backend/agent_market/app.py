@@ -239,6 +239,9 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     market = Market(db, rt, llm, data / "media", public)
     # reviews of paid calls → credit tier → price ceiling per call and payout hold for user-registered providers
     market.reputation = reputation = Reputation(db, attester=review_attester())
+    # no voucher for a payment from a wallet the guard holds the key of: its "buyer's signature" would be ours too
+    reputation.custody = lambda address: bool(guard.guard.db.one(
+        "SELECT 1 AS x FROM wallets WHERE lower(address) = ?", (str(address).lower(),)))
     rail = mcp_rail(db, market)
     background: set[asyncio.Task] = set()
 

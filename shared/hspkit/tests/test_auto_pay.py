@@ -173,3 +173,12 @@ def test_the_seller_is_judged_by_the_review_contract_not_by_the_markets_word(tmp
     node.resolver_version = "1.0.0"  # the older contract: its counts were written by the market alone
     assert asyncio.run(view.review_record(resolver, seller)) is None
     node.resolver_version = "2.0.0"
+
+
+def test_a_seller_whose_chain_record_cannot_be_read_is_at_most_a_new_seller(tmp_path):
+    strict = policy(tmp_path, review_rpc="https://reviews.test", review_resolver="0x" + "aa" * 20)
+    assert "2.0.0" in seller_chain_reason(strict, None, 0, "0.001")  # says what may be wrong, and does not buy
+    lax = policy(tmp_path, review_rpc="https://reviews.test", review_resolver="0x" + "aa" * 20, chain_checks=False,
+                 new_seller_max_usd="0.02", min_onchain_reviews=1)
+    assert "0.02" in seller_chain_reason(lax, None, 0, "0.05")  # going on without the chain is not going on without a limit
+    assert seller_chain_reason(lax, None, 0, "0.02") is None

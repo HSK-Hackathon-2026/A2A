@@ -21,7 +21,10 @@ interface IEASRead {
 
 /// @title ReviewResolver — EAS schema resolver for reviews of paid agent calls
 /// @notice A review is written to EAS (predeployed on HashKey Chain) as an attestation under a schema that points
-/// here. Two parties have to agree before a review counts, and neither can make one alone:
+/// here. Two parties have to agree before a review counts. Neither can write under the other's name: the market
+/// cannot put a review under a buyer's address or change its score, and a buyer cannot write without the market's
+/// voucher. What this contract cannot see is the payment itself (it settles on another chain), so whoever holds a
+/// gate key is trusted not to vouch for payments that never happened, for example from a wallet of its own.
 ///  - the buyer writes it: the attestation's attester must be the payer the review names. The buyer signs the
 ///    review (an EAS delegated attestation) and anyone may carry it to the chain and pay the gas, but EAS records
 ///    the signer as the attester, so a score nobody signed cannot appear under a buyer's address;

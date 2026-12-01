@@ -122,6 +122,9 @@ class Reputation:
                  attester: ReviewAttester | None = None):
         self.db, self.rules, self.clock, self.attester = db, rules or CreditRules(), clock, attester
         self.later_spacing = 30.0  # seconds between two looks for a payment the chain has not shown yet
+        # tells whether the market holds the key of an address (the guard's wallets: accounts, seller treasuries,
+        # agents). Set by the app; without it only the accounts' own wallets are known here.
+        self.custody: Callable[[str], bool] | None = None
         self._attesting = asyncio.Lock()
         db.execute(REVIEWS_TABLE)
         db.execute(ATTESTATIONS_TABLE)
@@ -278,9 +281,10 @@ class Reputation:
             a = self.db.one("SELECT * FROM review_attestations WHERE review_id = ?", (review_id,))
             if not a:
                 return 409, {"error": "no_payment_tx", "message": "이 결제에는 체인에서 찾을 결제 거래가 없습니다"}
-            if a["status"] not in ("unsigned", "waiting", "failed", "skipped"):
+            if a["status"] not in ("unsigned", "failed", "skipped"):  # waiting: signed, about to be carried
                 return 409, {"error": "already_out", "message": "이미 체인에 보냈거나 기록된 리뷰입니다", "status": a["status"]}
-            if self.db.one("SELECT 1 AS x FROM users WHERE lower(wallet_address) = ?", (r["payer"].lower(),)):
+            if (self.db.one("SELECT 1 AS x FROM users WHERE lower(wallet_address) = ?", (r["payer"].lower(),))
+                    or (self.custody is not None and self.custody(r["payer"]))):
                 # the market keeps this wallet's key, so it could sign as the buyer too: one party, not two
                 return 409, {"error": "custody_wallet", "message": "마켓이 키를 보관하는 지갑으로 낸 결제의 리뷰는 체인에 "
                              "올리지 않습니다. 그 지갑의 서명은 마켓 혼자서도 만들 수 있기 때문입니다"}
@@ -460,6 +464,10 @@ class Reputation:
             state = await at.review_state(ref)
             if state == VOIDED_UID:
                 self._set(rid, status="revoked", error=None)
+            elif state == ZERO_UID and not a["data"] and (a["uid"] or a["tx_hash"]):
+                # written before reviews were signed by the buyer, under the earlier contract: this one cannot void it
+                self._set(rid, status="revoke_stuck", looks=0,
+                          error="이전 방식의 컨트랙트에 기록된 리뷰입니다. 지금 컨트랙트에서는 무효 처리할 수 없습니다")
             elif state == ZERO_UID and not a["data"]:
                 # no voucher was ever given for this review, so nothing of it can reach the chain
                 self._set(rid, status="skipped", error="버린 리뷰입니다. 체인에 기록되지 않았습니다", looks=0)

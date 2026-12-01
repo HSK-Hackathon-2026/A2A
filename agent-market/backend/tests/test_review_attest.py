@@ -177,6 +177,14 @@ def test_a_payment_the_chain_has_not_seen_is_not_written(stack):
     assert onchain(first, retry=False)["status"] == "unsigned" and fake.attested == []  # nothing goes without the buyer
     kept = demo.post(f"/api/v1/me/reviews/{first}/ticket")  # paid from the wallet the market keeps the key of
     assert kept.status_code == 409 and kept.json()["error"] == "custody_wallet" and fake.tickets == []
+    held = demo.get("/api/v1/auth/me").json()["user"]["wallet_address"]
+    assert rep.custody(held) is True and rep.custody("0x" + "e7" * 20) is False  # asked of the guard's own wallets
+    treasury, before = "0x" + "c5" * 20, rep.custody  # a key the guard holds for something else: a seller's treasury
+    outside(STATE["first"], treasury)
+    rep.custody = lambda address: address.lower() == treasury
+    kept = demo.post(f"/api/v1/me/reviews/{first}/ticket")
+    assert kept.status_code == 409 and kept.json()["error"] == "custody_wallet" and fake.tickets == []
+    rep.custody = before
     STATE["first_payer"] = outside(STATE["first"])
     fake.settled = (False, "체인 133 에 그 결제 거래가 없습니다", True)  # not there yet: the node may be behind
     refused = demo.post(f"/api/v1/me/reviews/{first}/ticket")  # the market does not vouch for a payment it cannot find
@@ -254,6 +262,15 @@ def test_only_the_buyer_signs_and_a_signature_that_went_stale_is_asked_for_again
     assert settle(rid, {"recorded"})["status"] == "recorded" and len(fake.attested) == sent + 1
     again = demo.post(f"/api/v1/me/reviews/{rid}/ticket")
     assert again.status_code == 409 and again.json()["error"] == "already_out"
+    signed = paid_review(score=5, signed=False)["id"]  # signed and waiting to be carried: not vouched for a second time
+    fake.fail = "eth_estimateGas: execution reverted"
+    sign(signed)
+    tickets = len(fake.tickets)
+    if row(stack, signed)["status"] == "waiting":
+        early = demo.post(f"/api/v1/me/reviews/{signed}/ticket")
+        assert early.status_code == 409 and early.json()["error"] == "already_out" and len(fake.tickets) == tickets
+    fake.fail = None
+    assert onchain(signed)["status"] == "recorded"
 
 
 def test_one_wallet_has_one_review_on_its_way_at_a_time(stack):
@@ -378,6 +395,12 @@ def test_a_withdrawn_review_is_revoked_whatever_the_row_says(stack):
     fake.state.pop(lagging["invocation_id"])
     assert admin.post(f"/api/v1/admin/reviews/{lagging['id']}/drop").status_code == 200
     assert settle(lagging["id"], {"revoked"})["status"] == "revoked" and fake.state[lagging["invocation_id"]] == VOIDED_UID
+
+    legacy = paid_review(score=5, signed=False)  # recorded under the earlier contract: a uid, and no voucher of ours
+    rep.db.update("review_attestations", "review_id", legacy["id"], {"status": "recorded", "uid": "0x" + "1e" * 32})
+    assert admin.post(f"/api/v1/admin/reviews/{legacy['id']}/drop").status_code == 200
+    out = settle(legacy["id"], {"revoke_stuck"})  # not "never recorded": the operator is told it cannot be voided here
+    assert "이전 방식" in out["error"] and legacy["invocation_id"] not in fake.revoked
 
     lost = paid_review(score=5)  # a revoke whose reply is lost is looked for, not sent again
     settle(lost["id"], {"recorded"})

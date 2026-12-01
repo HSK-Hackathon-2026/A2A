@@ -337,7 +337,15 @@ def seller_chain_reason(policy: AutoPolicy, record: tuple[int, Decimal] | None, 
     ``record``: (count, average) read from the chain, None when it could not be read. ``claimed_onchain``: how
     many of the seller's reviews the market says it has recorded there."""
     if record is None:
-        return "판매자의 리뷰 기록을 체인에서 읽지 못했습니다" if policy.chain_checks else None
+        if policy.chain_checks:
+            return ("판매자의 리뷰 기록을 체인에서 읽지 못했습니다(노드가 답하지 않거나, 정책의 리뷰 컨트랙트가 구매자 서명 "
+                    "방식(2.0.0)이 아닙니다)")
+        # the owner chose to go on without the chain: the seller is then treated as one nobody has reviewed
+        if policy.min_onchain_reviews > 0 and policy.new_seller_max_usd is not None \
+                and _money(price_usd, "가격") > policy.new_seller_max_usd:
+            return (f"체인의 리뷰 기록을 읽지 못한 판매자에게는 {policy.new_seller_max_usd} 달러까지만 냅니다"
+                    f"(정책: 체인 리뷰 {policy.min_onchain_reviews}건부터 일반 한도)")
+        return None
     count, average = record
     if count < claimed_onchain:
         return f"마켓은 리뷰 {claimed_onchain}건을 체인에 기록했다고 하는데 체인에는 {count}건뿐입니다"

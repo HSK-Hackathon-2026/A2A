@@ -86,7 +86,11 @@ class Chain:
         try:
             self.rpc("eth_sendRawTransaction", ["0x" + bytes(signed.raw_transaction).hex()])
         except RuntimeError as e:  # the node's own answer
-            if "known" not in str(e).lower():  # "already known": it does have it
+            try:  # an error in the reply is not proof that nothing went out (a gateway in front of the node)
+                there = self.rpc("eth_getTransactionByHash", [tx_hash])
+            except Exception:  # noqa: BLE001
+                sys.exit(f"{WARN} 거래 {tx_hash} 가 나갔는지 확인하지 못했습니다: {e}\n  다시 실행하면 이 거래의 결과부터 확인합니다")
+            if "known" not in str(e).lower() and not there:  # "already known": it does have it
                 if on_sent is not None:
                     on_sent(None)  # refused: nothing is out, so nothing is left to wait for
                 sys.exit(f"{BAD} 노드가 거래를 받지 않았습니다: {e}")
