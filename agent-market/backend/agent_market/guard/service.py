@@ -666,7 +666,11 @@ class Guard:
                 "memo": (d.get("context") or {}).get("memo") or purpose, "kind": purpose, "ref": {**ref, "decision_id": did}})
             body = r.json()
         except (httpx.HTTPError, ValueError) as e:
-            body = {"code": 10005, "msg": str(e)}
+            # no answer is not a refusal: the gateway may be sending the transfer right now. The budget stays
+            # reserved and the decision says "unknown", so nobody takes this for "nothing went out" and sends again
+            self.db.update("decisions", "id", did, {"execution_status": "unknown", "error": f"게이트웨이 응답 없음: {e}",
+                                                    "signature": sig, "updated_at": iso_now()})
+            return 502, self.decision_view(did)
         if body.get("code") != 0:
             self._spend(w["id"], did, None, d["amount_usd"], "released")
             self.db.update("decisions", "id", did, {"execution_status": "failed", "error": body.get("msg"),

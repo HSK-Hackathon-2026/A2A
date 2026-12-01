@@ -102,6 +102,7 @@ def test_a_payment_that_is_not_exactly_this_order_does_not_run_the_agent(stack):
     lies = [({"attribution": False}, "팀 이름"), ({"payment": {"to_pay_address": "0x" + "99" * 20}}, "받는 주소"),
             ({"payment": {"token_address": "0x" + "77" * 20}}, "토큰"), ({"payment": {"chain": "eip155:1"}}, "토큰"),
             ({"payment": {"usd_amount": "0.50"}}, "모자랍니다"), ({"payment": {"usd_amount": "abc"}}, "읽을 수"),
+            ({"payment": {"amount": "0.50"}}, "모자랍니다"), ({"payment": {"amount": ""}}, "읽을 수"),  # what really moved
             ({"payment": {"tx_signature": ""}}, "거래 해시")]
     for tamper, word in lies:
         fake.tamper.update(tamper)
@@ -130,13 +131,41 @@ def test_the_review_is_the_paying_wallets_and_names_that_payment(stack):
     assert noted["pay_to"] == TREASURY and noted["status"] == "waiting"
 
 
-def test_a_seller_ordering_its_own_agent_earns_no_review(stack):
-    provider = STATE["provider"]
-    key, wallet = new_wallet()  # a fresh wallet does not hide who placed the order
-    flow = order(provider, wallet, 5).json()
-    assert pay(flow, key, wallet) == "settled" and redeem(provider, flow["invocation_id"]).status_code == 200
-    r = provider.post("/api/v1/me/reviews", json={"invocation_id": flow["invocation_id"], "score": 5, "reason": "최고"})
-    assert r.status_code == 403 and "REVIEW_SELF_DEALING" in {v["code"] for v in r.json()["violations"]}
+def test_a_seller_cannot_buy_from_itself_and_an_account_pays_from_one_wallet(stack):
+    provider, demo = STATE["provider"], STATE["demo"]
+    _key, wallet = new_wallet()
+    own = order(provider, wallet, 5)  # the sale would be paid out of the treasury while its price sits elsewhere
+    assert own.status_code == 403 and own.json()["error"] == "own_agent"
+    other = order(demo, wallet, 6)  # a second wallet for the same account would count as a second buyer
+    assert other.status_code == 409 and other.json()["error"] == "payer_mismatch"
+    assert order(STATE["admin"], STATE["payer"], 6).status_code == 409  # nor one wallet for two accounts
+    assert order(demo, STATE["payer"].upper().replace("0X", "0x"), 6).status_code == 402  # the same wallet, any spelling
+
+
+def test_unpaid_orders_are_limited_and_never_block_the_gateway_sweep(stack):
+    demo, market, rail = STATE["demo"], STATE["market"], stack["app"].state.mcp_rail
+    fake_calls = len([c for c in STATE["fake"].calls if c == "create_order"])
+    made = []
+    while True:
+        r = order(demo, STATE["payer"], 100 + len(made))
+        if r.status_code != 402:
+            break
+        made.append(r.json()["invocation_id"])
+        assert len(made) < 20
+    assert r.status_code == 429 and r.json()["error"] == "too_many_open_orders"
+    assert len([c for c in STATE["fake"].calls if c == "create_order"]) == fake_calls + len(made)  # the refused one opened nothing
+    market.db.execute("UPDATE invocations SET created_at = '2020-01-01T00:00:00Z' WHERE client = 'hsp-mcp' "
+                      "AND status = 'payment_required'")
+    assert stack["market"].url and STATE["admin"].post("/api/v1/admin/sweep-unredeemed", params={"older_than_sec": 0}).status_code in (200, 403)
+    stale = market.db.query("SELECT id FROM invocations WHERE status = 'payment_required' AND created_at <= '2021-01-01' "
+                            "AND COALESCE(client, '') != 'hsp-mcp'")
+    assert stale == []  # the gateway sweep's window holds none of ours
+    assert rail.expire_stale() >= len(made)  # past their time they stop counting as open
+    assert order(demo, STATE["payer"], 999).status_code == 402
+    flow_of = market.db.one("SELECT flow_id FROM mcp_orders WHERE invocation_id = ?", (made[0],))["flow_id"]
+    late = {"flow_id": flow_of, "merchant_name": TEAM, "pay_to": TREASURY, "amount_usd": "1.10"}
+    assert pay(late, STATE["key"], STATE["payer"]) == "settled"
+    assert redeem(demo, made[0]).status_code == 200  # a payment that came after all is still honoured
 
 
 def test_ceiling_applies_and_refunds_on_this_rail_are_left_to_the_operator(stack):
@@ -150,6 +179,22 @@ def test_ceiling_applies_and_refunds_on_this_rail_are_left_to_the_operator(stack
     bad = demo.post("/api/v1/me/reviews", json={"invocation_id": flow["invocation_id"], "score": 1, "reason": "값이 다르다"})
     assert bad.status_code == 201
     assert flow["invocation_id"] in [d["invocation_id"] for d in admin.get("/api/v1/admin/disputes").json()]
-    refund = admin.post(f"/api/v1/admin/disputes/{flow['invocation_id']}/refund")
+    inv, market = flow["invocation_id"], STATE["market"]
+    ledger = lambda: market.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (inv,))["status"]  # noqa: E731
+    assert ledger() == "rail"  # the price is on Sepolia, not in the treasury settlements are paid from
+    market.db.update("ledger", "invocation_id", inv, {"created_at": "2020-01-01T00:00:00Z"})
+    admin.post("/api/v1/settlements/run")
+    assert ledger() == "rail"  # so a settlement run does not pay it
+    assert inv in [r["invocation_id"] for r in admin.get("/api/v1/admin/rail").json()]
+    refund = admin.post(f"/api/v1/admin/disputes/{inv}/refund")
     assert refund.status_code == 409 and refund.json()["error"] == "not_refundable"  # the money is not in the guard's treasury
-    assert admin.post(f"/api/v1/admin/disputes/{flow['invocation_id']}/release").status_code == 200
+    assert admin.post(f"/api/v1/admin/disputes/{inv}/not-sent").status_code == 409
+    done = admin.post(f"/api/v1/admin/disputes/{inv}/sent")  # the operator refunded the buyer by hand
+    assert done.status_code == 200 and ledger() == "refunded"
+
+    kept = STATE["paid"]["invocation_id"]  # a sale nobody complained about: paid out once its money is moved
+    assert market.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (kept,))["status"] == "rail"
+    assert admin.post(f"/api/v1/admin/rail/{kept}/funded").status_code == 200
+    assert market.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (kept,))["status"] == "unsettled"
+    assert admin.post(f"/api/v1/admin/rail/{kept}/funded").status_code == 409
+    assert demo.get("/api/v1/admin/rail").status_code in (401, 403)

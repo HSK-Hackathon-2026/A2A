@@ -13,6 +13,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -284,6 +285,8 @@ class FakeHspMcp:
                 # field names as in the QA server's output schema for query_payment
                 "payment": {"gas_fee_advanced": True, "payer_address": sub.get("from"),
                             "to_pay_address": sub.get("to"), "pay_amount": str(sub.get("value", "")),
+                            # "On-chain authorized token amount, token_total_raw scaled by token decimals"
+                            "amount": str(Decimal(sub["value"]).scaleb(-6)) if sub else "",
                             "chain": f"eip155:{method['chain_id']}", "network": method["network"],
                             "token": method["coin"], "token_address": method["contract_address"],
                             "usd_amount": o["contents"]["payment_request"]["details"]["total"]["amount"]["value"],

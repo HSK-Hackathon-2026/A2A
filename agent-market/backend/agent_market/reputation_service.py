@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS review_attestations (
 )"""
 ATTEST_ATTEMPTS = 3  # refusals before a row waits for the operator
 PENDING_LOOKS = 20  # sweeps a sent transaction is looked for (about ten minutes) before it counts as stuck
+LATER_LOOKS = 6  # times a payment that the chain does not show yet is asked for again, spaced out (see later_spacing)
 # what the operator decided about a badly reviewed payment that is kept back from the seller.
 #   release: the seller is paid after all (status done)
 #   refund:  the buyer gets the money back. sending → done | approval (a person must approve the transfer) |
@@ -110,6 +111,7 @@ class Reputation:
     def __init__(self, db: Database, rules: CreditRules | None = None, clock: Callable[[], datetime] = now,
                  attester: ReviewAttester | None = None):
         self.db, self.rules, self.clock, self.attester = db, rules or CreditRules(), clock, attester
+        self.later_spacing = 30.0  # seconds between two looks for a payment the chain has not shown yet
         self._attesting = asyncio.Lock()
         db.execute(REVIEWS_TABLE)
         db.execute(ATTESTATIONS_TABLE)
@@ -259,7 +261,9 @@ class Reputation:
     _SWEEP = ("SELECT a.*, r.status AS review_status, r.provider_id, r.payer, r.amount, r.score, r.reason "
               "FROM review_attestations a JOIN reviews r ON r.id = a.review_id WHERE "
               "((a.status = 'waiting' AND r.status = 'recorded') OR a.status IN ('pending', 'revoke_pending') "
-              "OR (r.status = 'dropped' AND a.status IN ('recorded', 'failed', 'stuck')))")
+              # a dropped review is followed as long as a record of it exists or a transaction for one ever went out
+              "OR (r.status = 'dropped' AND (a.status IN ('recorded', 'failed', 'stuck') "
+              "OR (a.status = 'waiting' AND a.tx_hash IS NOT NULL))))")
 
     def retry_attestation(self, review_id: str) -> bool:
         """The operator asks for another try at a record that failed, was skipped or got stuck."""
@@ -352,7 +356,14 @@ class Reputation:
             if state == REVOKED_UID:
                 self._set(rid, status="revoked", error=None)
             elif state == ZERO_UID:
-                self._set(rid, status="skipped", error="버린 리뷰입니다. 체인에 기록된 적이 없습니다")
+                mined = await at.receipt_ok(a["tx_hash"]) if a["tx_hash"] else False
+                if mined is None and int(a["looks"] or 0) + 1 < PENDING_LOOKS:
+                    self._set(rid, looks=int(a["looks"] or 0) + 1)  # a write went out and may still land: keep looking
+                elif mined is None:
+                    self._set(rid, status="revoke_stuck", looks=0,
+                              error=f"기록 거래 {a['tx_hash']} 가 아직 처리되지 않았습니다. 처리되면 취소해야 하니 다시 확인하세요")
+                else:
+                    self._set(rid, status="skipped", error="버린 리뷰입니다. 체인에 기록되지 않았습니다")
             else:
                 out = await at.revoke(ref, on_sent=lambda h: self._set(rid, status="revoke_pending", revoke_tx=h, looks=0))
                 self._set(rid, status="revoked", error=None, **({"revoke_tx": out["tx_hash"]} if out["tx_hash"] else {}))
@@ -364,10 +375,12 @@ class Reputation:
         ok, why, later = await at.payment_settled(a["payment_tx"], int(a["payment_chain_id"]), a["payer"],
                                                   a["pay_to"], a["token"])
         if not ok:  # not a failure of ours: this payment has nothing on-chain to point at
-            if later and int(a["attempts"] or 0) + 1 < ATTEST_ATTEMPTS:  # the node may just be behind
-                self._set(rid, attempts=int(a["attempts"] or 0) + 1, error=why)
+            if later and int(a["looks"] or 0) + 1 < LATER_LOOKS:  # the node may just be behind: ask again, by the clock
+                last = parse_iso(a["updated_at"])
+                if int(a["looks"] or 0) == 0 or not last or (self.clock() - last).total_seconds() >= self.later_spacing:
+                    self._set(rid, looks=int(a["looks"] or 0) + 1, error=why)
             else:
-                self._set(rid, status="skipped", error=why)
+                self._set(rid, status="skipped", error=why, looks=0)
             return
         out = await at.attest(ref=ref, payment_tx=a["payment_tx"], payment_chain_id=int(a["payment_chain_id"]),
                               seller=provider["payout_address"], payer=a["payer"], amount_usd=a["amount"],
@@ -438,7 +451,7 @@ class Reputation:
             "d.decision, d.status AS dispute_status, d.error, d.decision_id "
             "FROM ledger l LEFT JOIN reviews r ON r.invocation_id = l.invocation_id AND r.status IN ('recorded', 'held') "
             "AND r.score <= ? LEFT JOIN disputes d ON d.invocation_id = l.invocation_id "
-            "WHERE l.status = 'unsettled' AND ((r.id IS NOT NULL AND (d.decision IS NULL OR d.decision != 'release')) "
+            "WHERE l.status IN ('unsettled', 'rail') AND ((r.id IS NOT NULL AND (d.decision IS NULL OR d.decision != 'release')) "
             "OR (d.decision = 'refund' AND d.status != 'blocked')) ORDER BY l.created_at", (DISPUTE_SCORE,))
         return [{**r, "refund_usd": r["gross"]} for r in rows]
 
@@ -463,7 +476,7 @@ class Reputation:
         d = self.dispute(invocation_id)
         if d and d["decision"] == "release":
             return 200, d
-        if entry["status"] != "unsettled" or (d and d["status"] != "blocked"):
+        if entry["status"] not in ("unsettled", "rail") or (d and d["status"] != "blocked"):
             # a refund was sent, or may have been: the money cannot go to the seller as well
             return 409, {"error": "refund_in_progress", "message": "환불이 진행됐거나 결과를 확인해야 하는 결제입니다",
                          "dispute": d}

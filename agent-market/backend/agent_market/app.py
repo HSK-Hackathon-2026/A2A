@@ -206,9 +206,10 @@ def mcp_rail(db: Database, market: Market) -> McpRail | None:
         return None
     token = find_token(os.environ.get("HSP_MCP_NETWORK", "sepolia"), os.environ.get("HSP_MCP_COIN", "USDC"))
     try:
-        if not merchant or not pay_to or token is None:
-            raise ValueError("HSP_MCP_MERCHANT, HSP_MCP_PAY_TO 와 지원하는 토큰이 모두 필요합니다")
-        rail = McpRail(db, market, HspMcpClient, merchant=merchant, pay_to=pay_to, token=token)
+        if not merchant or not pay_to or token is None or not token.stable:
+            raise ValueError("HSP_MCP_MERCHANT, HSP_MCP_PAY_TO 와 지원하는 달러 스테이블코인이 모두 필요합니다")
+        rail = McpRail(db, market, HspMcpClient, merchant=merchant, pay_to=pay_to, token=token,
+                       confirmation=os.environ.get("HSP_MCP_CONFIRMATION", "payment-included"))
     except ValueError as e:
         log.warning("HSP MCP 결제 경로 꺼짐: %s", e)
         return None
@@ -305,6 +306,8 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
                 if done:
                     log.info("refunded %d unredeemed payments", len(done))
                 attest_soon()  # retries, receipts that came late, reviews dropped since
+                if app.state.mcp_rail is not None:
+                    app.state.mcp_rail.expire_stale()
             except Exception:  # noqa: BLE001
                 log.exception("housekeeping failed")
 
@@ -756,9 +759,10 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         return reputation.list(status="held")
 
     @app.post("/api/v1/admin/reviews/{review_id}/attest")
-    async def attest_review(review_id: str, retry: bool = True, user: dict = Depends(admin)) -> dict:
-        """The operator retries the on-chain record of a review (after a failure, a skip or a stuck transaction)
-        and sees where it is. ``retry=false`` only looks."""
+    async def attest_review(review_id: str, retry: bool = False, user: dict = Depends(admin)) -> dict:
+        """The operator sees where the on-chain record of a review is; with ``retry=true`` a failed, skipped or
+        stuck one is started over. Retrying a stuck record sends a new transaction while the old one may still be
+        waiting, so it has to be asked for."""
         if reputation.attester is None:
             raise HTTPException(409, "리뷰 체인 기록이 꺼져 있습니다")
         if retry:
@@ -793,6 +797,25 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
             status, out = await market.resolve_refund(invocation_id, action == "sent", user["username"])
         else:
             raise HTTPException(400, "action 은 refund, release, sent, not-sent 중 하나입니다")
+        return JSONResponse(out, status_code=status)
+
+    @app.post("/api/v1/admin/settlements/{settlement_id}/{action}")
+    async def resolve_settlement(settlement_id: str, action: str, user: dict = Depends(admin)) -> JSONResponse:
+        """A settlement whose transfer the market could not follow: the operator says how it ended."""
+        if action not in ("sent", "not-sent"):
+            raise HTTPException(400, "action 은 sent 또는 not-sent 입니다")
+        status, out = await market.resolve_settlement(settlement_id, action == "sent")
+        return JSONResponse(out, status_code=status)
+
+    @app.get("/api/v1/admin/rail")
+    async def rail_attention(user: dict = Depends(admin)) -> list:
+        """HSP MCP rail: paid calls that failed, runs cut off, sales whose money is not in the treasury yet."""
+        return app.state.mcp_rail.attention() if app.state.mcp_rail is not None else []
+
+    @app.post("/api/v1/admin/rail/{invocation_id}/funded")
+    async def rail_funded(invocation_id: str, user: dict = Depends(admin)) -> JSONResponse:
+        """The operator moved a rail sale's money into the treasury: the seller's entry joins normal settlement."""
+        status, out = await market.fund_rail_earning(invocation_id)
         return JSONResponse(out, status_code=status)
 
     # ------------------------------------------------------------ chat (gemma4 user agent)

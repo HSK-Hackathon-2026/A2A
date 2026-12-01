@@ -137,6 +137,8 @@ def test_a_refund_without_an_answer_is_looked_up_not_sent_again(stack):
         r = decide(inv, "refund")  # broadcast, not yet in a block: not done until the chain shows it
         assert r.status_code == 202 and r.json()["dispute"]["status"] == "unconfirmed" and sent == [1]
         assert payouts()["disputed"] and decide(inv, "release").status_code == 409
+        late = decide(inv, "not-sent")  # a transaction exists: nobody may declare it unsent and refund again
+        assert late.status_code == 409 and late.json()["error"] == "refund_has_transaction"
         state.update(payment={"status": "included"})
         r = decide(inv, "refund")  # the approval came: the refund is recorded from the guard's record
         assert r.status_code == 200 and r.json()["dispute"]["status"] == "done" and sent == [1]
@@ -264,6 +266,9 @@ def test_a_settlement_that_may_still_go_out_is_neither_sent_again_nor_refunded(s
         assert ledger(stack, inv) == "settling" and len(sent) == n + 1  # reconciled to unsettled, then asked for anew
         state.update(execution_status="executed", tx_hash="0x" + "ee" * 32)
         admin.post("/api/v1/settlements/run")
+        assert ledger(stack, inv) == "settling"  # out, not yet in a block: "executed" alone is not "paid"
+        state.update(payment={"status": "included"})
+        admin.post("/api/v1/settlements/run")
         assert ledger(stack, inv) == "settled" and len(sent) == n + 1
     finally:
         market.rt.guard.transfer, market.rt.guard.get_decision = real_transfer, real_get
@@ -284,3 +289,49 @@ def test_a_badly_reviewed_payment_waits_even_at_a_seller_without_a_hold(stack):
     assert rep.payable(platform, entries) == entries[:1]  # ...but a bad review still puts its payment before the operator
     rep.note_dispute("inv_plat_bad", "release", "done", by="admin")
     assert rep.payable(platform, entries) == entries
+
+
+def test_a_settlement_nobody_can_ask_about_is_settled_by_the_operator(stack):
+    market, admin = stack["app"].state.market, STATE["admin"]
+    real_transfer = market.rt.guard.transfer
+
+    async def lost(*a, **kw):
+        raise GuardError("guard unreachable: timeout")  # no decision id: there is nothing to look up later
+
+    for action, final in (("not-sent", "unsettled"), ("sent", "settled")):
+        inv = bad_call()["invocation_id"]
+        assert decide(inv, "release").status_code == 200
+        market.db.update("ledger", "invocation_id", inv, {"created_at": "2020-01-01T00:00:00Z"})
+        market.rt.guard.transfer = lost
+        try:
+            done = [s for s in admin.post("/api/v1/settlements/run").json() if s["provider_id"] == payouts()["provider_id"]]
+        finally:
+            market.rt.guard.transfer = real_transfer
+        assert [s["status"] for s in done] == ["unknown"] and ledger(stack, inv) == "settling"
+        assert admin.post(f"/api/v1/admin/settlements/{done[0]['id']}/maybe").status_code == 400
+        r = admin.post(f"/api/v1/admin/settlements/{done[0]['id']}/{action}")
+        assert r.status_code == 200 and ledger(stack, inv) == final
+        assert admin.post(f"/api/v1/admin/settlements/{done[0]['id']}/{action}").status_code == 409  # settled once
+        market.db.update("ledger", "invocation_id", inv, {"status": "settled"})  # keep later tests' settlements clean
+
+
+def test_no_answer_from_the_gateway_is_unknown_not_failed(stack):
+    inv, market = bad_call()["invocation_id"], stack["app"].state.market
+    real_refund, real_get = market.rt.refund, market.rt.guard.get_decision
+    state = {"decision_id": "dec_silent", "execution_status": "unknown", "error": "게이트웨이 응답 없음"}
+
+    async def silent(*a, **kw):  # what the guard answers when the gateway did not answer it
+        raise GuardError("guard HTTP 502", 502, dict(state))
+
+    async def get_decision(decision_id):
+        return dict(state)
+
+    market.rt.refund, market.rt.guard.get_decision = silent, get_decision
+    try:
+        r = decide(inv, "refund")
+        assert r.status_code == 202 and r.json()["dispute"]["status"] == "unknown"
+        assert decide(inv, "refund").status_code == 202 and decide(inv, "release").status_code == 409  # still unknown
+        state.update(execution_status="executed", tx_hash="0x" + "bc" * 32, payment={"status": "included"})
+        assert decide(inv, "refund").status_code == 200 and ledger(stack, inv) == "refunded"  # it had gone out after all
+    finally:
+        market.rt.refund, market.rt.guard.get_decision = real_refund, real_get

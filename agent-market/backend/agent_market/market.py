@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import HTTPException
 from hspkit.canonical import fmt_amount, to_decimal
 from hspkit.db import Database, dumps, loads
@@ -416,7 +417,7 @@ class Market:
             p["gross"] += to_decimal(r["gross"])
             p["fees"] += to_decimal(r["fee"])
             p["net"] += to_decimal(r["net"])
-            p["unsettled" if r["status"] in ("unsettled", "settling") else "settled"] += to_decimal(r["net"])
+            p["unsettled" if r["status"] in ("unsettled", "settling", "rail") else "settled"] += to_decimal(r["net"])
         out = []
         for p in per.values():
             prov = self.provider(p["provider_id"]) or {}
@@ -436,8 +437,9 @@ class Market:
         pw = self.rt.paywalls[MERCHANT_KEY]
         cutoff = iso(now() - timedelta(seconds=older_than_sec))
         out: list[dict[str, Any]] = []
+        # orders of the HSP MCP rail are not the paywall's: left in, fifty stale ones would fill this window for good
         rows = self.db.query("SELECT * FROM invocations WHERE status = 'payment_required' AND created_at <= ? "
-                             "ORDER BY created_at LIMIT 50", (cutoff,))
+                             "AND COALESCE(client, '') != 'hsp-mcp' ORDER BY created_at LIMIT 50", (cutoff,))
         for inv in rows:
             order = await pw.refresh(inv["payment_id"])
             if not order:
@@ -509,14 +511,15 @@ class Market:
                 d = await self.rt.guard.transfer(treasury["id"], prov["payout_address"], fmt_amount(amount),
                                                  purpose="settlement", reference={"batch_id": sid},
                                                  memo=f"정산 {prov['name']}")
-                ok = d.get("execution_status") == "executed"
-                rec.update({"status": "executed" if ok else d.get("execution_status"), "tx_hash": d.get("tx_hash"),
-                            "decision_id": d.get("decision_id")})
-                if ok:
+                seen = await self._transfer_outcome(d)
+                rec.update({"status": {True: "executed", False: "failed", None: "unconfirmed"}[seen]
+                            if d.get("execution_status") == "executed" else d.get("execution_status"),
+                            "tx_hash": d.get("tx_hash"), "decision_id": d.get("decision_id")})
+                if seen is True:
                     self.db.execute(f"UPDATE ledger SET status = 'settled', settlement_id = ? WHERE id IN ({marks})",
                                     [sid, *ids])
                 else:
-                    in_flight = d.get("execution_status") not in ("failed", "rejected")
+                    in_flight = seen is None and d.get("execution_status") not in ("failed", "rejected")
             except PaymentBlocked as e:
                 rec.update({"status": "blocked", "error": e.decision.get("summary"), "decision_id": e.decision.get("decision_id")})
             except ApprovalPending as e:  # it goes out when a person approves it in the guard
@@ -535,23 +538,66 @@ class Market:
             results.append({**rec, "provider_name": prov["name"]})
         return results
 
+    async def _transfer_outcome(self, d: dict[str, Any]) -> bool | None:
+        """Did the treasury transfer of this guard decision happen? True: the chain shows it. False: it did not
+        and will not (refused, or its transaction failed). None: not known yet. The guard says "executed" as soon
+        as the transaction is out, so that word alone is not taken for "paid"."""
+        status = d.get("execution_status")
+        if d.get("result") in ("deny", "rejected") or status in ("rejected", "failed"):
+            return False
+        if status != "executed":
+            return None
+        seen = (d.get("payment") or {}).get("status")
+        if seen not in ("included", "failed") and d.get("tx_hash"):
+            try:  # the guard stopped watching after a few seconds: ask the chain's own record
+                async with httpx.AsyncClient(timeout=10) as c:
+                    r = await c.get(f"{self.rt.gateway_url}/sandbox/chain/txs/{d['tx_hash']}")
+                seen = r.json().get("status") if r.status_code == 200 else None
+            except (httpx.HTTPError, ValueError):
+                seen = None
+        return True if seen == "included" else False if seen == "failed" else None
+
     async def _reconcile_settlements(self) -> None:
-        """Settlements whose transfer was left open (waiting for a person, or no answer): ask the guard how each
-        ended. Paid → its entries are settled. Refused → they are owed again. Still open → nothing changes."""
+        """Settlements whose transfer was left open (waiting for a person, no answer, not yet in a block): ask how
+        each ended. Paid → its entries are settled. Not paid → they are owed again. Still open → nothing changes."""
         assert self.rt.guard
-        for st in self.db.query("SELECT * FROM settlements WHERE status IN ('approval', 'unknown') AND decision_id IS NOT NULL"):
+        for st in self.db.query("SELECT * FROM settlements WHERE status IN ('approval', 'unknown', 'unconfirmed') "
+                                "AND decision_id IS NOT NULL"):
             try:
                 d = await self.rt.guard.get_decision(st["decision_id"])
             except GuardError:
                 continue
-            status = d.get("execution_status")
-            if status == "executed":
-                self.db.execute("UPDATE ledger SET status = 'settled' WHERE settlement_id = ? AND status = 'settling'", (st["id"],))
-                self.db.update("settlements", "id", st["id"], {"status": "executed", "tx_hash": d.get("tx_hash"), "error": None})
-            elif d.get("result") in ("deny", "rejected") or status in ("rejected", "failed"):
-                self.db.execute("UPDATE ledger SET status = 'unsettled', settlement_id = NULL WHERE settlement_id = ? "
-                                "AND status = 'settling'", (st["id"],))
-                self.db.update("settlements", "id", st["id"], {"status": "rejected"})
+            self._close_settlement(st["id"], await self._transfer_outcome(d), d.get("tx_hash"))
+
+    def _close_settlement(self, sid: str, paid: bool | None, tx_hash: str | None = None) -> None:
+        if paid is True:
+            self.db.execute("UPDATE ledger SET status = 'settled' WHERE settlement_id = ? AND status = 'settling'", (sid,))
+            self.db.update("settlements", "id", sid, {"status": "executed", "tx_hash": tx_hash, "error": None})
+        elif paid is False:
+            self.db.execute("UPDATE ledger SET status = 'unsettled', settlement_id = NULL WHERE settlement_id = ? "
+                            "AND status = 'settling'", (sid,))
+            self.db.update("settlements", "id", sid, {"status": "rejected"})
+
+    async def resolve_settlement(self, settlement_id: str, sent: bool) -> tuple[int, dict[str, Any]]:
+        """The operator looked for themselves at a settlement the market could not follow (no decision to ask
+        about): the seller has the money, or nothing went out and it is owed again."""
+        async with self._settle_lock:
+            st = self.db.one("SELECT * FROM settlements WHERE id = ?", (settlement_id,))
+            if not st or st["status"] not in ("approval", "unknown", "unconfirmed") or (st["status"] == "approval" and not sent):
+                # a transfer waiting for a person's approval can still go out: "not sent" cannot be asserted yet
+                return 409, {"error": "nothing_to_resolve", "message": "운영자가 직접 정리할 정산이 아닙니다"}
+            self._close_settlement(settlement_id, sent, st.get("tx_hash"))
+            return 200, self.db.one("SELECT * FROM settlements WHERE id = ?", (settlement_id,))  # type: ignore[return-value]
+
+    async def fund_rail_earning(self, invocation_id: str) -> tuple[int, dict[str, Any]]:
+        """A sale paid through the HSP MCP rail put its money at our address on another chain, not in the treasury
+        settlements are paid from. Its entry waits ("rail") until the operator has moved the money and says so."""
+        async with self._settle_lock:
+            entry = self.db.one("SELECT * FROM ledger WHERE invocation_id = ?", (invocation_id,))
+            if not entry or entry["status"] != "rail":
+                return 409, {"error": "not_a_rail_earning", "message": "HSP 경로로 받은, 아직 옮기지 않은 판매 대금이 아닙니다"}
+            self.db.update("ledger", "invocation_id", invocation_id, {"status": "unsettled"})
+            return 200, {"invocation_id": invocation_id, "status": "unsettled"}
 
     def _finish_refund(self, inv: dict[str, Any], entry: dict[str, Any], d: dict[str, Any]) -> dict[str, Any]:
         """The buyer has the money back: void the seller's entry and mark the call. Safe to run again."""
@@ -586,9 +632,14 @@ class Market:
             open_refund = bool(d and d["decision"] == "refund" and d["status"] in ("sending", "unknown", "unconfirmed"))
             off_market = bool(inv and not d and rep.bad_review(invocation_id)
                               and str(inv.get("payment_id") or "").startswith("hsp-mcp:"))
-            if not inv or not entry or entry["status"] != "unsettled" or not (open_refund or (sent and off_market)):
+            if (not inv or not entry or entry["status"] not in ("unsettled", "rail")
+                    or not (open_refund or (sent and off_market))):
                 return 409, {"error": "nothing_to_resolve", "dispute": d,
                              "message": "운영자가 직접 확인해 정리할 환불이 없습니다"}
+            if not sent and (d.get("tx_hash") or d["status"] == "unconfirmed"):
+                # a transaction for this refund exists: it cannot be declared "not sent", only followed or confirmed
+                return 409, {"error": "refund_has_transaction", "dispute": d,
+                             "message": "이 환불은 거래가 이미 나갔습니다. 블록 포함을 기다리거나 sent 로 정리하세요"}
             if not sent:
                 return 200, {"dispute": rep.note_dispute(invocation_id, "refund", "blocked", by=by,
                                                          error="운영자 확인: 송금이 나가지 않았습니다")}
@@ -615,6 +666,9 @@ class Market:
                 return 409, {"error": "released", "message": "이미 판매자에게 지급하기로 한 결제입니다", "dispute": d}
             if entry["status"] == "refunded" or (d and d["decision"] == "refund" and d["status"] == "done"):
                 return 200, {"dispute": d, "refund": self._finish_refund(inv, entry, d or {})}
+            if entry["status"] == "rail":
+                return 409, {"error": "not_refundable", "dispute": d,
+                             "message": "HSP 경로로 받은 결제는 마켓 금고에 없습니다. 운영자가 직접 환불한 뒤 sent 로 정리하세요"}
             if entry["status"] != "unsettled":
                 return 409, {"error": "already_settled", "message": "판매자에게 지급됐거나 지급이 진행 중인 결제입니다"}
             if open_refund:  # sending | approval | unknown | unconfirmed: a transfer may exist
@@ -656,9 +710,14 @@ class Market:
                 d = rep.note_dispute(invocation_id, "refund", "blocked", decision_id=did,
                                      error=out.get("summary") or out.get("error") or str(status))
                 return 403, {"error": "refund_blocked", "message": d["error"], "dispute": d}
-            if status == "executed" and (out.get("payment") or {}).get("status") == "included":
+            seen = await self._transfer_outcome(out) if status == "executed" else None
+            if seen is True:
                 d = rep.note_dispute(invocation_id, "refund", "done", tx_hash=out.get("tx_hash"), error=None, decision_id=did)
                 return 200, {"dispute": d, "refund": self._finish_refund(inv, entry, d)}
+            if status == "executed" and seen is False:  # its transaction failed on-chain: nothing reached the buyer
+                d = rep.note_dispute(invocation_id, "refund", "blocked", tx_hash=None, decision_id=did,
+                                     error=f"환불 거래가 실패했습니다: {out.get('tx_hash')}")
+                return 403, {"error": "refund_blocked", "message": d["error"], "dispute": d}
             if status == "executed":  # broadcast, not yet seen in a block: not done until the chain shows it
                 d = rep.note_dispute(invocation_id, "refund", "unconfirmed", tx_hash=out.get("tx_hash"), decision_id=did,
                                      error="송금을 보냈지만 아직 블록에서 확인되지 않았습니다")

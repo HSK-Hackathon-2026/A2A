@@ -5,7 +5,7 @@ a withdrawn review is revoked; a transaction that is out is looked for, never se
 """
 import json
 
-from agent_market.reputation_service import ATTEST_ATTEMPTS, PENDING_LOOKS
+from agent_market.reputation_service import ATTEST_ATTEMPTS, LATER_LOOKS, PENDING_LOOKS
 from conftest import login
 from hspkit.attester import REVOKED_UID, ZERO_UID, AttestError, AttestPending
 
@@ -123,13 +123,17 @@ def test_a_payment_the_chain_has_not_seen_is_not_written(stack):
     fake = stack["app"].state.reputation.attester = FakeAttester()
     STATE["fake"] = fake
     first = STATE["first"]["id"]
+    rep = stack["app"].state.reputation
     fake.settled = (False, "체인 133 에 그 결제 거래가 없습니다", True)  # not there yet: the node may be behind
-    for n in range(1, ATTEST_ATTEMPTS):
-        assert onchain(first, retry=False)["status"] == "waiting" and row(stack, first)["attempts"] == n
+    assert onchain(first, retry=False)["status"] == "waiting" and row(stack, first)["looks"] == 1
+    assert onchain(first, retry=False)["looks"] == 1  # asked again by the clock, not by how often a sweep runs
+    rep.later_spacing = 0
+    for n in range(2, LATER_LOOKS):
+        assert onchain(first, retry=False)["status"] == "waiting" and row(stack, first)["looks"] == n
     out = onchain(first, retry=False)  # still not there: a simulated settlement has nothing to point at
     assert out["status"] == "skipped" and "없습니다" in out["error"] and fake.attested == []
     fake.settled = (False, "결제 거래가 실패한 거래입니다", False)  # a definite answer is not asked for twice
-    assert onchain(first)["status"] == "skipped" and row(stack, first)["attempts"] == 0
+    assert onchain(first, retry=True)["status"] == "skipped" and row(stack, first)["looks"] == 0
     listed = STATE["demo"].get(f"/api/v1/agents/{STATE['echo']}/reviews").json()["reviews"]
     assert listed[0]["onchain"]["status"] == "skipped" and "error" not in listed[0]["onchain"]  # reasons: operator only
 
@@ -229,6 +233,16 @@ def test_a_withdrawn_review_is_revoked_whatever_the_row_says(stack):
     assert admin.post(f"/api/v1/admin/reviews/{never['id']}/drop").status_code == 200
     before = len(fake.revoked)
     assert settle(never["id"], {"skipped"})["status"] == "skipped" and len(fake.revoked) == before
+
+    late = paid_review(score=5)  # its write went out and got stuck; the review is dropped; then the write lands
+    settle(late["id"], {"recorded"})
+    uid = fake.state.pop(late["invocation_id"])
+    rep.db.update("review_attestations", "review_id", late["id"], {"status": "stuck", "uid": None})
+    assert admin.post(f"/api/v1/admin/reviews/{late['id']}/drop").status_code == 200
+    out = onchain(late["id"], retry=False)  # nothing on-chain yet, but a transaction exists: not "never recorded"
+    assert out["status"] == "stuck" and out["looks"] >= 1
+    fake.state[late["invocation_id"]] = uid
+    assert settle(late["id"], {"revoked"})["status"] == "revoked" and fake.state[late["invocation_id"]] == REVOKED_UID
 
     lost = paid_review(score=5)  # a revoke whose reply is lost is looked for, not sent again
     settle(lost["id"], {"recorded"})

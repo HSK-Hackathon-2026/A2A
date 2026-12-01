@@ -9,9 +9,13 @@ never sees a key.
     POST /api/v1/agents/{id}/hsp-order      {input, payer}  → the order to pay
     POST /api/v1/invocations/{id}/redeem                    → the result, once HSP has the payment
 
-Off unless HSP_MCP_MERCHANT and HSP_MCP_PAY_TO are set. What this rail does not do: refunds (the money sits at
-our address on the payment chain, outside the guard's treasury), so a failed call or a refund decision is left
-for the operator, and says so.
+Off unless HSP_MCP_MERCHANT and HSP_MCP_PAY_TO are set.
+
+The money of this rail arrives at our address on the payment chain, not in the guard's treasury on the gateway's
+chain. So nothing here is paid out or refunded by itself: a sale's ledger entry waits as "rail" until the
+operator has moved the money and says so, and a failed call or a refund decision is listed for the operator
+(``attention``). One account pays from one wallet, a seller cannot buy from itself here, and an account can have
+only a few unpaid orders open.
 """
 from __future__ import annotations
 
@@ -30,7 +34,7 @@ from hspkit.hsp_mcp import HspMcpClient, HspMcpError
 from hspkit.hsp_mcp_pay import cart_mandate
 from hspkit.merchant import meets_confirmation
 from hspkit.networks import Token
-from hspkit.util import iso_now, new_id, now
+from hspkit.util import iso, iso_now, new_id, now
 
 from .agents.builtin import AgentInputError
 from .http_agent import HttpAgentError
@@ -38,6 +42,13 @@ from .market import AgentRunError, Market
 
 log = logging.getLogger("agent_market.mcp_rail")
 RAIL = "hsp-mcp"
+MAX_OPEN_ORDERS = 5  # unpaid orders one account may have open: each one is an order at HSP
+PAYERS_TABLE = """
+CREATE TABLE IF NOT EXISTS mcp_payers (
+  user_id TEXT PRIMARY KEY,
+  payer TEXT NOT NULL UNIQUE,
+  created_at TEXT
+)"""
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 ORDERS_TABLE = """
@@ -74,6 +85,7 @@ class McpRail:
         self.merchant, self.pay_to, self.token = merchant, pay_to, token
         self.confirmation, self.ttl_min = confirmation, ttl_min
         db.execute(ORDERS_TABLE)
+        db.execute(PAYERS_TABLE)
 
     # ------------------------------------------------------------------ order
     async def create(self, user: dict[str, Any], agent_id: str, input_: Any, payer: Any) -> tuple[int, dict[str, Any]]:
@@ -84,6 +96,21 @@ class McpRail:
             raise HTTPException(409, "비활성화된 에이전트입니다")
         if not isinstance(payer, str) or not ADDRESS.fullmatch(payer):
             raise HTTPException(400, "payer 는 결제할 지갑 주소(0x…40자)입니다")
+        if a.get("owner_user_id") == user["id"]:
+            # the sale would be paid out from our treasury while its price sits on another chain
+            return 403, {"error": "own_agent", "message": "자기 에이전트는 이 결제 경로로 살 수 없습니다"}
+        # one account, one paying wallet: reviews and credit count payers, and a wallet per order would be a crowd of one
+        bound = self.db.one("SELECT payer FROM mcp_payers WHERE user_id = ?", (user["id"],))
+        taken = self.db.one("SELECT user_id FROM mcp_payers WHERE lower(payer) = lower(?)", (payer,))
+        if (bound and not _same(bound["payer"], payer)) or (taken and taken["user_id"] != user["id"]):
+            return 409, {"error": "payer_mismatch", "message": "이 계정이 처음 쓴 결제 지갑으로만 주문할 수 있습니다"}
+        self.expire_stale()
+        still_open = self.db.query(
+            "SELECT o.flow_id FROM mcp_orders o JOIN invocations i ON i.id = o.invocation_id "
+            "WHERE o.user_id = ? AND o.status = 'open' AND i.status = 'payment_required'", (user["id"],))
+        if len(still_open) >= MAX_OPEN_ORDERS:
+            return 429, {"error": "too_many_open_orders",
+                         "message": f"결제하지 않은 주문이 {MAX_OPEN_ORDERS}개 있습니다. 결제하거나 만료를 기다리세요"}
         input_ = m.validate_input(a, input_)
         q = m.quote(a, input_)
         if m.reputation:  # the same ceiling as the gateway rail: on the seller's listed price
@@ -111,6 +138,8 @@ class McpRail:
             "input": dumps(input_), "input_hash": "", "quote": dumps(q), "amount": amount,
             "payment_id": f"{RAIL}:{flow_id}", "flow_id": flow_id, "status": "payment_required",
             "user_id": user["id"], "created_at": iso_now()})
+        if not bound:
+            self.db.insert("mcp_payers", {"user_id": user["id"], "payer": payer, "created_at": iso_now()})
         self.db.insert("mcp_orders", {
             "flow_id": flow_id, "invocation_id": inv_id, "user_id": user["id"], "payer": payer, "amount_usd": amount,
             "pay_to": self.pay_to, "merchant": self.merchant, "network": self.token.network, "coin": self.token.coin,
@@ -126,6 +155,24 @@ class McpRail:
 
     def order(self, invocation_id: str) -> dict[str, Any] | None:
         return self.db.one("SELECT * FROM mcp_orders WHERE invocation_id = ?", (invocation_id,))
+
+    def expire_stale(self) -> int:
+        """Unpaid orders past their time stop counting as open. A late payment can still be redeemed: redeem
+        asks HSP whatever the invocation says."""
+        cutoff = iso(now() - timedelta(minutes=self.ttl_min + 60))  # the order's time plus a signature's lifetime
+        return self.db.execute(
+            "UPDATE invocations SET status = 'expired', completed_at = ? WHERE status = 'payment_required' "
+            "AND client = ? AND created_at <= ?", (iso_now(), RAIL, cutoff))
+
+    def attention(self) -> list[dict[str, Any]]:
+        """What the operator has to look at on this rail: paid calls that failed (the buyer is owed a refund by
+        hand), runs that were cut off, and sales whose money has not been moved to the treasury yet."""
+        return self.db.query(
+            "SELECT o.flow_id, o.invocation_id, o.payer, o.amount_usd, o.network, o.coin, o.tx_hash, "
+            "o.status AS order_status, o.hsp_status, i.status AS call_status, i.error, i.agent_id, i.created_at, "
+            "l.status AS ledger_status FROM mcp_orders o JOIN invocations i ON i.id = o.invocation_id "
+            "LEFT JOIN ledger l ON l.invocation_id = i.id "
+            "WHERE (o.status = 'paid' AND i.status IN ('failed', 'running')) OR l.status = 'rail' ORDER BY i.created_at")
 
     # ------------------------------------------------------------------ payment
     def _why_not_paid(self, o: dict[str, Any], answer: dict[str, Any]) -> str | None:
@@ -145,12 +192,15 @@ class McpRail:
             return "받는 주소가 다릅니다"
         if not _same(pay.get("token_address"), o["token"]) or pay.get("chain") != f"eip155:{o['chain_id']}":
             return "약속한 토큰·체인이 아닙니다"
+        # usd_amount is the order's own total: it says what was asked for, not what moved. What moved is "amount",
+        # the on-chain authorized token amount (already scaled by the token's decimals). Both are checked; the
+        # token is a dollar stablecoin, so its amount is compared with the quote in dollars.
         try:
-            paid = to_decimal(pay.get("usd_amount"))
+            asked, moved = to_decimal(pay.get("usd_amount")), to_decimal(pay.get("amount"))
         except (ValueError, TypeError, ArithmeticError):
             return "결제 금액을 읽을 수 없습니다"
-        if paid < to_decimal(o["amount_usd"]):
-            return f"결제 금액이 모자랍니다 (${fmt_amount(paid)} / ${o['amount_usd']})"
+        if asked < to_decimal(o["amount_usd"]) or moved < to_decimal(o["amount_usd"]):
+            return f"결제 금액이 모자랍니다 (${fmt_amount(min(asked, moved))} / ${o['amount_usd']})"
         if not isinstance(pay.get("tx_signature"), str) or not TX_HASH.fullmatch(pay["tx_signature"]):
             return "결제 거래 해시가 없습니다"
         return None
@@ -170,7 +220,7 @@ class McpRail:
             # "running" with the payment already checked: the process stopped in the middle of the run. The lock
             # is ours again, so the run is simply done again; the payment is not asked for twice.
             resumed = inv["status"] == "running" and o["status"] == "paid"
-            if inv["status"] != "payment_required" and not resumed:
+            if inv["status"] not in ("payment_required", "expired") and not resumed:
                 return 502, {"error": "agent_failed", "message": inv.get("error"), "invocation_id": invocation_id,
                              "refund": inv.get("refund"), "receipt": inv.get("receipt")}
             client = self._client()
@@ -207,9 +257,11 @@ class McpRail:
             self.db.execute("UPDATE agents SET calls = calls + 1, successes = successes + 1, total_ms = total_ms + ?, "
                             "revenue_usd = ? WHERE id = ?",
                             (ms, fmt_amount(to_decimal(a["revenue_usd"] or 0) + to_decimal(q.get("base", "0"))), a["id"]))
+            # "rail", not "unsettled": the price is at our address on the payment chain, and the treasury that
+            # settlements are paid from must not pay for money it never received
             self.db.insert("ledger", {"invocation_id": invocation_id, "provider_id": a["provider_id"], "agent_id": a["id"],
                                       "gross": o["amount_usd"], "fee": q.get("fee", "0"), "net": q.get("base", o["amount_usd"]),
-                                      "status": "unsettled", "created_at": iso_now()})
+                                      "status": "rail", "created_at": iso_now()})
             return 200, m._result_body(a, m.invocation(invocation_id))  # type: ignore[arg-type]
 
     def _failed(self, a: dict[str, Any], invocation_id: str, receipt: dict[str, Any], error: str,
