@@ -21,7 +21,7 @@ import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
 from .canonical import fmt_amount, to_decimal
@@ -282,7 +282,9 @@ def compute_credit(seller: Seller, reviews: Iterable[Review], rules: CreditRules
         # is weighted by money (Σa²/Σa): a flood of dust payments cannot pull an established seller's ceiling down
         usual = sum((to_decimal(r.amount_usd) ** 2 for r in counted), Decimal(0)) / volume
         by_ticket = max(to_decimal(rules.terms["NEW"].max_price_usd), rules.ticket_multiple * usual)
-        terms = Terms(fmt_amount(min(to_decimal(terms.max_price_usd), by_ticket)), terms.hold_hours)
+        # a ceiling is a price: whole cents, rounded down
+        ceiling = min(to_decimal(terms.max_price_usd), by_ticket).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        terms = Terms(fmt_amount(ceiling), terms.hold_hours)
     return Credit(seller.seller_id, tier, terms, len(counted), len(per_payer),
                   None if average is None else fmt_amount(average.quantize(Decimal("0.01"))), excluded, fmt_amount(volume))
 
