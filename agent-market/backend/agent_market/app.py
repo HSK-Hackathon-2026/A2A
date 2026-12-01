@@ -709,6 +709,10 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         """Refund settled-but-unredeemed payments now (loopback only; also runs every 30 s with a 15 min cutoff)."""
         if (request.client.host if request.client else "") not in ("127.0.0.1", "::1", "localhost"):
             raise HTTPException(403, "loopback only")
+        if "x-market-invocation" in request.headers:
+            # the market's own call to a seller's endpoint, pointed back at us (a name that resolves to loopback
+            # at connect time): it arrives from loopback and is still not the operator
+            raise HTTPException(403, "not from an agent call")
         return {"refunded": await market.sweep_unredeemed(max(0, older_than_sec))}
 
     @app.post("/api/v1/settlements/run")

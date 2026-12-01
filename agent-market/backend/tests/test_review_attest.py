@@ -244,6 +244,28 @@ def test_a_withdrawn_review_is_revoked_whatever_the_row_says(stack):
     fake.state[late["invocation_id"]] = uid
     assert settle(late["id"], {"revoked"})["status"] == "revoked" and fake.state[late["invocation_id"]] == REVOKED_UID
 
+    lagging = paid_review(score=5)  # its write succeeded, but the node asked about the state has not caught up
+    settle(lagging["id"], {"recorded"})
+    uid = fake.state.pop(lagging["invocation_id"])
+    assert admin.post(f"/api/v1/admin/reviews/{lagging['id']}/drop").status_code == 200
+    fake.receipt = True
+    out = onchain(lagging["id"], retry=False)  # a successful write is not "never recorded": keep looking
+    assert out["status"] == "recorded" and out["looks"] >= 1
+    rep.db.update("review_attestations", "review_id", lagging["id"], {"looks": PENDING_LOOKS - 1})
+    assert onchain(lagging["id"], retry=False)["status"] == "revoke_stuck"  # looked long enough: the operator's turn
+    fake.receipt, fake.state[lagging["invocation_id"]] = None, uid
+    assert onchain(lagging["id"])["status"] == "revoked" and fake.state[lagging["invocation_id"]] == REVOKED_UID
+
+    found = paid_review(score=5)  # recorded by reading the chain (no transaction of this row's), then the same lag
+    settle(found["id"], {"recorded"})
+    uid = fake.state.pop(found["invocation_id"])
+    rep.db.update("review_attestations", "review_id", found["id"], {"tx_hash": None})
+    assert admin.post(f"/api/v1/admin/reviews/{found['id']}/drop").status_code == 200
+    out = onchain(found["id"], retry=False)  # the row has seen a uid: a zero now is not "never recorded"
+    assert out["status"] == "recorded" and out["looks"] >= 1
+    fake.state[found["invocation_id"]] = uid
+    assert settle(found["id"], {"revoked"})["status"] == "revoked" and fake.state[found["invocation_id"]] == REVOKED_UID
+
     lost = paid_review(score=5)  # a revoke whose reply is lost is looked for, not sent again
     settle(lost["id"], {"recorded"})
     fake.lose = True

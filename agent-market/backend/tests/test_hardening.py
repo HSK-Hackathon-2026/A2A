@@ -30,6 +30,10 @@ def test_public_addresses_and_our_own_origin_are_allowed(monkeypatch):
     assert validate_endpoint(f"{OWN}/examples/agents/unit-convert", OWN)        # the market's own example endpoints
     with pytest.raises(HttpAgentError):
         validate_endpoint("http://127.0.0.1:4100/x", None)                      # ...only when it really is our origin
+    for path in ("/api/v1/admin/sweep-unredeemed",                              # a route that trusts loopback callers
+                 "/examples/agents/../../api/v1/admin/sweep-unredeemed", "/examples/agents/%2e%2e/x", "/", ""):
+        with pytest.raises(HttpAgentError):                                     # ...and only those endpoints
+            validate_endpoint(OWN + path, OWN)
     monkeypatch.setenv("AGENT_ENDPOINT_ALLOW_PRIVATE", "1")                     # one-machine development
     assert validate_endpoint("http://127.0.0.1:9000/agent", OWN)
 
@@ -57,3 +61,14 @@ def test_a_calls_record_is_for_its_buyer_and_the_operator(stack):
     assert httpx.get(base + url).status_code == 404        # no login: as if it did not exist
     assert provider.get(url).status_code == 404            # someone else's login: the same
     assert demo.get("/api/v1/invocations/inv_nope").status_code == 404
+
+
+def test_our_own_agent_call_cannot_run_the_loopback_only_sweep(stack):
+    # a seller's endpoint name that resolves to loopback when the market connects would bring the market's own
+    # call here, from 127.0.0.1: the headers every agent call carries give it away
+    url = stack["market"].url + "/api/v1/admin/sweep-unredeemed"
+    r = httpx.post(url, headers={"X-Market-Invocation": "inv_x", "X-Market-Agent": "a"}, json={"input": {}})
+    assert r.status_code == 403 and "agent call" in r.text
+    assert validate_endpoint("https://market.example/shop/examples/agents/unit-convert", "https://market.example/shop")
+    with pytest.raises(HttpAgentError):
+        validate_endpoint("https://market.example/examples/agents/unit-convert", "https://market.example/shop")

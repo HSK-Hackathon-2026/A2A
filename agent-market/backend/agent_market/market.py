@@ -586,6 +586,24 @@ class Market:
             if not st or st["status"] not in ("approval", "unknown", "unconfirmed") or (st["status"] == "approval" and not sent):
                 # a transfer waiting for a person's approval can still go out: "not sent" cannot be asserted yet
                 return 409, {"error": "nothing_to_resolve", "message": "운영자가 직접 정리할 정산이 아닙니다"}
+            if not sent and (st.get("tx_hash") or st["status"] == "unconfirmed"):
+                # a transaction for this payout exists: calling it "not sent" would make its entries owed again
+                # and pay the seller twice. It can only be followed, or confirmed as sent
+                return 409, {"error": "settlement_has_transaction", "settlement": st,
+                             "message": "이 정산은 거래가 이미 나갔습니다. 블록 포함을 기다리거나 sent 로 정리하세요"}
+            if not sent and st.get("decision_id"):
+                # the guard has a record of this transfer: "not sent" is the guard's to say, not the operator's
+                assert self.rt.guard
+                try:
+                    d = await self.rt.guard.get_decision(st["decision_id"])
+                    seen = await self._transfer_outcome(d)
+                except GuardError:
+                    d, seen = {}, None
+                if seen is not False:
+                    self._close_settlement(settlement_id, seen, d.get("tx_hash"))  # paid: settled. Unknown: unchanged
+                    return 409, {"error": "settlement_not_refused",
+                                 "settlement": self.db.one("SELECT * FROM settlements WHERE id = ?", (settlement_id,)),
+                                 "message": "가드 기록에 이 송금이 거절·실패로 나와 있지 않습니다. 나갔을 수 있어 not-sent 로 정리할 수 없습니다"}
             self._close_settlement(settlement_id, sent, st.get("tx_hash"))
             return 200, self.db.one("SELECT * FROM settlements WHERE id = ?", (settlement_id,))  # type: ignore[return-value]
 

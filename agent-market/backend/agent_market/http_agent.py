@@ -22,6 +22,9 @@ class HttpAgentError(RuntimeError):
     pass
 
 
+OWN_PATHS = "/examples/agents/"  # where the market serves its own example agents
+
+
 def _origin(url: str) -> tuple[str, str, int]:
     u = urlparse(url)
     return u.scheme, (u.hostname or "").lower(), u.port or (443 if u.scheme == "https" else 80)
@@ -30,12 +33,19 @@ def _origin(url: str) -> tuple[str, str, int]:
 def validate_endpoint(url: str, own_origin: str | None = None) -> str:
     """A seller names the URL the market will call. It must not be a way to make the market call its own
     network: loopback, private and link-local addresses (the gateway, cloud metadata, the admin's machine) are
-    refused, whatever name they hide behind. The market's own origin is allowed (its example endpoints live
-    there). ``AGENT_ENDPOINT_ALLOW_PRIVATE=1`` turns the check off for development on one machine."""
+    refused, whatever name they hide behind. Of the market's own origin only its example endpoints are allowed:
+    any other path there would be the market calling its own API from the inside (a route that trusts loopback
+    callers would take the seller's call for the operator's). ``AGENT_ENDPOINT_ALLOW_PRIVATE=1`` turns the check
+    off for development on one machine."""
     u = urlparse(url)
     if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
         raise HttpAgentError("엔드포인트는 http(s) URL 이어야 합니다")
-    if (own_origin and _origin(url) == _origin(own_origin)) or os.environ.get("AGENT_ENDPOINT_ALLOW_PRIVATE") == "1":
+    if os.environ.get("AGENT_ENDPOINT_ALLOW_PRIVATE") == "1":
+        return url
+    if own_origin and _origin(url) == _origin(own_origin):
+        ours = urlparse(own_origin).path.rstrip("/") + OWN_PATHS  # the market may be served under a path prefix
+        if not u.path.startswith(ours) or ".." in u.path or "%" in u.path or "\\" in u.path:
+            raise HttpAgentError("마켓 자신의 주소는 예제 엔드포인트만 쓸 수 있습니다")
         return url
     try:
         found = socket.getaddrinfo(u.hostname, _origin(url)[2], type=socket.SOCK_STREAM)

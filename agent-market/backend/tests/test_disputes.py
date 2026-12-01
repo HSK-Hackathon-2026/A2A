@@ -315,6 +315,63 @@ def test_a_settlement_nobody_can_ask_about_is_settled_by_the_operator(stack):
         market.db.update("ledger", "invocation_id", inv, {"status": "settled"})  # keep later tests' settlements clean
 
 
+def test_a_settlement_whose_transaction_is_out_cannot_be_called_not_sent(stack):
+    market, admin = stack["app"].state.market, STATE["admin"]
+    inv = bad_call()["invocation_id"]
+    assert decide(inv, "release").status_code == 200
+    market.db.update("ledger", "invocation_id", inv, {"created_at": "2020-01-01T00:00:00Z"})
+    real_transfer, real_get = market.rt.guard.transfer, market.rt.guard.get_decision
+    out = {"execution_status": "executed", "tx_hash": "0x" + "dd" * 32, "decision_id": "dec_out",
+           "payment": {"status": "broadcast"}}  # the guard sent it; no block has it yet
+
+    async def transfer(*a, **kw):
+        return dict(out)
+
+    async def get_decision(decision_id):
+        return dict(out)
+
+    market.rt.guard.transfer, market.rt.guard.get_decision = transfer, get_decision
+    try:
+        done = [s for s in admin.post("/api/v1/settlements/run").json() if s["provider_id"] == payouts()["provider_id"]]
+        assert [s["status"] for s in done] == ["unconfirmed"] and ledger(stack, inv) == "settling"
+        r = admin.post(f"/api/v1/admin/settlements/{done[0]['id']}/not-sent")  # it would be owed, and paid, again
+        assert r.status_code == 409 and r.json()["error"] == "settlement_has_transaction"
+        assert ledger(stack, inv) == "settling"
+        assert admin.post(f"/api/v1/admin/settlements/{done[0]['id']}/sent").status_code == 200
+        assert ledger(stack, inv) == "settled"
+    finally:
+        market.rt.guard.transfer, market.rt.guard.get_decision = real_transfer, real_get
+
+
+def test_not_sent_is_the_guards_to_say_when_the_guard_has_a_record(stack):
+    market, admin = stack["app"].state.market, STATE["admin"]
+    inv = bad_call()["invocation_id"]
+    assert decide(inv, "release").status_code == 200
+    market.db.update("ledger", "invocation_id", inv, {"created_at": "2020-01-01T00:00:00Z"})
+    real_transfer, real_get = market.rt.guard.transfer, market.rt.guard.get_decision
+    state = {"execution_status": "executed", "tx_hash": "0x" + "cc" * 32, "decision_id": "dec_q"}
+
+    async def silent(*a, **kw):  # the guard took the request, then its answer was lost
+        raise GuardError("guard: no answer", 502, {"execution_status": "unknown", "decision_id": "dec_q"})
+
+    async def get_decision(decision_id):
+        return dict(state)
+
+    market.rt.guard.transfer = silent
+    try:
+        done = [s for s in admin.post("/api/v1/settlements/run").json() if s["provider_id"] == payouts()["provider_id"]]
+        assert [s["status"] for s in done] == ["unknown"] and ledger(stack, inv) == "settling"
+        market.rt.guard.get_decision = get_decision
+        url = f"/api/v1/admin/settlements/{done[0]['id']}/not-sent"
+        r = admin.post(url)  # the operator thinks nothing went out; the guard's record says it did
+        assert r.status_code == 409 and r.json()["error"] == "settlement_not_refused" and ledger(stack, inv) == "settling"
+        state.update(execution_status="failed", tx_hash=None)  # the guard itself says it never went out
+        assert admin.post(url).status_code == 200 and ledger(stack, inv) == "unsettled"
+    finally:
+        market.rt.guard.transfer, market.rt.guard.get_decision = real_transfer, real_get
+        market.db.update("ledger", "invocation_id", inv, {"status": "settled"})  # keep later tests' settlements clean
+
+
 def test_no_answer_from_the_gateway_is_unknown_not_failed(stack):
     inv, market = bad_call()["invocation_id"], stack["app"].state.market
     real_refund, real_get = market.rt.refund, market.rt.guard.get_decision

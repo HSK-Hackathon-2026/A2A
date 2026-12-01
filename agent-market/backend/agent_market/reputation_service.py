@@ -336,7 +336,7 @@ class Reputation:
             return
         if done:
             self._set(rid, error=None, looks=0, **({"status": "revoked"} if revoking else {"status": "recorded", "uid": state}))
-        elif mined is not None:  # it has a receipt and the chain does not show its effect: it reverted
+        elif mined is False:  # it was reverted
             self._fail(a, f"거래가 실패했습니다: {tx}")
         elif int(a["looks"] or 0) + 1 >= PENDING_LOOKS:
             self._set(rid, status="revoke_stuck" if revoking else "stuck", looks=0,
@@ -356,14 +356,18 @@ class Reputation:
             if state == REVOKED_UID:
                 self._set(rid, status="revoked", error=None)
             elif state == ZERO_UID:
-                mined = await at.receipt_ok(a["tx_hash"]) if a["tx_hash"] else False
-                if mined is None and int(a["looks"] or 0) + 1 < PENDING_LOOKS:
-                    self._set(rid, looks=int(a["looks"] or 0) + 1)  # a write went out and may still land: keep looking
-                elif mined is None:
-                    self._set(rid, status="revoke_stuck", looks=0,
-                              error=f"기록 거래 {a['tx_hash']} 가 아직 처리되지 않았습니다. 처리되면 취소해야 하니 다시 확인하세요")
-                else:
+                # a uid on the row: the chain showed this record once (it may have been written by a transaction
+                # this row never knew), so a zero now is a node that is behind
+                mined = True if a["uid"] else await at.receipt_ok(a["tx_hash"]) if a["tx_hash"] else False
+                if mined is False:  # no write ever went out, or the one that did was reverted
                     self._set(rid, status="skipped", error="버린 리뷰입니다. 체인에 기록되지 않았습니다")
+                elif int(a["looks"] or 0) + 1 < PENDING_LOOKS:
+                    # a write is out and may still land (None), or it succeeded and the node that answered the
+                    # state question has not caught up (True): either way there may be a record to revoke
+                    self._set(rid, looks=int(a["looks"] or 0) + 1)
+                else:
+                    self._set(rid, status="revoke_stuck", looks=0,
+                              error=f"기록 거래 {a['tx_hash']} 의 결과가 체인 상태에 보이지 않습니다. 기록됐다면 취소해야 하니 다시 확인하세요")
             else:
                 out = await at.revoke(ref, on_sent=lambda h: self._set(rid, status="revoke_pending", revoke_tx=h, looks=0))
                 self._set(rid, status="revoked", error=None, **({"revoke_tx": out["tx_hash"]} if out["tx_hash"] else {}))

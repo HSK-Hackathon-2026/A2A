@@ -4,7 +4,8 @@ Defence in depth (demo-grade; production should use containers / gVisor / Firecr
   1. Static AST policy: only allow-listed stdlib imports, no eval/exec/open/__import__/getattr,
      no dunder attribute access, must define ``run(input) -> dict | str``.
   2. Fresh interpreter ``python -I -S -B`` (isolated, no site-packages, no bytecode writes),
-     empty env, temp working dir, restricted ``__builtins__`` and import hook.
+     empty env, temp working dir, restricted ``__builtins__`` and import hook, and an audit hook that
+     refuses files outside the standard library, writes, processes, native code and sockets.
   3. rlimits: CPU seconds, file size, open files, memory (where the OS supports it).
   4. macOS ``sandbox-exec`` profile denying network and file writes outside temp dirs.
   5. Wall-clock timeout and output size cap.
@@ -93,11 +94,77 @@ for _mod in (os, sys.modules.get("posix")):
     for _n in _GONE:
         if _mod is not None and hasattr(_mod, _n):
             setattr(_mod, _n, _blocked)
-try:
-    import _posixsubprocess
-    _posixsubprocess.fork_exec = _blocked
-except ImportError:
-    pass
+# Third line, and the one that does not go by names: an audit hook (PEP 578) is called by the interpreter at the
+# operation itself, however the code got hold of the function (the real builtins through enum.bltns, a function
+# kept in a closure, a module made afresh). It cannot be taken off again, and everything it needs sits in its own
+# default arguments, which the agent can neither reach nor rebind. It refuses: files outside the standard
+# library, every write, new processes, native code (ctypes), sockets and other interpreters.
+_STD = tuple({q for p in sys.path if p for q in (p, _real(p))})
+_NO_IMPORT = frozenset((
+    "ctypes", "_ctypes", "_ctypes_test", "cffi", "_cffi_backend", "subprocess", "_posixsubprocess", "socket",
+    "_socket", "socketserver", "ssl", "_ssl", "asyncio", "_asyncio", "multiprocessing", "_multiprocessing",
+    "_posixshmem", "mmap", "fcntl", "pty", "tty", "termios", "signal", "resource", "syslog", "sqlite3", "_sqlite3",
+    "dbm", "_dbm", "_gdbm", "shelve", "readline", "curses", "_curses", "_curses_panel", "shutil", "tempfile",
+    "glob", "webbrowser", "http", "ftplib", "smtplib", "imaplib", "poplib", "xmlrpc", "wsgiref", "pdb", "bdb",
+    "code", "codeop", "runpy", "site", "venv", "ensurepip", "pip", "zipapp", "pydoc", "tkinter", "_tkinter",
+    "idlelib", "turtle", "pwd", "grp", "gc", "_testcapi", "_testinternalcapi", "_testlimitedcapi", "_testbuffer",
+    "_testmultiphase", "_testsinglephase", "_testimportmultiple", "_testclinic", "_testexternalinspection",
+    "_remote_debugging", "_xxtestfuzz", "xxlimited", "xxsubtype", "_interpreters", "_interpchannels",
+    "_interpqueues", "interpreters", "_xxsubinterpreters", "_xxinterpchannels", "_winapi", "winreg", "msvcrt",
+    "_overlapped", "_wmi", "urllib.request", "concurrent.interpreters"))
+_NO_EVENT = (
+    "os.", "ctypes.", "socket.", "subprocess.", "shutil.", "tempfile.", "glob.", "mmap.", "fcntl.", "pty.",
+    "signal.", "syslog.", "resource.", "sqlite3.", "gc.", "urllib.", "http.", "ftplib.", "smtplib.", "imaplib.",
+    "poplib.", "telnetlib.", "nntplib.", "webbrowser.", "pdb.", "winreg.", "msvcrt.", "_winapi.", "ensurepip.",
+    "cpython.run_", "cpython.PyInterpreterState_New", "cpython.remote_debugger", "sys.addaudithook",
+    "sys.settrace", "sys.setprofile", "sys.remote_exec", "sys._current_frames", "sys._current_exceptions",
+    "builtins.breakpoint", "builtins.input", "_posixsubprocess.")
+# Compiled modules are native code: one of them (the C test helpers, a process starter) undoes everything here.
+# Only the ones the allowed library modules themselves are built on may be loaded from a file.
+_EXT_OK = frozenset((
+    "_bisect", "_blake2", "_bz2", "_codecs_cn", "_codecs_hk", "_codecs_iso2022", "_codecs_jp", "_codecs_kr",
+    "_codecs_tw", "_csv", "_decimal", "_elementtree", "_hashlib", "_heapq", "_hmac", "_json", "_lzma", "_zstd",
+    "_md5", "_sha1", "_sha2", "_sha3", "_multibytecodec", "_pickle", "_queue", "_random", "_statistics", "_struct",
+    "_uuid", "_zoneinfo", "array", "binascii", "cmath", "math", "pyexpat", "unicodedata", "zlib", "select",
+    "_datetime", "_contextvars", "_opcode", "_typing", "_locale", "_collections", "_functools", "_operator",
+    "itertools", "_sre", "_abc", "_string", "_stat", "time", "errno", "_weakref", "_codecs", "_suggestions"))
+def _audit(event, args, _type=type, _str=str, _int=int, _len=len, _std=_STD, _sep=os.sep, _noimp=_NO_IMPORT,
+           _noev=_NO_EVENT, _extok=_EXT_OK, _write=os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC,
+           _perm=PermissionError, _noimport=ImportError):
+    if _type(event) is not _str:
+        return
+    if event == "import":  # (name, file of an extension module or None, …)
+        name = args[0] if _len(args) else None
+        if _type(name) is not _str or name in _noimp:
+            raise _noimport("this module is not allowed in the agent sandbox")
+        for part in name.split("."):  # every part: a compiled module is found by the last part of the name it is given
+            if part in _noimp:
+                raise _noimport("this module is not allowed in the agent sandbox")
+        path = args[1] if _len(args) > 1 else None
+        if path is None:
+            return
+        if name.rpartition(".")[2] not in _extok:
+            raise _noimport("this compiled module is not allowed in the agent sandbox")
+    elif event == "open":  # (path, mode, flags): builtins.open, io.open, os.open, FileIO
+        mode, flags = (args[1] if _len(args) > 1 else None), (args[2] if _len(args) > 2 else None)
+        if _type(mode) is _str and ("w" in mode or "a" in mode or "x" in mode or "+" in mode):
+            raise _perm("not allowed in the agent sandbox")
+        if flags is not None and (_type(flags) is not _int or flags & _write):
+            raise _perm("not allowed in the agent sandbox")
+        path = args[0] if _len(args) else None
+    elif event == "os.listdir" or event == "os.scandir":  # the import system lists the library's directories
+        path = args[0] if _len(args) else None
+    elif event.startswith(_noev):
+        raise _perm("not allowed in the agent sandbox")
+    else:
+        return
+    if _type(path) is _str and ".." not in path and "site-packages" not in path and "dist-packages" not in path:
+        for root in _std:
+            if path == root or path.startswith(root + _sep):
+                return
+    raise _perm("not allowed in the agent sandbox")
+sys.addaudithook(_audit)
+del _audit
 real_import = builtins.__import__
 def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
     if level != 0 or (name not in ALLOWED and name.split(".")[0] not in {m for m in ALLOWED if "." not in m}):
@@ -136,6 +203,12 @@ BANNED_ATTRS = {
     "modules", "meta_path", "path_hooks", "open", "open_code", "FileIO", "fdopen", "system", "popen", "spawn",
     "fork", "environ", "getenv", "putenv", "attrgetter", "methodcaller", "f_globals", "f_builtins", "f_back",
     "f_locals", "gi_frame", "cr_frame", "ag_frame", "tb_frame", "tb_next", "func_globals", "co_consts",
+    # the banned calls again, as attributes: enum keeps the real builtins module as enum.bltns, and
+    # enum.bltns.exec(source, {}) runs with every builtin back, the real __import__ included
+    "bltns", "exec", "eval", "getattr", "setattr", "delattr", "vars", "globals", "locals", "breakpoint",
+    "addaudithook",
+    # string.Formatter().get_field("0.bltns", (enum,), {}) walks attributes named in a string
+    "Formatter", "get_field", "get_value",
 }
 
 
@@ -149,6 +222,9 @@ def sandbox_profile(workdir: str) -> str:
     Python runtime and the run's temporary directory. Uploaded code runs as the market's user: without this it
     could read the wallet keys the market keeps on disk."""
     deny = ["/Users", "/Volumes", "/private/var/root", "/home", os.path.realpath(str(Path(__file__).resolve().parents[2]))]
+    gateway = Path(__file__).resolve().parents[3] / "hsp-gateway-sandbox"  # its .secrets holds the relayer key
+    if gateway.is_dir():
+        deny.append(os.path.realpath(str(gateway)))
     if os.environ.get("DATA_DIR"):
         deny.append(os.path.realpath(os.environ["DATA_DIR"]))
     allow = {os.path.realpath(p) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix,

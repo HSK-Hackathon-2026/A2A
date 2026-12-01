@@ -198,3 +198,30 @@ def test_ceiling_applies_and_refunds_on_this_rail_are_left_to_the_operator(stack
     assert market.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (kept,))["status"] == "unsettled"
     assert admin.post(f"/api/v1/admin/rail/{kept}/funded").status_code == 409
     assert demo.get("/api/v1/admin/rail").status_code in (401, 403)
+
+
+def test_naming_a_wallet_in_an_unpaid_order_does_not_take_it_from_its_owner(stack):
+    rail, (key, wallet) = stack["app"].state.mcp_rail, new_wallet()
+    squatter, owner = {"id": "u_squatter", "username": "squatter"}, {"id": "u_owner", "username": "owner"}
+
+    def open_order(user, x, payer=wallet):
+        return asyncio.run(rail.create(user, STATE["echo"], {"x": x}, payer))
+
+    assert open_order(squatter, 1)[0] == 402  # an address is public: anyone can name it, and never pay
+    status, flow = open_order(owner, 2)
+    assert status == 402  # the owner is not locked out by that
+    assert pay(flow, key, wallet) == "settled"
+    assert asyncio.run(rail.redeem(owner, flow["invocation_id"]))[0] == 200
+    assert open_order(squatter, 3)[0] == 409  # it has paid for the owner's order: the wallet is the owner's now
+    assert open_order(owner, 4)[0] == 402
+    assert open_order(squatter, 5, new_wallet()[1])[0] == 409  # and an account stays with the wallet it named first
+
+
+def test_two_orders_sent_at_once_cannot_name_two_wallets(stack):
+    rail, racer = stack["app"].state.mcp_rail, {"id": "u_racer", "username": "racer"}
+
+    async def both():
+        return await asyncio.gather(rail.create(racer, STATE["echo"], {"x": 1}, new_wallet()[1]),
+                                    rail.create(racer, STATE["echo"], {"x": 2}, new_wallet()[1]))
+
+    assert sorted(status for status, _ in asyncio.run(both())) == [402, 409]  # the first to be read wins, at once

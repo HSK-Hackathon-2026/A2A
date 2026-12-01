@@ -49,6 +49,12 @@ CREATE TABLE IF NOT EXISTS mcp_payers (
   payer TEXT NOT NULL UNIQUE,
   created_at TEXT
 )"""
+CLAIMS_TABLE = """
+CREATE TABLE IF NOT EXISTS mcp_claims (
+  user_id TEXT PRIMARY KEY,
+  payer TEXT NOT NULL,
+  created_at TEXT
+)"""
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}")
 ORDERS_TABLE = """
@@ -86,6 +92,7 @@ class McpRail:
         self.confirmation, self.ttl_min = confirmation, ttl_min
         db.execute(ORDERS_TABLE)
         db.execute(PAYERS_TABLE)
+        db.execute(CLAIMS_TABLE)
 
     # ------------------------------------------------------------------ order
     async def create(self, user: dict[str, Any], agent_id: str, input_: Any, payer: Any) -> tuple[int, dict[str, Any]]:
@@ -99,11 +106,20 @@ class McpRail:
         if a.get("owner_user_id") == user["id"]:
             # the sale would be paid out from our treasury while its price sits on another chain
             return 403, {"error": "own_agent", "message": "자기 에이전트는 이 결제 경로로 살 수 없습니다"}
-        # one account, one paying wallet: reviews and credit count payers, and a wallet per order would be a crowd of one
-        bound = self.db.one("SELECT payer FROM mcp_payers WHERE user_id = ?", (user["id"],))
+        # one account, one paying wallet: reviews and credit count payers, and a wallet per order would be a crowd
+        # of one. The account stays with the wallet it names first (mcp_claims, written below before anything is
+        # awaited, so two orders sent at once cannot name two wallets). A wallet becomes an account's only when
+        # it has paid for one of that account's orders (redeem writes mcp_payers): an address is public, and
+        # naming someone else's in an unpaid order must not lock its owner out.
+        bound = (self.db.one("SELECT payer FROM mcp_claims WHERE user_id = ?", (user["id"],))
+                 or self.db.one("SELECT payer FROM mcp_payers WHERE user_id = ?", (user["id"],))
+                 or self.db.one("SELECT payer FROM mcp_orders WHERE user_id = ? ORDER BY created_at, rowid LIMIT 1",
+                                (user["id"],)))
         taken = self.db.one("SELECT user_id FROM mcp_payers WHERE lower(payer) = lower(?)", (payer,))
-        if (bound and not _same(bound["payer"], payer)) or (taken and taken["user_id"] != user["id"]):
+        if bound and not _same(bound["payer"], payer):
             return 409, {"error": "payer_mismatch", "message": "이 계정이 처음 쓴 결제 지갑으로만 주문할 수 있습니다"}
+        if taken and taken["user_id"] != user["id"]:
+            return 409, {"error": "payer_mismatch", "message": "다른 계정이 결제에 쓴 지갑입니다"}
         self.expire_stale()
         still_open = self.db.query(
             "SELECT o.flow_id FROM mcp_orders o JOIN invocations i ON i.id = o.invocation_id "
@@ -123,6 +139,8 @@ class McpRail:
         inv_id = new_id("inv")
         cart = cart_mandate(order_id=inv_id, payment_request_id=f"pr-{inv_id}", label=f"{a['name']} 1회 호출",
                             amount_usd=amount, token=self.token, cart_expiry=now() + timedelta(minutes=self.ttl_min))
+        self.db.execute("INSERT OR IGNORE INTO mcp_claims (user_id, payer, created_at) VALUES (?, ?, ?)",
+                        (user["id"], payer, iso_now()))
         client = self._client()
         try:
             created = await client.create_order(self.merchant, self.pay_to, cart)
@@ -138,8 +156,6 @@ class McpRail:
             "input": dumps(input_), "input_hash": "", "quote": dumps(q), "amount": amount,
             "payment_id": f"{RAIL}:{flow_id}", "flow_id": flow_id, "status": "payment_required",
             "user_id": user["id"], "created_at": iso_now()})
-        if not bound:
-            self.db.insert("mcp_payers", {"user_id": user["id"], "payer": payer, "created_at": iso_now()})
         self.db.insert("mcp_orders", {
             "flow_id": flow_id, "invocation_id": inv_id, "user_id": user["id"], "payer": payer, "amount_usd": amount,
             "pay_to": self.pay_to, "merchant": self.merchant, "network": self.token.network, "coin": self.token.coin,
@@ -238,6 +254,9 @@ class McpRail:
                              "flow_id": o["flow_id"], "hsp_status": answer.get("status")}
             tx = answer["payment"]["tx_signature"]
             self.db.update("mcp_orders", "flow_id", o["flow_id"], {"status": "paid", "tx_hash": tx, "updated_at": iso_now()})
+            # the wallet has paid for this account's order: it is this account's from now on (the first to pay keeps it)
+            self.db.execute("INSERT OR IGNORE INTO mcp_payers (user_id, payer, created_at) VALUES (?, ?, ?)",
+                            (o["user_id"], o["payer"].lower(), iso_now()))  # one spelling: the column is unique by text
             receipt = {"rail": RAIL, "flow_id": o["flow_id"], "tx_hash": tx, "chain_id": o["chain_id"],
                        "network": o["network"], "token": o["coin"], "amount": o["amount_usd"], "payer": o["payer"],
                        "pay_to": o["pay_to"], "status": answer.get("status")}
