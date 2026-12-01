@@ -35,6 +35,7 @@ from eth_utils import keccak, to_checksum_address
 from hsp_gateway.onchain import DEFAULT_RELAYER_KEY_FILE, load_relayer_key, relayer_key_file
 from hspkit.attestation import (
     EAS_ADDRESS,
+    REVIEW_NETWORKS,
     REVIEW_SCHEMA,
     SCHEMA_REGISTRY_ADDRESS,
     attest_calldata,
@@ -46,10 +47,7 @@ from hspkit.attestation import (
 
 ROOT = Path(__file__).resolve().parent.parent
 ARTIFACT = ROOT / "contracts" / "out" / "ReviewResolver.sol" / "ReviewResolver.json"
-NETWORKS: dict[str, dict[str, Any]] = {
-    "hashkey-testnet": {"chain_id": 133, "rpc": "https://testnet.hsk.xyz", "explorer": "https://testnet-explorer.hsk.xyz"},
-    "hashkey": {"chain_id": 177, "rpc": "https://mainnet.hsk.xyz", "explorer": "https://hsk.blockscout.com", "mainnet": True},
-}
+NETWORKS: dict[str, dict[str, Any]] = REVIEW_NETWORKS
 OK, BAD, WARN = "\033[32m✔\033[0m", "\033[31m✖\033[0m", "\033[33m!\033[0m"
 
 

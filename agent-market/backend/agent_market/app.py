@@ -16,6 +16,8 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from hspkit.attestation import REVIEW_NETWORKS
+from hspkit.attester import ReviewAttester
 from hspkit.canonical import fmt_amount, to_decimal
 from hspkit.db import Database
 from hspkit.guard_client import GuardError
@@ -152,6 +154,36 @@ class McpDispatch:
         await self.app(scope, receive, send)
 
 
+def review_attester() -> ReviewAttester | None:
+    """Reviews go on-chain only when the operator names a network and a key file:
+    ``REVIEW_ATTEST_NETWORK`` (hashkey-testnet | hashkey) and ``REVIEW_ATTESTER_KEY_FILE``. The deployment record
+    comes from ``contracts/deployments/<network>.json`` (or ``REVIEW_DEPLOYMENT_FILE``). Settlement transactions
+    on other chains are looked up through ``REVIEW_PAYMENT_RPCS`` ("11155111=https://…,…")."""
+    network, key_file = os.environ.get("REVIEW_ATTEST_NETWORK"), os.environ.get("REVIEW_ATTESTER_KEY_FILE")
+    if not network and not key_file:
+        return None
+    spec = REVIEW_NETWORKS.get(network or "")
+    if not spec or not key_file:
+        log.warning("리뷰 체인 기록 꺼짐: REVIEW_ATTEST_NETWORK(%s) 과 REVIEW_ATTESTER_KEY_FILE 을 함께 정해야 합니다",
+                    "|".join(REVIEW_NETWORKS))
+        return None
+    deployment = os.environ.get("REVIEW_DEPLOYMENT_FILE") or ROOT.parent / "contracts" / "deployments" / f"{network}.json"
+    rpcs: dict[int, str] = {}
+    for part in filter(None, (x.strip() for x in os.environ.get("REVIEW_PAYMENT_RPCS", "").split(","))):
+        chain_id, _, url = part.partition("=")
+        if chain_id.strip().isdigit() and url.strip().startswith("http"):
+            rpcs[int(chain_id)] = url.strip()
+        else:
+            log.warning("REVIEW_PAYMENT_RPCS 항목을 읽지 못했습니다(체인ID=URL 형식)")
+    attester = ReviewAttester.from_files(deployment, key_file, os.environ.get("REVIEW_ATTEST_RPC") or spec["rpc"],
+                                         payment_rpcs=rpcs, explorer=spec.get("explorer"))
+    if attester is None:
+        log.warning("리뷰 체인 기록 꺼짐: 배포 기록(%s) 또는 키 파일이 없거나 스키마 등록 전입니다", deployment)
+    else:
+        log.info("리뷰 체인 기록 켜짐: %s resolver %s", network, attester.resolver)
+    return attester
+
+
 def create_app(data_dir: str | Path | None = None, public_url: str | None = None,
                gateway_url: str | None = None) -> FastAPI:
     port = env_int("PORT", 4100)
@@ -168,7 +200,15 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     llm = LlmClient()
     market = Market(db, rt, llm, data / "media", public)
     # reviews of paid calls → credit tier → price ceiling per call and payout hold for user-registered providers
-    market.reputation = reputation = Reputation(db)
+    market.reputation = reputation = Reputation(db, attester=review_attester())
+    background: set[asyncio.Task] = set()
+
+    def attest_soon() -> None:
+        """Write new reviews on-chain without making the reviewer wait for a block."""
+        if reputation.attester is not None:
+            task = asyncio.create_task(reputation.attest_pending())
+            background.add(task)
+            task.add_done_callback(background.discard)
     auth = Auth(db)
     calls = CallJobs(market, rt, public)
 
@@ -231,6 +271,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
                 done = await market.sweep_unredeemed()
                 if done:
                     log.info("refunded %d unredeemed payments", len(done))
+                await reputation.attest_pending()  # retries, receipts that came late, reviews dropped since
             except Exception:  # noqa: BLE001
                 log.exception("housekeeping failed")
 
@@ -295,6 +336,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     app = FastAPI(title="Agent Market", version="1.0.0", lifespan=lifespan,
                   description="Pay-per-call AI agent marketplace on HSP (x402 / AP2 mandates).")
     app.state.market = market
+    app.state.reputation = reputation
     app.state.guard = guard
     app.state.auth = auth
     app.add_middleware(McpDispatch, mcp_app=mcp_app)
@@ -611,6 +653,8 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         order = await rt.paywalls[MERCHANT_KEY].refresh(inv["payment_id"]) if inv and inv.get("payment_id") else None
         status, out = reputation.submit(user, body.invocation_id, order=order, score=body.score, reason=body.reason,
                                         agent_output=body.agent_output, human=bool(ctx and ctx.human))
+        if status == 201:
+            attest_soon()
         return JSONResponse(out, status_code=status)
 
     @app.get("/api/v1/agents/{agent_id}/reviews")
@@ -628,6 +672,15 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     async def held_reviews(user: dict = Depends(admin)) -> list:
         return reputation.list(status="held")
 
+    @app.post("/api/v1/admin/reviews/{review_id}/attest")
+    async def attest_review(review_id: str, user: dict = Depends(admin)) -> dict:
+        """The operator retries the on-chain record of a review (after a failure or a skip) and sees where it is."""
+        if reputation.attester is None:
+            raise HTTPException(409, "리뷰 체인 기록이 꺼져 있습니다")
+        reputation.retry_attestation(review_id)
+        await reputation.attest_pending()
+        return {"review_id": review_id, "onchain": reputation.onchain_view(review_id, detail=True)}
+
     @app.post("/api/v1/admin/reviews/{review_id}/{action}")
     async def decide_review(review_id: str, action: str, user: dict = Depends(admin)) -> dict:
         """The operator records or drops a review that was held for a human look (suspected steering text), or
@@ -637,6 +690,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         out = reputation.decide(review_id, action == "accept")
         if out is None:
             raise HTTPException(404, "처리할 수 있는 리뷰가 아닙니다")
+        attest_soon()
         return out
 
     # ------------------------------------------------------------ chat (gemma4 user agent)

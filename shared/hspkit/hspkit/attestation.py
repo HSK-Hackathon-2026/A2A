@@ -26,8 +26,14 @@ REVIEW_SCHEMA = ("bytes32 paymentRef,bytes32 paymentTx,uint64 paymentChainId,add
 _REVIEW_TYPES = ["bytes32", "bytes32", "uint64", "address", "address", "uint64", "uint8", "bytes32"]
 _ATTEST = "attest((bytes32,(address,uint64,bool,bytes32,bytes,uint256)))"
 _REGISTER = "register(string,address,bool)"
+_REVOKE = "revoke((bytes32,(bytes32,uint256)))"
 ZERO32 = b"\x00" * 32
 _UINT64 = 2**64
+# where reviews can be written: EAS is predeployed on both
+REVIEW_NETWORKS: dict[str, dict[str, Any]] = {
+    "hashkey-testnet": {"chain_id": 133, "rpc": "https://testnet.hsk.xyz", "explorer": "https://testnet-explorer.hsk.xyz"},
+    "hashkey": {"chain_id": 177, "rpc": "https://mainnet.hsk.xyz", "explorer": "https://hsk.blockscout.com", "mainnet": True},
+}
 
 
 def selector(signature: str) -> bytes:
@@ -83,3 +89,9 @@ def attest_calldata(schema: str, recipient: str, data: bytes, *, revocable: bool
     """EAS.attest(AttestationRequest) for one review: no expiry, no reference, no value."""
     request = (bytes.fromhex(schema.removeprefix("0x")), (to_checksum_address(recipient), 0, revocable, ZERO32, data, 0))
     return "0x" + (selector(_ATTEST) + encode(["(bytes32,(address,uint64,bool,bytes32,bytes,uint256))"], [request])).hex()
+
+
+def revoke_calldata(schema: str, uid: str) -> str:
+    """EAS.revoke(RevocationRequest) for one review. Only the attester that wrote it can send this."""
+    request = (bytes.fromhex(schema.removeprefix("0x")), (bytes.fromhex(uid.removeprefix("0x")), 0))
+    return "0x" + (selector(_REVOKE) + encode(["(bytes32,(bytes32,uint256))"], [request])).hex()
