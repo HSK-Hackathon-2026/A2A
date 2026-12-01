@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import importlib.util
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -105,6 +106,103 @@ def test_the_next_payment_waits_for_the_signature_unless_the_chain_shows_it_spen
     rig.node.spend(rig.payer, rig.records()[-1]["nonce"])  # the token contract reports that number as used
     assert rig.run() == 0 and len(rig.fake.signatures) == 2
     assert [r.get("authorization_used") for r in rig.records()].count(True) == 1
+
+
+def test_a_payment_that_is_over_does_not_make_the_next_one_wait_for_finality(rig):
+    assert rig.run() == 0  # settled: the server said so, and this run checked what it said
+    rig.node.spend(rig.payer, rig.records()[-1]["nonce"], final=False)  # our node shows it spent; not final yet
+    assert rig.run() == 0 and len(rig.fake.signatures) == 2  # the agent buys again without waiting
+    first = next(r for r in rig.records() if r.get("authorization_used"))
+    assert first["authorization_seen"] == "latest" and first["outcome"] == "settled"
+
+
+def test_a_payment_whose_result_is_not_known_still_waits_for_an_answer_the_chain_keeps(rig):
+    assert rig.run() == 0
+    path = next((rig.tmp / "records").glob("*.json"))
+    record = json.loads(path.read_text(encoding="utf-8"))
+    for outcome in ("pending", "unknown", "failed"):
+        path.write_text(json.dumps({**record, "outcome": outcome}), encoding="utf-8")
+        rig.node.spend(rig.payer, record["nonce"], final=False)  # spent in a block that may still be taken back
+        with pytest.raises(SystemExit) as stop:
+            rig.run()
+        assert "아직" in str(stop.value) and len(rig.fake.signatures) == 1  # its signature still counts as out
+        assert not json.loads(path.read_text(encoding="utf-8")).get("authorization_used")
+
+
+def test_a_settled_order_that_is_being_signed_for_again_is_not_taken_as_over(rig):
+    assert rig.run() == 0
+    path = next((rig.tmp / "records").glob("*.json"))
+    record = json.loads(path.read_text(encoding="utf-8"))
+    # a later run wrote "about to sign" into this record and died: "settled" is the earlier run's word
+    path.write_text(json.dumps({**record, "signing_until": int(time.time()) + 3600}), encoding="utf-8")
+    rig.node.spend(rig.payer, record["nonce"], final=False)
+    with pytest.raises(SystemExit):
+        rig.run()
+    assert len(rig.fake.signatures) == 1
+
+
+def test_a_spent_seen_before_finality_stops_counting_when_the_payment_is_no_longer_over(rig):
+    assert rig.run() == 0
+    path = next((rig.tmp / "records").glob("*.json"))
+    nonce = json.loads(path.read_text(encoding="utf-8"))["nonce"]
+    rig.node.spend(rig.payer, nonce, final=False)
+    assert rig.run() == 0 and len(rig.fake.signatures) == 2  # the first is over: no wait
+    first = json.loads(path.read_text(encoding="utf-8"))
+    assert first["authorization_seen"] == "latest"
+    second = next(p for p in (rig.tmp / "records").glob("*.json") if p != path)
+    rig.node.spend(rig.payer, json.loads(second.read_text(encoding="utf-8"))["nonce"])  # the second one is final
+    # the block is taken back and a status query now says the first payment failed: its signature is out again
+    rig.node.unspend(rig.payer, nonce)
+    path.write_text(json.dumps({**first, "outcome": "failed"}), encoding="utf-8")
+    with pytest.raises(SystemExit) as stop:
+        rig.run()
+    assert "아직" in str(stop.value) and len(rig.fake.signatures) == 2
+    assert "authorization_used" not in json.loads(path.read_text(encoding="utf-8"))  # the provisional mark is gone
+
+
+def test_a_block_taken_back_puts_the_signature_out_again_even_if_the_record_still_says_settled(rig):
+    assert rig.run() == 0
+    path = next((rig.tmp / "records").glob("*.json"))
+    nonce = json.loads(path.read_text(encoding="utf-8"))["nonce"]
+    rig.node.spend(rig.payer, nonce, final=False)
+    assert rig.run() == 0
+    second = next(p for p in (rig.tmp / "records").glob("*.json") if p != path)
+    rig.node.spend(rig.payer, json.loads(second.read_text(encoding="utf-8"))["nonce"])
+    rig.node.unspend(rig.payer, nonce)  # the node no longer shows the first number as used
+    with pytest.raises(SystemExit):
+        rig.run()
+    assert len(rig.fake.signatures) == 2 and "authorization_used" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_once_the_chain_will_not_take_it_back_the_mark_no_longer_depends_on_the_outcome(rig):
+    assert rig.run() == 0
+    path = next((rig.tmp / "records").glob("*.json"))
+    nonce = json.loads(path.read_text(encoding="utf-8"))["nonce"]
+    rig.node.spend(rig.payer, nonce, final=False)
+    assert rig.run() == 0
+    second = next(p for p in (rig.tmp / "records").glob("*.json") if p != path)
+    rig.node.spend(rig.payer, json.loads(second.read_text(encoding="utf-8"))["nonce"])
+    rig.node.spend(rig.payer, nonce)  # now final
+    assert rig.run(daily_usd="0.50") == 0  # asked again on this run: the first record's mark becomes final
+    assert json.loads(path.read_text(encoding="utf-8"))["authorization_seen"] == "finalized"
+
+
+def test_a_payment_not_credited_to_our_team_is_not_taken_as_over(rig):
+    assert rig.run() == 0
+    path = next((rig.tmp / "records").glob("*.json"))
+    record = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**record, "attribution_verified": False}), encoding="utf-8")
+    rig.node.spend(rig.payer, record["nonce"], final=False)
+    with pytest.raises(SystemExit):
+        rig.run()
+    assert len(rig.fake.signatures) == 1
+
+
+def test_the_servers_word_alone_does_not_end_the_wait(rig):
+    assert rig.run() == 0  # settled, says the server; the chain has not shown the signature spent
+    with pytest.raises(SystemExit):
+        rig.run()
+    assert len(rig.fake.signatures) == 1
 
 
 def test_the_daily_limit_counts_what_the_wallet_already_signed_for(rig):

@@ -210,10 +210,26 @@ def note_signing(flow_id: str, payer: str, deadline: int, meta: dict[str, Any] |
     write_record(path, record)
 
 
+def _over(r: dict[str, Any]) -> bool:
+    """Is this record's payment over, as far as this machine knows? The server reported it settled under our team
+    name, and the run that signed came to an orderly end (a run that died after signing leaves signing_until)."""
+    return r.get("outcome") == "settled" and r.get("attribution_verified") is True and not r.get("signing_until")
+
+
+def _spent(r: dict[str, Any]) -> bool:
+    """May this record's signature be left out of the wait? Yes when the chain showed its number spent in a block
+    it will not take back. A number seen spent only in the newest blocks counts just as long as the payment is
+    over: if the record's outcome changes, or the run signs again, that view is no longer enough."""
+    if r.get("authorization_used") is not True:
+        return False
+    return r.get("authorization_seen") != "latest" or _over(r)
+
+
 def live_signature(payer: str) -> int | None:
     """Latest deadline of a signature this payer may still have out, over every recorded flow. A new order does
     not make an older signature harmless: both could be submitted. A payment the server reports as settled is
-    not an exception: that is the server's word, and only the deadline passing is something we can be sure of."""
+    not an exception on the server's word alone: a record stops counting only when the chain was asked and showed
+    the signature's number spent (refresh_spent), or when its deadline has passed."""
     latest = 0
     for path in sorted(RECORDS.glob("*.json")) if RECORDS.exists() else []:
         try:
@@ -225,7 +241,7 @@ def live_signature(payer: str) -> int | None:
             sys.exit(f"{BAD} 결제 기록을 읽을 수 없습니다: {path} ({e}). 내용을 확인하고 옮긴 뒤 다시 실행하세요")
         if (r.get("payer") or "").lower() not in ("", payer.lower()):  # a record without a payer counts for everyone
             continue
-        if r.get("authorization_used") is True:  # the chain shows its number spent: it cannot be used again
+        if _spent(r):  # the chain shows its number spent: it cannot be used again
             continue
         latest = max(latest, _deadline(r.get("signed_until")), _deadline(r.get("signing_until")))
     return latest or None
@@ -238,22 +254,42 @@ def chain_view(rpc_url: str) -> ChainView:
 async def refresh_spent(view: ChainView, payer: str, chain_id: int) -> int:
     """Ask the chain about this wallet's signatures that may still be out. One whose number (EIP-3009 nonce) the
     token contract reports as used can never move money again, so it need not be waited for. Returns how many
-    were found spent. No answer changes nothing."""
+    were newly found spent. No answer changes nothing."""
     found = 0
     if await view.chain_id() != chain_id:  # another chain's node would answer about another token
         return 0
     for path in sorted(RECORDS.glob("*.json")) if RECORDS.exists() else []:
         r = read_record(path)
-        if (r.get("payer") or "").lower() != payer.lower() or r.get("authorization_used") is True:
+        provisional = r.get("authorization_used") is True and r.get("authorization_seen") == "latest"
+        if (r.get("payer") or "").lower() != payer.lower() or (r.get("authorization_used") is True and not provisional):
             continue
         if not (r.get("nonce") and r.get("token") and r.get("chain_id") == chain_id and r.get("protocol") == "eip3009"):
             continue
         if max(_deadline(r.get("signed_until")), _deadline(r.get("signing_until"))) + 120 <= time.time():
             continue
-        # "finalized": this answer takes a safeguard away, so it has to be one the chain will not take back
-        if await view.authorization_used(r["token"], payer, r["nonce"], "finalized") is True:
-            write_record(path, {**r, "authorization_used": True, "authorization_checked_at": now().isoformat()})
+        # "finalized": this answer takes a safeguard away, so it has to be one the chain will not take back.
+        # A payment that is over is the one exception (_over). If a reorganisation undid it, the signature could
+        # pay once more for that same order, which the wallet agreed to and got its result for. A new signature
+        # beside it pays for something else, and both count against the daily limit. So for that record the
+        # node's newest view is enough, and a buyer does not wait a quarter of an hour between two purchases.
+        # That view stays provisional: it is asked for again on every run until the chain will not take it back,
+        # it is dropped when the chain does take it back, and it stops counting the moment the record no longer
+        # says the payment is over (_spent). A payment whose result is not known waits for the final answer.
+        final = await view.authorization_used(r["token"], payer, r["nonce"], "finalized")
+        if final is True:
+            write_record(path, {**r, "authorization_used": True, "authorization_checked_at": now().isoformat(),
+                                "authorization_seen": "finalized"})
+            found += not provisional
+            continue
+        newest = await view.authorization_used(r["token"], payer, r["nonce"], "latest") if _over(r) else False
+        if newest is True and not provisional:
+            write_record(path, {**r, "authorization_used": True, "authorization_checked_at": now().isoformat(),
+                                "authorization_seen": "latest"})
             found += 1
+        elif provisional and newest is False:
+            # the chain no longer shows it spent, or the payment is no longer over: the signature is out again
+            write_record(path, {k: v for k, v in r.items() if k not in ("authorization_used", "authorization_seen",
+                                                                        "authorization_checked_at")})
     return found
 
 
@@ -406,8 +442,8 @@ async def pay(a: argparse.Namespace, client: HspMcpClient, token: Any, wallet: d
     if alive and alive + 120 > time.time():
         # before an order is created: a new order would not make the older signature harmless
         sys.exit(f"{BAD} 이 지갑으로 앞서 만든 서명이 아직 {int(alive + 120 - time.time())}초 유효합니다. "
-                 f"이중 결제를 막기 위해 그 뒤에 다시 실행하세요. 앞 결제가 끝났더라도 서명 수명이 다할 때까지 "
-                 f"기다립니다 (기록: {RECORDS})")
+                 f"이중 결제를 막기 위해 그 뒤에 다시 실행하세요. 끝난 결제는 내 노드가 그 서명이 쓰인 것을 보여 주는 "
+                 f"대로 풀리고, 결과를 모르는 결제는 최종 확정되거나 서명 수명이 다할 때까지 기다립니다 (기록: {RECORDS})")
 
     if a.url.rstrip("/") == MCP_QA_URL.rstrip("/"):
         (pinned,) = check_tools(await client.list_tools(), HSP_QA_TOOL_PINS)
