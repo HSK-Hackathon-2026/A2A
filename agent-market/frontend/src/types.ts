@@ -200,6 +200,7 @@ export type ReviewStatus = "recorded" | "held" | "dropped";
 export type ReviewSource = "human" | "agent" | "seed";
 export type OnchainStatus =
   | "none"
+  | "unsigned"
   | "waiting"
   | "pending"
   | "recorded"

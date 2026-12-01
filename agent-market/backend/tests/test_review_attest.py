@@ -219,6 +219,29 @@ def test_a_held_review_waits_for_the_operator_before_it_goes_on_chain(stack):
     STATE["second"] = held
 
 
+def test_only_the_buyer_signs_and_a_signature_that_went_stale_is_asked_for_again(stack):
+    fake, demo, provider = STATE["fake"], STATE["demo"], STATE["provider"]
+    rid = paid_review(score=4, signed=False)["id"]
+    good = {"signature": GOOD_SIG}
+    assert provider.post(f"/api/v1/me/reviews/{rid}/ticket").status_code == 404  # someone else's review
+    assert demo.post(f"/api/v1/me/reviews/{rid}/signature", json=good).status_code == 409  # nothing to sign yet
+    tickets = len(fake.tickets)
+    assert demo.post(f"/api/v1/me/reviews/{rid}/ticket").status_code == 200 and len(fake.tickets) == tickets + 1
+    assert provider.post(f"/api/v1/me/reviews/{rid}/signature", json=good).status_code == 404
+    bad = demo.post(f"/api/v1/me/reviews/{rid}/signature", json={"signature": "0x" + "22" * 65})  # not the paying wallet's
+    assert bad.status_code == 422 and row(stack, rid)["status"] == "unsigned" and row(stack, rid)["buyer_sig"] is None
+    sent = len(fake.attested)
+    fake.stale = True  # by the time it is carried, the wallet's turn in EAS has moved on
+    assert demo.post(f"/api/v1/me/reviews/{rid}/signature", json=good).status_code == 200
+    out = settle(rid, {"unsigned"})
+    assert len(fake.attested) == sent and row(stack, rid)["buyer_sig"] is None and "다시 서명" in out["error"]
+    fake.stale = False
+    sign(rid)  # a new ticket, a new signature
+    assert settle(rid, {"recorded"})["status"] == "recorded" and len(fake.attested) == sent + 1
+    again = demo.post(f"/api/v1/me/reviews/{rid}/ticket")
+    assert again.status_code == 409 and again.json()["error"] == "already_out"
+
+
 def test_a_refusal_is_retried_a_few_times_then_left_for_the_operator(stack):
     fake = STATE["fake"]
     fake.fail = "eth_estimateGas: insufficient funds"

@@ -39,16 +39,17 @@ export function ReviewSourceBadge({ source }: { source: string }) {
 
 const ONCHAIN: Record<OnchainStatus, { label: string; tone: Tone }> = {
   recorded: { label: "체인 기록됨", tone: "success" },
+  unsigned: { label: "구매자 서명 대기", tone: "neutral" },
   waiting: { label: "기록 대기", tone: "info" },
   pending: { label: "기록 대기", tone: "info" },
   none: { label: "체인 기록 없음", tone: "neutral" },
   skipped: { label: "체인 기록 없음", tone: "neutral" },
-  revoked: { label: "체인에서 취소됨", tone: "warning" },
-  revoke_pending: { label: "취소 대기", tone: "warning" },
+  revoked: { label: "체인에서 무효 처리됨", tone: "warning" },
+  revoke_pending: { label: "무효 처리 대기", tone: "warning" },
   failed: { label: "기록 실패", tone: "danger" },
   revoke_failed: { label: "기록 실패", tone: "danger" },
   stuck: { label: "기록 확인 필요", tone: "warning" },
-  revoke_stuck: { label: "취소 확인 필요", tone: "warning" },
+  revoke_stuck: { label: "무효 처리 확인 필요", tone: "warning" },
 };
 
 /** Where a review stands on-chain. Nothing when on-chain recording is off (`onchain: null`). */

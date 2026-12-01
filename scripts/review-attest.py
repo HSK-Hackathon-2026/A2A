@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Deploy the ReviewResolver, register the review schema in EAS, and write reviews as attestations.
+"""Deploy the ReviewResolver and register the review schema in EAS.
 
     (cd contracts && forge build)                       # once: compile the contract
     .venv/bin/python scripts/review-attest.py plan      # read-only: deployer, balance, gas estimate
     .venv/bin/python scripts/review-attest.py deploy    # two transactions: deploy, then register the schema
-    .venv/bin/python scripts/review-attest.py attest --ref inv_… --seller 0x… --payer 0x… --amount 1.00 --score 5 --reason "…"
-    .venv/bin/python scripts/review-attest.py show --seller 0x…
+    .venv/bin/python scripts/review-attest.py show --seller 0x… [--ref inv_…]
+
+Reviews themselves are not written from here: a review is the buyer's, signed by the paying wallet
+(scripts/a2a-buy.py review), vouched for and carried to the chain by the market.
 
 The signing key is the gateway relayer's (the testnet gas wallet in hsp-gateway-sandbox/.secrets) unless
 --key-file names another one; with --key-file the HSK_RELAYER_KEY environment variable is ignored. The signer
-deploys the resolver and is its attester. --owner names the address that may manage attesters: on testnet it
-defaults to the signer, on mainnet it must be a different address, and the relayer key is not accepted there.
+deploys the resolver and is its gate: the key the market vouches for payments with, and voids reviews with.
+--owner names the address that may manage gates: on testnet it defaults to the signer, on mainnet it must be a
+different address, and the relayer key is not accepted there.
 
 Commands that send a transaction show what they send and ask for the network name to be typed back; without a
 terminal they refuse. Mainnet needs --allow-mainnet. Results are kept in contracts/deployments/<network>.json,
@@ -38,12 +41,11 @@ from hspkit.attestation import (
     REVIEW_NETWORKS,
     REVIEW_SCHEMA,
     SCHEMA_REGISTRY_ADDRESS,
-    attest_calldata,
     payment_ref,
     register_calldata,
-    review_data,
     schema_uid,
 )
+from hspkit.attester import RESOLVER_VERSION
 
 ROOT = Path(__file__).resolve().parent.parent
 ARTIFACT = ROOT / "contracts" / "out" / "ReviewResolver.sol" / "ReviewResolver.json"
@@ -157,16 +159,18 @@ def signing_key(key_file: str | None, mainnet: bool) -> str:
     return load_relayer_key(create=False)
 
 
-def verify_deployment(chain: Chain, resolver: str, owner: str) -> str:
+def verify_deployment(chain: Chain, resolver: str, owner: str, gate: str) -> str:
     """Read the deployed contract back: it must be the one we meant to deploy."""
     (schema,) = chain.call(resolver, "SCHEMA()", [], [], ["string"])
     (eas,) = chain.call(resolver, "eas()", [], [], ["address"])
     (got_owner,) = chain.call(resolver, "owner()", [], [], ["address"])
     (uid,) = chain.call(resolver, "schemaUid()", [], [], ["bytes32"])
+    (is_gate,) = chain.call(resolver, "isGate(address)", ["address"], [to_checksum_address(gate)], ["bool"])
+    (version,) = chain.call(resolver, "version()", [], [], ["string"])
     expected = schema_uid(REVIEW_SCHEMA, resolver)
-    if (schema != REVIEW_SCHEMA or to_checksum_address(eas) != to_checksum_address(EAS_ADDRESS)
+    if (schema != REVIEW_SCHEMA or not is_gate or version != RESOLVER_VERSION or to_checksum_address(eas) != to_checksum_address(EAS_ADDRESS)
             or to_checksum_address(got_owner) != to_checksum_address(owner) or "0x" + uid.hex() != expected):
-        sys.exit(f"{BAD} 배포된 컨트랙트가 기대와 다릅니다 (schema/eas/owner/schemaUid). 이 주소를 쓰지 마세요: {resolver}")
+        sys.exit(f"{BAD} 배포된 컨트랙트가 기대와 다릅니다 (schema/eas/owner/gate/version/schemaUid). 이 주소를 쓰지 마세요: {resolver}")
     return expected
 
 
@@ -177,7 +181,7 @@ def write_record(path: Path, record: dict[str, Any]) -> None:
 
 def finish_deployment(chain: Chain, path: Path, record: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
     resolver = to_checksum_address(receipt["contractAddress"])
-    record.update({"resolver": resolver, "schema_uid": verify_deployment(chain, resolver, record["owner"])})
+    record.update({"resolver": resolver, "schema_uid": verify_deployment(chain, resolver, record["owner"], record["gate"])})
     write_record(path, record)
     print(f"{OK} ReviewResolver {resolver}")
     return record
@@ -198,22 +202,16 @@ def resume_deployment(chain: Chain, path: Path, record: dict[str, Any]) -> dict[
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("command", choices=["plan", "deploy", "attest", "show"])
+    ap.add_argument("command", choices=["plan", "deploy", "show"])
     ap.add_argument("--network", default="hashkey-testnet", choices=sorted(NETWORKS))
     ap.add_argument("--allow-mainnet", action="store_true")
     ap.add_argument("--key-file", help="JSON key file like the gateway relayer's (default: that file)")
-    ap.add_argument("--owner", help="address that will manage attesters (default on testnet: the signer)")
-    ap.add_argument("--ref", help="payment reference: the market's invocation id (lower case)")
-    ap.add_argument("--payment-tx", help="settlement transaction of the payment (0x…)")
-    ap.add_argument("--payment-chain", type=int, help="chain id that transaction is on, e.g. 11155111")
-    ap.add_argument("--seller")
-    ap.add_argument("--payer")
-    ap.add_argument("--amount", help="price paid, USD")
-    ap.add_argument("--score", type=int)
-    ap.add_argument("--reason", default="")
+    ap.add_argument("--owner", help="address that will manage gates (default on testnet: the signer)")
+    ap.add_argument("--ref", help="show: payment reference, the market's invocation id (lower case)")
+    ap.add_argument("--seller", help="show: a seller's payout address")
     a = ap.parse_args()
     chain = Chain(a.network)
-    if chain.spec.get("mainnet") and not a.allow_mainnet and a.command in ("deploy", "attest"):
+    if chain.spec.get("mainnet") and not a.allow_mainnet and a.command == "deploy":
         sys.exit(f"{BAD} 메인넷은 --allow-mainnet 을 붙여야 합니다. 실제 HSK 가 가스로 나갑니다")
 
     if a.command == "show":
@@ -226,7 +224,7 @@ def main() -> int:
             print(f"  판매자 {seller}: 리뷰 {count}개, 평균 {avg / 100:.2f}")
         if a.ref:
             (uid,) = chain.call(d["resolver"], "reviewOf(bytes32)", ["bytes32"], [payment_ref(a.ref)], ["bytes32"])
-            print(f"  결제 {a.ref}: 보증서 0x{uid.hex()}")
+            print(f"  결제 {a.ref}: 보증서 0x{uid.hex()}" + ("  (무효 처리됨)" if int.from_bytes(uid, "big") == 1 else ""))
         return 0
 
     mainnet = bool(chain.spec.get("mainnet"))
@@ -234,7 +232,7 @@ def main() -> int:
     me = Account.from_key(key).address
     owner = to_checksum_address(a.owner) if a.owner else me
     if mainnet and a.command in ("plan", "deploy") and owner == me:
-        sys.exit(f"{BAD} 메인넷에서는 --owner 로 서명 키와 다른 주소를 지정하세요 (소유자 키와 기록자 키를 분리)")
+        sys.exit(f"{BAD} 메인넷에서는 --owner 로 서명 키와 다른 주소를 지정하세요 (소유자 키와 보증 키를 분리)")
     balance = int(chain.rpc("eth_getBalance", [me, "latest"]), 16)
     print(f"{chain.name} (chain {chain.spec['chain_id']})  서명 주소 {me}  잔액 {balance / 1e18:.6f} HSK")
 
@@ -257,8 +255,8 @@ def main() -> int:
             if not confirm(chain, "컨트랙트 배포 거래를"):
                 return 1
             pending = {"network": chain.name, "chain_id": chain.spec["chain_id"], "resolver": None, "schema_uid": None,
-                       "schema": REVIEW_SCHEMA, "eas": EAS_ADDRESS, "owner": owner, "attester": me,
-                       "deploy_tx": None, "register_tx": None}
+                       "schema": REVIEW_SCHEMA, "eas": EAS_ADDRESS, "owner": owner, "gate": me,
+                       "resolver_version": RESOLVER_VERSION, "deploy_tx": None, "register_tx": None}
 
             def sent(tx_hash: str) -> None:  # written before the wait: a run that dies here can be picked up again
                 pending["deploy_tx"] = tx_hash
@@ -280,24 +278,6 @@ def main() -> int:
         write_record(path, record)
         print(f"{OK} 스키마 {uid}\n  기록 {path}\n  {chain.spec['explorer']}/address/{resolver}")
         return 0
-
-    d = load_deployment(chain)  # attest
-    if not (a.ref and a.payment_tx and a.payment_chain and a.seller and a.payer and a.amount and a.score):
-        sys.exit("--ref --payment-tx --payment-chain --seller --payer --amount --score 가 필요합니다")
-    try:
-        data = review_data(ref=a.ref, payment_tx=a.payment_tx, payment_chain_id=a.payment_chain, seller=a.seller,
-                           payer=a.payer, amount_usd=a.amount, score=a.score, reason=a.reason)
-    except ValueError as e:
-        sys.exit(f"{BAD} {e}")
-    calldata = attest_calldata(d["schema_uid"], a.seller, data)
-    print(f"  리뷰: 결제 {a.ref} (tx {a.payment_tx}, chain {a.payment_chain}) · 판매자 {a.seller} · 지불자 {a.payer} "
-          f"· {a.amount} USD · {a.score}점")
-    if not confirm(chain, "리뷰 보증서 거래를"):
-        return 1
-    receipt = chain.send(key, EAS_ADDRESS, calldata)
-    (uid,) = chain.call(d["resolver"], "reviewOf(bytes32)", ["bytes32"], [payment_ref(a.ref)], ["bytes32"])
-    print(f"{OK} 보증서 0x{uid.hex()}\n  {chain.spec['explorer']}/tx/{receipt['transactionHash']}")
-    return 0
 
 
 if __name__ == "__main__":
