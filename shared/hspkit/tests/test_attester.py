@@ -32,15 +32,20 @@ class FakeNode:
         self.sent: list[str] = []
         self.calls: list[tuple[str, str]] = []   # (url, method)
         self.mine, self.status, self.refuse = True, "0x1", None
+        self.send_error: str | None = None   # the node answers eth_sendRawTransaction with this error
+        self.drop_reply: set[str] = set()    # methods whose reply never arrives (the request is still handled)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         url, method, params = str(request.url).rstrip("/"), body["method"], body["params"]
         self.calls.append((url, method))
         try:
-            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": getattr(self, method)(*params)})
+            result = getattr(self, method)(*params)
         except RuntimeError as e:
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "error": {"message": str(e)}})
+        if method in self.drop_reply:
+            raise httpx.ReadTimeout("no reply", request=request)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
 
     def eth_call(self, call, _block):
         assert call["to"] == RESOLVER and bytes.fromhex(call["data"][2:10]) == selector("reviewOf(bytes32)")
@@ -59,6 +64,8 @@ class FakeNode:
         return hex(len(self.sent))
 
     def eth_sendRawTransaction(self, raw):
+        if self.send_error:
+            raise RuntimeError(self.send_error)
         assert Account.recover_transaction(raw) == ME
         _nonce, _price, _gas, to, _value, data, *_sig = rlp.decode(bytes.fromhex(raw[2:]))
         assert "0x" + to.hex() == EAS_ADDRESS
@@ -120,6 +127,7 @@ def test_the_key_is_read_only_when_something_is_signed(node):
     at = attester(node, key=key)
     asyncio.run(at.review_uid("inv_1"))
     asyncio.run(at.payment_settled(PAY_TX, 133, PAYER))
+    asyncio.run(at.receipt_ok(PAY_TX))
     assert reads == []
     asyncio.run(at.attest(**review()))
     asyncio.run(at.attest(**review()))  # second time nothing is sent, so the key stays unread
@@ -173,23 +181,80 @@ def test_revoke_closes_the_payment_for_good(node):
     assert len(node.sent) == 2
 
 
-def test_payment_must_be_a_successful_transfer_from_the_payer_on_its_chain(node):
+def test_payment_must_be_a_successful_transfer_of_the_token_from_the_payer_on_its_chain(node):
     at = attester(node, payment_rpcs={11155111: OTHER})
     settled = lambda *a: asyncio.run(at.payment_settled(*a))  # noqa: E731
-    assert settled(PAY_TX, 1, PAYER) == (False, "체인 1 의 RPC 가 없어 결제 거래를 확인하지 못했습니다")
-    ok, why = settled(PAY_TX, 133, PAYER)
-    assert not ok and "없습니다" in why  # a hash from a simulated chain: the real chain has never seen it
-    log = {"topics": [TRANSFER_TOPIC, topic(PAYER), topic(TREASURY)], "data": "0x" + encode(["uint256"], [50_000]).hex()}
+    usdc = "0x" + "e5" * 20
+    assert settled(PAY_TX, 1, PAYER) == (False, "체인 1 의 RPC 가 없어 결제 거래를 확인하지 못했습니다", False)
+    ok, why, later = settled(PAY_TX, 133, PAYER)
+    assert not ok and "없습니다" in why and later  # not there (yet): a simulated hash, or a node that is behind
+    log = {"address": usdc, "topics": [TRANSFER_TOPIC, topic(PAYER), topic(TREASURY)],
+           "data": "0x" + encode(["uint256"], [50_000]).hex()}
     node.receipts[PAY_TX] = {"status": "0x0", "logs": [log]}
-    assert settled(PAY_TX, 133, PAYER)[1] == "결제 거래가 실패한 거래입니다"
+    assert settled(PAY_TX, 133, PAYER)[1:] == ("결제 거래가 실패한 거래입니다", False)
     node.receipts[PAY_TX] = {"status": "0x1", "logs": [{**log, "topics": [TRANSFER_TOPIC, topic(SELLER), topic(TREASURY)]}]}
-    assert settled(PAY_TX, 133, PAYER)[1] == "결제 거래에 지불자가 보낸 송금 기록이 없습니다"  # someone else's payment
+    assert not settled(PAY_TX, 133, PAYER)[0]  # someone else's payment
     node.receipts[PAY_TX] = {"status": "0x1", "logs": [log]}
-    assert settled(PAY_TX, 133, PAYER.upper().replace("0X", "0x")) == (True, "")
-    assert settled(PAY_TX, 133, PAYER, TREASURY) == (True, "") and not settled(PAY_TX, 133, PAYER, SELLER)[0]
+    assert settled(PAY_TX, 133, PAYER.upper().replace("0X", "0x")) == (True, "", False)
+    assert settled(PAY_TX, 133, PAYER, TREASURY)[0] and not settled(PAY_TX, 133, PAYER, SELLER)[0]
+    assert settled(PAY_TX, 133, PAYER, TREASURY, usdc.upper().replace("0X", "0x"))[0]
+    assert not settled(PAY_TX, 133, PAYER, TREASURY, "0x" + "77" * 20)[0]  # a Transfer event from some other contract
+    node.receipts[PAY_TX] = {"status": "0x1", "logs": [{**log, "data": "0x" + encode(["uint256"], [0]).hex()}]}
+    assert not settled(PAY_TX, 133, PAYER, TREASURY, usdc)[0]  # a transfer of nothing is not a payment
+    node.receipts[PAY_TX] = {"status": "0x1", "logs": [log]}
     node.calls.clear()
-    assert settled(PAY_TX, 11155111, PAYER) == (True, "")  # looked up on the chain the payment is said to be on
+    assert settled(PAY_TX, 11155111, PAYER)[0]  # looked up on the chain the payment is said to be on
     assert node.calls == [(OTHER, "eth_getTransactionReceipt")]
+
+
+def test_the_hash_is_handed_over_before_the_node_gets_the_transaction(node):
+    at, seen = attester(node), []
+
+    def on_sent(tx_hash: str) -> None:
+        seen.append((tx_hash, len(node.sent)))  # nothing has been sent yet when this runs
+
+    out = asyncio.run(at.attest(**review(), on_sent=on_sent))
+    assert seen == [(out["tx_hash"], 0)] and node.sent == [out["tx_hash"]]
+    asyncio.run(at.attest(**review(), on_sent=on_sent))  # already recorded: nothing is sent, nothing is announced
+    assert len(seen) == 1
+
+
+def test_a_reply_lost_after_sending_is_pending_not_a_failure(node):
+    for method in ("eth_sendRawTransaction", "eth_getTransactionReceipt"):
+        node.drop_reply, seen = {method}, []
+        ref = f"inv_{method[4:8].lower()}"
+        with pytest.raises(AttestPending) as e:
+            asyncio.run(attester(node).attest(**review(ref), on_sent=seen.append))
+        assert seen == [e.value.tx_hash] and node.sent[-1] == e.value.tx_hash  # the node has it; we know its hash
+        node.drop_reply = set()
+        again = asyncio.run(attester(node).attest(**review(ref)))  # looked up first: it is there, nothing is sent
+        assert again["tx_hash"] == "" and again["uid"] == node.reviews[payment_ref(ref)]
+    sent = len(node.sent)
+    node.drop_reply = {"eth_estimateGas"}  # before sending, a lost reply is an ordinary failure: nothing is out
+    with pytest.raises(AttestError) as e:
+        asyncio.run(attester(node).attest(**review("inv_before")))
+    assert not isinstance(e.value, AttestPending) and len(node.sent) == sent
+
+
+def test_the_nodes_own_refusal_is_a_failure_but_already_known_is_not(node):
+    node.send_error = "replacement transaction underpriced"
+    with pytest.raises(AttestError) as e:
+        asyncio.run(attester(node).attest(**review()))
+    assert e.value.rejected and not isinstance(e.value, AttestPending) and node.sent == []
+    node.send_error = "already known"  # the node says it has this transaction
+    with pytest.raises(AttestPending):
+        asyncio.run(attester(node).attest(**review()))
+
+
+def test_a_revoke_whose_reply_is_lost_is_pending_too(node):
+    at, seen = attester(node), []
+    asyncio.run(at.attest(**review()))
+    node.drop_reply = {"eth_sendRawTransaction"}
+    with pytest.raises(AttestPending):
+        asyncio.run(at.revoke("inv_1", on_sent=seen.append))
+    node.drop_reply = set()
+    assert seen == [node.sent[-1]] and asyncio.run(at.review_state("inv_1")) == REVOKED_UID
+    assert asyncio.run(at.revoke("inv_1")) == {"tx_hash": ""} and len(node.sent) == 2
 
 
 def test_from_files_is_off_until_the_schema_is_registered(tmp_path, node):

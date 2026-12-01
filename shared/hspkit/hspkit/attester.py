@@ -30,15 +30,20 @@ TRANSFER_TOPIC = "0x" + keccak(text="Transfer(address,address,uint256)").hex()
 
 
 class AttestError(Exception):
-    pass
+    """``rejected`` is True when the node itself answered with an error: it did not take what was asked."""
+
+    def __init__(self, message: str, rejected: bool = False):
+        super().__init__(message)
+        self.rejected = rejected
 
 
 class AttestPending(AttestError):
-    """The node took the transaction but no receipt came in time. It may still be mined: do not send it again
-    before looking at ``tx_hash``."""
+    """A transaction was handed to the node (or may have been) and its outcome is not known: no receipt in time,
+    or the connection failed after sending. It may still be mined: never send it again before looking at
+    ``tx_hash``."""
 
-    def __init__(self, tx_hash: str):
-        super().__init__(f"영수증을 받지 못했습니다(처리 중일 수 있음): {tx_hash}")
+    def __init__(self, tx_hash: str, why: str = "영수증을 받지 못했습니다"):
+        super().__init__(f"{why}(처리 중일 수 있음): {tx_hash}")
         self.tx_hash = tx_hash
 
 
@@ -78,7 +83,7 @@ class ReviewAttester:
         except (httpx.HTTPError, ValueError) as e:
             raise AttestError(f"{method}: {e!r}") from e
         if r.get("error"):
-            raise AttestError(f"{method}: {r['error'].get('message')}")
+            raise AttestError(f"{method}: {r['error'].get('message')}", rejected=True)
         return r.get("result")
 
     def _client(self) -> httpx.AsyncClient:
@@ -107,29 +112,36 @@ class ReviewAttester:
             receipt = await self._rpc(http, "eth_getTransactionReceipt", [tx_hash])
         return None if not receipt else int(receipt["status"], 16) == 1
 
-    async def payment_settled(self, payment_tx: str, payment_chain_id: int, payer: str,
-                              pay_to: str | None = None) -> tuple[bool, str]:
-        """Is ``payment_tx`` a successful transaction on that chain in which a token moved out of ``payer`` (and,
-        when given, into ``pay_to``)? ``(False, why)`` when it is not, or when it cannot be looked up."""
+    async def payment_settled(self, payment_tx: str, payment_chain_id: int, payer: str, pay_to: str | None = None,
+                              token: str | None = None) -> tuple[bool, str, bool]:
+        """Is ``payment_tx`` a successful transaction on that chain in which the payment token moved out of
+        ``payer`` (and, when given, into ``pay_to``)? ``(ok, why, later)``: ``later`` is True when the chain simply
+        has not shown the transaction yet, so asking again may give another answer."""
         url = self.payment_rpcs.get(int(payment_chain_id))
         if not url:
-            return False, f"체인 {payment_chain_id} 의 RPC 가 없어 결제 거래를 확인하지 못했습니다"
+            return False, f"체인 {payment_chain_id} 의 RPC 가 없어 결제 거래를 확인하지 못했습니다", False
         async with self._client() as http:
             receipt = await self._rpc(http, "eth_getTransactionReceipt", [payment_tx], url)
         if not receipt:
-            return False, f"체인 {payment_chain_id} 에 그 결제 거래가 없습니다"
+            return False, f"체인 {payment_chain_id} 에 그 결제 거래가 없습니다", True
         if int(receipt["status"], 16) != 1:
-            return False, "결제 거래가 실패한 거래입니다"
-        want_from, want_to = payer.lower(), (pay_to or "").lower()
+            return False, "결제 거래가 실패한 거래입니다", False
+        want_from, want_to, want_token = payer.lower(), (pay_to or "").lower(), (token or "").lower()
         for log in receipt.get("logs") or []:
             topics = log.get("topics") or []
             if (len(topics) == 3 and topics[0].lower() == TRANSFER_TOPIC and _topic_address(topics[1]) == want_from
-                    and (not want_to or _topic_address(topics[2]) == want_to)):
-                return True, ""
-        return False, "결제 거래에 지불자가 보낸 송금 기록이 없습니다"
+                    and (not want_to or _topic_address(topics[2]) == want_to)
+                    and (not want_token or str(log.get("address") or "").lower() == want_token)
+                    and int(log.get("data") or "0x0", 16) > 0):
+                return True, "", False
+        return False, "결제 거래에 지불자가 결제 토큰을 보낸 기록이 없습니다", False
 
-    async def _send(self, http: httpx.AsyncClient, calldata: str) -> str:
-        """Sign and send one call to EAS and wait for it. Returns the transaction hash once it succeeded."""
+    async def _send(self, http: httpx.AsyncClient, calldata: str, on_sent: Callable[[str], Any] | None = None) -> str:
+        """Sign and send one call to EAS and wait for it. Returns the transaction hash once it succeeded.
+
+        ``on_sent(tx_hash)`` runs after signing and before the node is given the transaction, so the caller can
+        write the hash down first. From that moment every failure that is not the node's own refusal is
+        ``AttestPending``: a lost reply does not mean the transaction is not on its way."""
         key = self._key()
         sender = Account.from_key(key).address
         call = {"from": sender, "to": EAS_ADDRESS, "data": calldata}
@@ -137,12 +149,23 @@ class ReviewAttester:
         tx = {"chainId": self.chain_id, "to": EAS_ADDRESS, "data": calldata, "value": 0, "gas": gas * 12 // 10,
               "gasPrice": int(await self._rpc(http, "eth_gasPrice", []), 16),
               "nonce": int(await self._rpc(http, "eth_getTransactionCount", [sender, "pending"]), 16)}
-        raw = "0x" + bytes(Account.sign_transaction(tx, key).raw_transaction).hex()
+        signed = Account.sign_transaction(tx, key)
         del key
-        tx_hash = await self._rpc(http, "eth_sendRawTransaction", [raw])
+        raw, tx_hash = "0x" + bytes(signed.raw_transaction).hex(), "0x" + bytes(signed.hash).hex()
+        if on_sent is not None:
+            on_sent(tx_hash)
+        try:
+            await self._rpc(http, "eth_sendRawTransaction", [raw])
+        except AttestError as e:
+            if e.rejected and "known" not in str(e).lower():  # "already known" means the node does have it
+                raise
+            raise AttestPending(tx_hash, "보낸 뒤 응답을 받지 못했습니다") from e
         waited = 0.0
         while True:
-            receipt = await self._rpc(http, "eth_getTransactionReceipt", [tx_hash])
+            try:
+                receipt = await self._rpc(http, "eth_getTransactionReceipt", [tx_hash])
+            except AttestError as e:
+                raise AttestPending(tx_hash, "영수증을 조회하지 못했습니다") from e
             if receipt:
                 break
             if waited >= self._receipt_wait:
@@ -154,7 +177,8 @@ class ReviewAttester:
         return tx_hash
 
     async def attest(self, *, ref: str, payment_tx: str, payment_chain_id: int, seller: str, payer: str,
-                     amount_usd: str, score: int, reason: str) -> dict[str, str]:
+                     amount_usd: str, score: int, reason: str,
+                     on_sent: Callable[[str], Any] | None = None) -> dict[str, str]:
         """Write one review. Returns ``{"uid", "tx_hash"}``; if the payment already has a review on-chain, that
         one is returned and nothing is sent."""
         calldata = attest_calldata(self.schema_uid, seller, review_data(
@@ -166,13 +190,16 @@ class ReviewAttester:
                 raise AttestError("이 결제의 리뷰는 체인에서 취소됐고 다시 쓸 수 없습니다")
             if existing != ZERO_UID:
                 return {"uid": existing, "tx_hash": ""}
-            tx_hash = await self._send(http, calldata)
-            uid = await self._review_of(http, ref)
+            tx_hash = await self._send(http, calldata, on_sent)
+            try:
+                uid = await self._review_of(http, ref)
+            except AttestError as e:  # mined; only the read-back failed
+                raise AttestPending(tx_hash, "기록을 다시 읽지 못했습니다") from e
             if uid in (ZERO_UID, REVOKED_UID):
                 raise AttestError(f"거래는 처리됐지만 리졸버에 리뷰가 없습니다: {tx_hash}")
             return {"uid": uid, "tx_hash": tx_hash}
 
-    async def revoke(self, ref: str) -> dict[str, str]:
+    async def revoke(self, ref: str, on_sent: Callable[[str], Any] | None = None) -> dict[str, str]:
         """Revoke the review of one payment (the operator withdrew it). Returns ``{"tx_hash"}``; if it is already
         revoked nothing is sent. The payment stays closed to further reviews."""
         async with self._lock, self._client() as http:
@@ -181,7 +208,11 @@ class ReviewAttester:
                 return {"tx_hash": ""}
             if existing == ZERO_UID:
                 raise AttestError("체인에 이 결제의 리뷰가 없습니다")
-            tx_hash = await self._send(http, revoke_calldata(self.schema_uid, existing))
-            if await self._review_of(http, ref) != REVOKED_UID:
+            tx_hash = await self._send(http, revoke_calldata(self.schema_uid, existing), on_sent)
+            try:
+                state = await self._review_of(http, ref)
+            except AttestError as e:
+                raise AttestPending(tx_hash, "기록을 다시 읽지 못했습니다") from e
+            if state != REVOKED_UID:
                 raise AttestError(f"거래는 처리됐지만 리뷰가 취소되지 않았습니다: {tx_hash}")
             return {"tx_hash": tx_hash}

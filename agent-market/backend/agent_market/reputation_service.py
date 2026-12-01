@@ -56,8 +56,10 @@ CREATE TABLE IF NOT EXISTS reviews (
 
 
 # one row per review that has a settlement transaction to point at.
-#   waiting → recorded | pending (sent, no receipt yet) | failed (retried a few times) | skipped (not attestable)
-#   recorded → revoked | revoke_pending | revoke_failed   when the operator drops the review afterwards
+#   waiting → pending (a transaction is out; its hash is written before it is sent) → recorded
+#           → failed (refused a few times) | skipped (nothing on-chain to point at) | stuck (sent, never seen)
+#   recorded → revoke_pending → revoked | revoke_failed | revoke_stuck   when the operator drops the review
+# failed, skipped and the stuck ones wait for the operator (retry_attestation).
 ATTESTATIONS_TABLE = """
 CREATE TABLE IF NOT EXISTS review_attestations (
   review_id TEXT PRIMARY KEY,
@@ -65,18 +67,24 @@ CREATE TABLE IF NOT EXISTS review_attestations (
   payment_tx TEXT,
   payment_chain_id INTEGER,
   pay_to TEXT,
+  token TEXT,
   status TEXT NOT NULL,
   uid TEXT,
   tx_hash TEXT,
+  revoke_tx TEXT,
   error TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
+  looks INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT
 )"""
-ATTEST_ATTEMPTS = 3
+ATTEST_ATTEMPTS = 3  # refusals before a row waits for the operator
+PENDING_LOOKS = 20  # sweeps a sent transaction is looked for (about ten minutes) before it counts as stuck
 # what the operator decided about a badly reviewed payment that is kept back from the seller.
 #   release: the seller is paid after all (status done)
 #   refund:  the buyer gets the money back. sending → done | approval (a person must approve the transfer) |
-#            blocked (policy refused: nothing was sent) | unknown (no answer: look before sending again)
+#            unconfirmed (sent, not yet in a block) | blocked (refused: nothing was sent) |
+#            unknown (no answer: look before sending again)
+# While a refund is anything but blocked, the payment is kept from the seller whatever happens to the review.
 DISPUTES_TABLE = """
 CREATE TABLE IF NOT EXISTS disputes (
   invocation_id TEXT PRIMARY KEY,
@@ -136,7 +144,10 @@ class Reputation:
         c = self.credit(provider_id)
         if c is None:
             return {"provider_id": provider_id, "tier": "PLATFORM", "exempt": True}
+        seeded = bool(self.db.one("SELECT 1 FROM reviews WHERE provider_id = ? AND source = 'seed' AND status = 'recorded'",
+                                  (provider_id,)))
         return {"provider_id": provider_id, "tier": c.tier, "exempt": False, "max_price_usd": c.terms.max_price_usd,
+                "seeded": seeded,  # the tier rests (partly) on demo history, not on purchases
                 "hold_hours": c.terms.hold_hours, "counted": c.counted, "distinct_payers": c.distinct_payers,
                 "average": c.average, "excluded": c.excluded}
 
@@ -162,8 +173,8 @@ class Reputation:
         base = self.attester.explorer
         return {"status": a["status"], "network": self.attester.network, "uid": a["uid"], "tx_hash": a["tx_hash"],
                 "tx_url": f"{base}/tx/{a['tx_hash']}" if base and a["tx_hash"] else None,
-                "payment_tx": a["payment_tx"], "payment_chain_id": a["payment_chain_id"],
-                **({"error": a["error"], "attempts": a["attempts"]} if detail else {})}
+                "revoke_tx": a["revoke_tx"], "payment_tx": a["payment_tx"], "payment_chain_id": a["payment_chain_id"],
+                **({"error": a["error"], "attempts": a["attempts"], "looks": a["looks"]} if detail else {})}
 
     def list(self, *, agent_id: str | None = None, status: str = "recorded", limit: int = 50) -> list[dict[str, Any]]:
         sql, args = "SELECT * FROM reviews WHERE status = ?", [status]
@@ -232,8 +243,8 @@ class Reputation:
             return
         self.db.insert("review_attestations", {
             "review_id": review["id"], "invocation_id": review["invocation_id"], "payment_tx": order["tx_hash"],
-            "payment_chain_id": token.chain_id, "pay_to": order.get("pay_to"), "status": "waiting", "attempts": 0,
-            "updated_at": iso_now()})
+            "payment_chain_id": token.chain_id, "pay_to": order.get("pay_to"), "token": token.contract,
+            "status": "waiting", "attempts": 0, "looks": 0, "updated_at": iso_now()})
 
     def decide(self, review_id: str, accept: bool) -> dict[str, Any] | None:
         """The operator releases or drops a held review, or withdraws a recorded one (a review that turned out to
@@ -245,88 +256,132 @@ class Reputation:
         return self.view({**r, "status": "recorded" if accept else "dropped"})
 
     # ------------------------------------------------------------------ on-chain record
+    _SWEEP = ("SELECT a.*, r.status AS review_status, r.provider_id, r.payer, r.amount, r.score, r.reason "
+              "FROM review_attestations a JOIN reviews r ON r.id = a.review_id WHERE "
+              "((a.status = 'waiting' AND r.status = 'recorded') OR a.status IN ('pending', 'revoke_pending') "
+              "OR (r.status = 'dropped' AND a.status IN ('recorded', 'failed', 'stuck')))")
+
     def retry_attestation(self, review_id: str) -> bool:
-        """The operator asks for another try at a record that failed or was skipped."""
+        """The operator asks for another try at a record that failed, was skipped or got stuck."""
         a = self.db.one("SELECT status FROM review_attestations WHERE review_id = ?", (review_id,))
-        back = {"failed": "waiting", "skipped": "waiting", "revoke_failed": "recorded"}.get(a["status"]) if a else None
+        back = {"failed": "waiting", "skipped": "waiting", "stuck": "waiting", "revoke_failed": "recorded",
+                "revoke_stuck": "recorded"}.get(a["status"]) if a else None
         if back is None:
             return False
-        self.db.update("review_attestations", "review_id", review_id,
-                       {"status": back, "attempts": 0, "error": None, "updated_at": iso_now()})
+        self._set(review_id, status=back, attempts=0, looks=0, error=None)
         return True
 
     def _set(self, review_id: str, **fields: Any) -> None:
         self.db.update("review_attestations", "review_id", review_id, {**fields, "updated_at": iso_now()})
 
-    async def attest_pending(self, limit: int = 20) -> int:
+    async def attest_pending(self, limit: int = 20, only: str | None = None) -> int:
         """Bring the chain in line with the market's reviews: write recorded ones, revoke dropped ones, and look
-        again at transactions that had no receipt. Returns how many rows changed. Never raises for one review."""
+        again at transactions that are out. ``only`` names one review. Returns how many rows changed. Never
+        raises for one review."""
         if self.attester is None:
             return 0
         changed = 0
         async with self._attesting:  # one sweep at a time: a row is never worked on twice at once
-            rows = self.db.query(
-                "SELECT a.*, r.status AS review_status, r.provider_id, r.payer, r.amount, r.score, r.reason "
-                "FROM review_attestations a JOIN reviews r ON r.id = a.review_id WHERE "
-                "(a.status = 'waiting' AND r.status = 'recorded') OR a.status IN ('pending', 'revoke_pending') "
-                "OR (a.status = 'recorded' AND r.status = 'dropped') ORDER BY a.updated_at LIMIT ?", (limit,))
-            for a in rows:
+            sql, args = self._SWEEP, []
+            if only:
+                sql, args = sql + " AND a.review_id = ?", [only]
+            ids = [r["review_id"] for r in self.db.query(sql + " ORDER BY a.updated_at LIMIT ?", [*args, limit])]
+            for rid in ids:
+                # read again right before working on it: the operator may have dropped or accepted it meanwhile
+                a = self.db.one(self._SWEEP + " AND a.review_id = ?", (rid,))
+                if not a:
+                    continue
                 before = a["status"]
                 try:
                     await self._attest_one(a)
-                except AttestPending as e:  # sent, not seen yet: never send again before looking at it
-                    self._set(a["review_id"], tx_hash=e.tx_hash, error=str(e),
-                              status="revoke_pending" if before in ("recorded", "revoke_pending") else "pending")
+                except AttestPending as e:  # out, not seen yet: the hash is already written down
+                    self._set(rid, error=str(e), status="revoke_pending" if self._revoking(a) else "pending",
+                              **{"revoke_tx" if self._revoking(a) else "tx_hash": e.tx_hash})
                 except (AttestError, ValueError) as e:
                     self._fail(a, str(e))
                 except Exception as e:  # noqa: BLE001  (a bad row must not stop the others)
-                    log.exception("review attestation failed: %s", a["review_id"])
+                    log.exception("review attestation failed: %s", rid)
                     self._fail(a, repr(e))
-                after = self.db.one("SELECT status FROM review_attestations WHERE review_id = ?", (a["review_id"],))
+                after = self.db.one("SELECT status FROM review_attestations WHERE review_id = ?", (rid,))
                 changed += bool(after and after["status"] != before)
         return changed
 
+    @staticmethod
+    def _revoking(a: dict[str, Any]) -> bool:
+        return a["status"] == "revoke_pending" or a["review_status"] == "dropped"
+
     def _fail(self, a: dict[str, Any], error: str) -> None:
-        revoking = a["status"] in ("recorded", "revoke_pending")
-        attempts = int(a["attempts"] or 0) + 1
-        if attempts < ATTEST_ATTEMPTS:  # stays where it was and is tried again on the next sweep
-            self._set(a["review_id"], attempts=attempts, error=error,
-                      status="recorded" if revoking else "waiting")
+        """Nothing is out for this row (refused before sending, or by the node). Try again a few times."""
+        revoking, attempts = self._revoking(a), int(a["attempts"] or 0) + 1
+        again = attempts < ATTEST_ATTEMPTS
+        self._set(a["review_id"], attempts=attempts, error=error, looks=0,
+                  status=("recorded" if again else "revoke_failed") if revoking else ("waiting" if again else "failed"))
+
+    async def _look(self, a: dict[str, Any]) -> None:
+        """A transaction is out for this row. Ask the chain; send nothing. An error while asking changes nothing:
+        the transaction may still be on its way."""
+        at, rid, revoking = self.attester, a["review_id"], a["status"] == "revoke_pending"
+        assert at is not None
+        tx = a["revoke_tx"] if revoking else a["tx_hash"]
+        try:
+            state = await at.review_state(a["invocation_id"])
+            done = state == REVOKED_UID if revoking else state not in (ZERO_UID, REVOKED_UID)
+            mined = None if done or not tx else await at.receipt_ok(tx)
+        except AttestError as e:
+            self._set(rid, error=str(e))
+            return
+        if done:
+            self._set(rid, error=None, looks=0, **({"status": "revoked"} if revoking else {"status": "recorded", "uid": state}))
+        elif mined is not None:  # it has a receipt and the chain does not show its effect: it reverted
+            self._fail(a, f"거래가 실패했습니다: {tx}")
+        elif int(a["looks"] or 0) + 1 >= PENDING_LOOKS:
+            self._set(rid, status="revoke_stuck" if revoking else "stuck", looks=0,
+                      error=f"보낸 거래가 처리되지 않았습니다: {tx}. 확인한 뒤 다시 시도하세요")
         else:
-            self._set(a["review_id"], attempts=attempts, error=error,
-                      status="revoke_failed" if revoking else "failed")
+            self._set(rid, looks=int(a["looks"] or 0) + 1)
 
     async def _attest_one(self, a: dict[str, Any]) -> None:
         at, rid, ref = self.attester, a["review_id"], a["invocation_id"]
         assert at is not None
         if a["status"] in ("pending", "revoke_pending"):
-            state = await at.review_state(ref)
-            done = state == REVOKED_UID if a["status"] == "revoke_pending" else state not in (ZERO_UID, REVOKED_UID)
-            if done:
-                self._set(rid, error=None, **({"status": "revoked"} if a["status"] == "revoke_pending"
-                                              else {"status": "recorded", "uid": state}))
-            elif await at.receipt_ok(a["tx_hash"]) is False:
-                raise AttestError(f"거래가 실패했습니다: {a['tx_hash']}")
-            return  # no receipt yet: keep waiting, send nothing
+            await self._look(a)
+            return
         if a["review_status"] == "dropped":
-            out = await at.revoke(ref)
-            self._set(rid, status="revoked", error=None, **({"tx_hash": out["tx_hash"]} if out["tx_hash"] else {}))
+            # whatever this row says, the chain decides whether there is something to revoke
+            state = await at.review_state(ref)
+            if state == REVOKED_UID:
+                self._set(rid, status="revoked", error=None)
+            elif state == ZERO_UID:
+                self._set(rid, status="skipped", error="버린 리뷰입니다. 체인에 기록된 적이 없습니다")
+            else:
+                out = await at.revoke(ref, on_sent=lambda h: self._set(rid, status="revoke_pending", revoke_tx=h, looks=0))
+                self._set(rid, status="revoked", error=None, **({"revoke_tx": out["tx_hash"]} if out["tx_hash"] else {}))
             return
         provider = self._provider(a["provider_id"])
         if not provider:
             self._set(rid, status="skipped", error="판매자 기록이 없습니다")
             return
-        ok, why = await at.payment_settled(a["payment_tx"], int(a["payment_chain_id"]), a["payer"], a["pay_to"])
+        ok, why, later = await at.payment_settled(a["payment_tx"], int(a["payment_chain_id"]), a["payer"],
+                                                  a["pay_to"], a["token"])
         if not ok:  # not a failure of ours: this payment has nothing on-chain to point at
-            self._set(rid, status="skipped", error=why)
+            if later and int(a["attempts"] or 0) + 1 < ATTEST_ATTEMPTS:  # the node may just be behind
+                self._set(rid, attempts=int(a["attempts"] or 0) + 1, error=why)
+            else:
+                self._set(rid, status="skipped", error=why)
             return
         out = await at.attest(ref=ref, payment_tx=a["payment_tx"], payment_chain_id=int(a["payment_chain_id"]),
                               seller=provider["payout_address"], payer=a["payer"], amount_usd=a["amount"],
-                              score=int(a["score"]), reason=a["reason"])
+                              score=int(a["score"]), reason=a["reason"],
+                              on_sent=lambda h: self._set(rid, status="pending", tx_hash=h, looks=0))
         self._set(rid, status="recorded", uid=out["uid"], error=None,
                   **({"tx_hash": out["tx_hash"]} if out["tx_hash"] else {}))
 
     # ------------------------------------------------------------------ payout hold
+    def _refunding(self) -> set[str]:
+        """Payments whose money is, or may be, on its way back to the buyer."""
+        return {d["invocation_id"] for d in self.db.query(
+            "SELECT invocation_id FROM disputes WHERE decision = 'refund' AND status != 'blocked'")}
+
     def _plan(self, provider_id: str, entries: list[dict[str, Any]]):
         credit = self.credit(provider_id)
         if credit is None:
@@ -337,13 +392,20 @@ class Reputation:
         # A dispute the operator settled for the seller no longer keeps its payment back; the review still counts.
         released = {d["invocation_id"] for d in self.db.query("SELECT invocation_id FROM disputes WHERE decision = 'release'")}
         reviews = [r for r in self._reviews(provider_id, held=True) if r.payment_ref not in released]
+        # a refund that is out keeps its payment back even if the review behind it was dropped since
+        reviews += [Review(ref, "", "0", 1, self.clock()) for ref in self._refunding()]
         return payout_plan(earnings, credit, reviews, self.clock(), dispute_score=DISPUTE_SCORE)
 
     def payable(self, provider_id: str, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Of a provider's unsettled ledger entries, those that may be paid out now."""
         plan = self._plan(provider_id, entries)
         if plan is None:
-            return entries
+            # the platform's own providers have no hold, but a badly reviewed payment waits for the operator
+            # like anyone's, and one that is being refunded is never paid out
+            kept = self._refunding() | {
+                e["invocation_id"] for e in entries
+                if self.bad_review(e["invocation_id"]) and (self.dispute(e["invocation_id"]) or {}).get("decision") != "release"}
+            return [e for e in entries if e["invocation_id"] not in kept]
         ok = {e.payment_ref for e in plan.releasable}
         return [e for e in entries if e["invocation_id"] in ok]
 
@@ -369,15 +431,15 @@ class Reputation:
                            "AND score <= ?", (invocation_id, DISPUTE_SCORE))
 
     def open_disputes(self) -> list[dict[str, Any]]:
-        """Payments kept back by a bad review that the operator has not settled yet: refund the buyer or pay the seller."""
+        """Payments the operator has to settle: kept back by a bad review, or with a refund that is not finished."""
         rows = self.db.query(
             "SELECT l.invocation_id, l.provider_id, l.agent_id, l.gross, l.net, l.created_at AS paid_at, "
             "r.id AS review_id, r.score, r.reason, r.status AS review_status, r.created_at AS reviewed_at, "
             "d.decision, d.status AS dispute_status, d.error, d.decision_id "
-            "FROM ledger l JOIN reviews r ON r.invocation_id = l.invocation_id "
-            "LEFT JOIN disputes d ON d.invocation_id = l.invocation_id "
-            "WHERE l.status = 'unsettled' AND r.status IN ('recorded', 'held') AND r.score <= ? "
-            "AND (d.decision IS NULL OR d.decision != 'release') ORDER BY r.created_at", (DISPUTE_SCORE,))
+            "FROM ledger l LEFT JOIN reviews r ON r.invocation_id = l.invocation_id AND r.status IN ('recorded', 'held') "
+            "AND r.score <= ? LEFT JOIN disputes d ON d.invocation_id = l.invocation_id "
+            "WHERE l.status = 'unsettled' AND ((r.id IS NOT NULL AND (d.decision IS NULL OR d.decision != 'release')) "
+            "OR (d.decision = 'refund' AND d.status != 'blocked')) ORDER BY l.created_at", (DISPUTE_SCORE,))
         return [{**r, "refund_usd": r["gross"]} for r in rows]
 
     def note_dispute(self, invocation_id: str, decision: str, status: str, *, by: str | None = None,
@@ -385,13 +447,16 @@ class Reputation:
         """Write the operator's decision, or how its refund went. The first write for a payment creates the row."""
         values = {"decision": decision, "status": status, "updated_at": iso_now(), **fields}
         if self.dispute(invocation_id):
+            if by:  # a new decision by a person, not the follow-up of an earlier one
+                values.update(decided_by=by, decided_at=iso_now())
             self.db.update("disputes", "invocation_id", invocation_id, values)
         else:
             self.db.insert("disputes", {"invocation_id": invocation_id, "decided_by": by, "decided_at": iso_now(), **values})
         return self.dispute(invocation_id)  # type: ignore[return-value]
 
     def release_dispute(self, invocation_id: str, by: str) -> tuple[int, dict[str, Any]]:
-        """The operator finds for the seller: the payment follows the normal hold again."""
+        """The operator finds for the seller: the payment follows the normal hold again. Call it through
+        ``Market.release_disputed``, which holds the lock refunds and settlements run under."""
         entry = self.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (invocation_id,))
         if not entry or not self.bad_review(invocation_id):
             return 404, {"error": "no_dispute", "message": "나쁜 리뷰로 보류된 결제가 아닙니다"}

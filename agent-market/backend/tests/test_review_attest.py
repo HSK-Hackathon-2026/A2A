@@ -1,10 +1,11 @@
 """Reviews are written to the chain after they are recorded in the market, through a fake attester.
 
 The market's own review never waits for the chain. Only a review whose payment is found on-chain is written;
-a withdrawn review is revoked; a transaction without a receipt is looked at again, never sent twice.
+a withdrawn review is revoked; a transaction that is out is looked for, never sent a second time.
 """
 import json
 
+from agent_market.reputation_service import ATTEST_ATTEMPTS, PENDING_LOOKS
 from conftest import login
 from hspkit.attester import REVOKED_UID, ZERO_UID, AttestError, AttestPending
 
@@ -16,41 +17,65 @@ class FakeAttester:
     network, explorer = "hashkey-testnet", "https://explorer.test"
 
     def __init__(self):
-        self.state: dict[str, str] = {}   # invocation id → uid | REVOKED_UID
-        self.attested: list[dict] = []
-        self.settled, self.fail, self.pending = (True, ""), None, False
+        self.state: dict[str, str] = {}   # invocation id → uid | REVOKED_UID, as the resolver would hold it
+        self.attested: list[dict] = []    # every attest transaction that went out
+        self.revoked: list[str] = []      # every revoke transaction that went out
+        self.checked: list[tuple] = []    # every payment looked up
+        self.settled = (True, "", False)
+        self.fail: str | None = None      # refused before anything is sent
+        self.lose = False                 # the transaction goes out, the reply does not come back
+        self.mine = True                  # whether a transaction that went out takes effect
         self.receipt: bool | None = None
+        self.down = False                 # the node cannot be asked
 
-    async def payment_settled(self, tx, chain_id, payer, pay_to=None):
+    async def payment_settled(self, tx, chain_id, payer, pay_to=None, token=None):
+        self.checked.append((tx, chain_id, payer, pay_to, token))
         return self.settled
 
-    async def attest(self, **kw):
-        if self.fail:
-            raise AttestError(self.fail)
-        if self.pending:
-            raise AttestPending("0x" + "9a" * 32)
-        if kw["ref"] not in self.state:
-            self.attested.append(kw)
-            self.state[kw["ref"]] = "0x" + f"{len(self.attested):064x}"
-            return {"uid": self.state[kw["ref"]], "tx_hash": "0x" + "7e" * 32}
-        return {"uid": self.state[kw["ref"]], "tx_hash": ""}
+    def _out(self, tx: str, on_sent, effect) -> None:
+        if on_sent:
+            on_sent(tx)  # the hash is handed over before the node has the transaction
+        if self.mine:
+            effect()
+        if self.lose or not self.mine:
+            raise AttestPending(tx)
 
-    async def revoke(self, ref):
+    async def attest(self, *, on_sent=None, **kw):
         if self.fail:
             raise AttestError(self.fail)
-        self.state[ref] = REVOKED_UID
-        return {"tx_hash": "0x" + "8f" * 32}
+        ref = kw["ref"]
+        if self.state.get(ref, ZERO_UID) != ZERO_UID:
+            return {"uid": self.state[ref], "tx_hash": ""}
+        self.attested.append(kw)
+        tx = "0x" + f"{len(self.attested):064x}"
+        self._out(tx, on_sent, lambda: self.state.__setitem__(ref, "0x" + "a" * 62 + f"{len(self.attested):02x}"))
+        return {"uid": self.state[ref], "tx_hash": tx}
+
+    async def revoke(self, ref, on_sent=None):
+        if self.fail:
+            raise AttestError(self.fail)
+        if self.state.get(ref) == REVOKED_UID:
+            return {"tx_hash": ""}
+        self.revoked.append(ref)
+        tx = "0x" + "f" * 60 + f"{len(self.revoked):04x}"
+        self._out(tx, on_sent, lambda: self.state.__setitem__(ref, REVOKED_UID))
+        return {"tx_hash": tx}
 
     async def review_state(self, ref):
+        if self.down:
+            raise AttestError("eth_call: node down")
         return self.state.get(ref, ZERO_UID)
 
     async def receipt_ok(self, tx_hash):
+        if self.down:
+            raise AttestError("eth_getTransactionReceipt: node down")
         return self.receipt
 
 
 def paid_review(score: int = 5, reason: str = "입력을 그대로 돌려줬다", **extra) -> dict:
     demo = STATE["demo"]
-    res = demo.post("/api/v1/me/calls", json={"agent_id": STATE["echo"], "input": {"x": len(STATE)}, "wait": True}).json()
+    STATE["n"] = STATE.get("n", 0) + 1
+    res = demo.post("/api/v1/me/calls", json={"agent_id": STATE["echo"], "input": {"x": STATE["n"]}, "wait": True}).json()
     assert res["status"] == "succeeded", res
     body = {"invocation_id": res["invocation_id"], **(extra or {"score": score, "reason": reason})}
     r = demo.post("/api/v1/me/reviews", json=body)
@@ -58,11 +83,26 @@ def paid_review(score: int = 5, reason: str = "입력을 그대로 돌려줬다"
     return r.json()
 
 
-def onchain(review_id: str) -> dict:
-    """The operator's retry: runs the sweep and shows where the record stands."""
-    r = STATE["admin"].post(f"/api/v1/admin/reviews/{review_id}/attest")
+def onchain(review_id: str, retry: bool = True) -> dict:
+    """The operator's view. ``retry`` also starts a failed, skipped or stuck record over; without it, one look."""
+    r = STATE["admin"].post(f"/api/v1/admin/reviews/{review_id}/attest", params={"retry": str(retry).lower()})
     assert r.status_code == 200, r.text
     return r.json()["onchain"]
+
+
+def row(stack, review_id: str) -> dict:
+    return stack["app"].state.reputation.db.one("SELECT * FROM review_attestations WHERE review_id = ?", (review_id,))
+
+
+def settle(review_id: str, want: set[str], tries: int = 6) -> dict:
+    """Look until the record is in one of ``want`` (the background sweep may have had a turn of its own)."""
+    out = onchain(review_id, retry=False)
+    for _ in range(tries):
+        if out["status"] in want:
+            break
+        out = onchain(review_id, retry=False)
+    assert out["status"] in want, out
+    return out
 
 
 def test_without_an_attester_reviews_stay_in_the_market(stack):
@@ -82,25 +122,33 @@ def test_without_an_attester_reviews_stay_in_the_market(stack):
 def test_a_payment_the_chain_has_not_seen_is_not_written(stack):
     fake = stack["app"].state.reputation.attester = FakeAttester()
     STATE["fake"] = fake
-    fake.settled = (False, "체인 133 에 그 결제 거래가 없습니다")  # a simulated settlement: nothing to point at
-    out = onchain(STATE["first"]["id"])
+    first = STATE["first"]["id"]
+    fake.settled = (False, "체인 133 에 그 결제 거래가 없습니다", True)  # not there yet: the node may be behind
+    for n in range(1, ATTEST_ATTEMPTS):
+        assert onchain(first, retry=False)["status"] == "waiting" and row(stack, first)["attempts"] == n
+    out = onchain(first, retry=False)  # still not there: a simulated settlement has nothing to point at
     assert out["status"] == "skipped" and "없습니다" in out["error"] and fake.attested == []
+    fake.settled = (False, "결제 거래가 실패한 거래입니다", False)  # a definite answer is not asked for twice
+    assert onchain(first)["status"] == "skipped" and row(stack, first)["attempts"] == 0
     listed = STATE["demo"].get(f"/api/v1/agents/{STATE['echo']}/reviews").json()["reviews"]
     assert listed[0]["onchain"]["status"] == "skipped" and "error" not in listed[0]["onchain"]  # reasons: operator only
 
 
 def test_a_recorded_review_names_its_settlement_transaction(stack):
     fake = STATE["fake"]
-    fake.settled = (True, "")
+    fake.settled = (True, "", False)
     out = onchain(STATE["first"]["id"])  # the operator's retry picks the skipped one up again
     wallet = STATE["demo"].get("/api/v1/auth/me").json()["user"]["wallet_address"]
     sent = fake.attested[0]
     assert out["status"] == "recorded" and out["uid"] == fake.state[STATE["first"]["invocation_id"]]
-    assert out["tx_url"] == "https://explorer.test/tx/0x" + "7e" * 32
+    assert out["tx_url"] == "https://explorer.test/tx/0x" + f"{1:064x}"
     assert sent["ref"] == STATE["first"]["invocation_id"] and sent["payer"] == wallet and sent["score"] == 5
     assert sent["payment_tx"] == out["payment_tx"] and sent["payment_tx"].startswith("0x")
     assert sent["payment_chain_id"] == out["payment_chain_id"] and sent["amount_usd"] and sent["reason"]
     assert sent["seller"].startswith("0x") and sent["seller"].lower() != wallet.lower()
+    tx, chain_id, payer, pay_to, token = fake.checked[-1]  # looked up as this payer's payment, to us, in this token
+    assert (tx, chain_id, payer) == (sent["payment_tx"], sent["payment_chain_id"], wallet)
+    assert pay_to.startswith("0x") and token.startswith("0x") and len(token) == 42
     assert onchain(STATE["first"]["id"])["uid"] == out["uid"] and len(fake.attested) == 1  # asking again sends nothing
 
 
@@ -111,63 +159,110 @@ def test_a_held_review_waits_for_the_operator_before_it_goes_on_chain(stack):
     assert held["status"] == "held"
     assert onchain(held["id"])["status"] == "waiting" and len(fake.attested) == 1
     assert admin.post(f"/api/v1/admin/reviews/{held['id']}/accept").status_code == 200
-    assert onchain(held["id"])["status"] == "recorded" and len(fake.attested) == 2
+    assert settle(held["id"], {"recorded"})["status"] == "recorded" and len(fake.attested) == 2
     STATE["second"] = held
 
 
-def test_a_failure_is_retried_a_few_times_then_left_for_the_operator(stack):
+def test_a_refusal_is_retried_a_few_times_then_left_for_the_operator(stack):
     fake = STATE["fake"]
     fake.fail = "eth_estimateGas: insufficient funds"
-    review = paid_review(score=4)
-    rep = stack["app"].state.reputation
-    for _ in range(4):  # the background sweep and ours may both have had a turn: settle where it ends up
-        out = onchain(review["id"])
-        if out["status"] == "failed":
-            break
-        rep.db.update("review_attestations", "review_id", review["id"], {"attempts": 2})
-    assert out["status"] == "failed" and "insufficient funds" in out["error"]
-    fake.fail = None
-    assert onchain(review["id"])["status"] == "recorded"  # the operator's retry starts it over
-
-
-def test_a_transaction_without_a_receipt_is_looked_at_again_not_sent_again(stack):
-    fake = STATE["fake"]
-    fake.pending = True
-    review = paid_review(score=5)
-    out = onchain(review["id"])
-    assert out["status"] == "pending" and out["tx_hash"] == "0x" + "9a" * 32
     sent = len(fake.attested)
-    fake.pending = False
-    assert onchain(review["id"])["status"] == "pending" and len(fake.attested) == sent  # still unseen: nothing new sent
-    fake.state[review["invocation_id"]] = "0x" + "be" * 32  # it was mined after all
-    out = onchain(review["id"])
-    assert out["status"] == "recorded" and out["uid"] == "0x" + "be" * 32 and len(fake.attested) == sent
-    # one that reverted instead goes back to be tried again
-    fake.pending = True
+    review = paid_review(score=4)
+    out = settle(review["id"], {"failed"})
+    assert "insufficient funds" in out["error"] and out["attempts"] == ATTEST_ATTEMPTS and len(fake.attested) == sent
+    assert onchain(review["id"], retry=False)["status"] == "failed"  # it waits: no fourth try by itself
+    fake.fail = None
+    assert onchain(review["id"])["status"] == "recorded" and len(fake.attested) == sent + 1  # the operator starts it over
+
+
+def test_a_transaction_that_went_out_is_looked_for_and_never_sent_twice(stack):
+    fake = STATE["fake"]
+    fake.lose = True  # it reaches the chain, the reply does not reach us
+    review = paid_review(score=5)
+    out = settle(review["id"], {"recorded"})  # the hash was written before sending; the next look finds the record
+    sent = len(fake.attested)
+    assert out["tx_hash"] == "0x" + f"{sent:064x}" and sent == len(fake.attested)
+    fake.lose = False
+
+    fake.mine = False  # this one goes out and is not mined
+    review = paid_review(score=5)
+    out = settle(review["id"], {"pending"})
+    sent = len(fake.attested)
+    assert out["tx_hash"] == "0x" + f"{sent:064x}"
+    fake.down = True  # the node cannot be asked: that is not a reason to send again
+    out = onchain(review["id"], retry=False)
+    assert out["status"] == "pending" and "node down" in out["error"] and len(fake.attested) == sent
+    fake.down = False
+    looks = row(stack, review["id"])["looks"]
+    assert onchain(review["id"], retry=False)["looks"] == looks + 1 and len(fake.attested) == sent
+    stack["app"].state.reputation.db.update("review_attestations", "review_id", review["id"], {"looks": PENDING_LOOKS - 1})
+    out = onchain(review["id"], retry=False)  # looked for long enough: it stops taking up sweeps and waits
+    assert out["status"] == "stuck" and len(fake.attested) == sent
+    assert onchain(review["id"], retry=False)["status"] == "stuck"
+    fake.mine = True
+    assert onchain(review["id"])["status"] == "recorded" and len(fake.attested) == sent + 1  # the operator's call
+
+    fake.mine = False  # one that is mined and reverts goes back to be tried again
     other = paid_review(score=5)
-    assert onchain(other["id"])["status"] == "pending"
-    fake.pending, fake.receipt = False, False
-    assert onchain(other["id"])["status"] in ("waiting", "recorded")
-    assert onchain(other["id"])["status"] == "recorded"
+    assert settle(other["id"], {"pending"})["status"] == "pending"
+    fake.mine, fake.receipt = True, False
+    assert settle(other["id"], {"recorded"})["status"] == "recorded"
+    fake.receipt = None
 
 
-def test_a_withdrawn_review_is_revoked_on_chain(stack):
-    fake, admin = STATE["fake"], STATE["admin"]
+def test_a_withdrawn_review_is_revoked_whatever_the_row_says(stack):
+    fake, admin, rep = STATE["fake"], STATE["admin"], stack["app"].state.reputation
     first = STATE["first"]
     assert admin.post(f"/api/v1/admin/reviews/{first['id']}/drop").status_code == 200
-    out = onchain(first["id"])
-    assert out["status"] == "revoked" and fake.state[first["invocation_id"]] == REVOKED_UID
-    assert out["tx_hash"] == "0x" + "8f" * 32
-    fake.fail = "eth_estimateGas: execution reverted"
-    second = STATE["second"]
+    out = settle(first["id"], {"revoked"})
+    assert fake.state[first["invocation_id"]] == REVOKED_UID and out["revoke_tx"] and out["tx_hash"] != out["revoke_tx"]
+
+    second = STATE["second"]  # the chain has it, our row says "failed" (the write was lost on our side)
+    rep.db.update("review_attestations", "review_id", second["id"], {"status": "failed"})
     assert admin.post(f"/api/v1/admin/reviews/{second['id']}/drop").status_code == 200
-    rep = stack["app"].state.reputation
-    rep.db.update("review_attestations", "review_id", second["id"], {"attempts": 2})
-    out = onchain(second["id"])
-    assert out["status"] in ("revoke_failed", "recorded")
+    assert settle(second["id"], {"revoked"})["status"] == "revoked" and fake.state[second["invocation_id"]] == REVOKED_UID
+
+    never = paid_review(score=3)  # dropped before anything was written: nothing to revoke
+    fake.fail = "eth_estimateGas: execution reverted"
+    settle(never["id"], {"failed"})
     fake.fail = None
-    for _ in range(3):
-        out = onchain(second["id"])
-        if out["status"] == "revoked":
-            break
-    assert out["status"] == "revoked"
+    assert admin.post(f"/api/v1/admin/reviews/{never['id']}/drop").status_code == 200
+    before = len(fake.revoked)
+    assert settle(never["id"], {"skipped"})["status"] == "skipped" and len(fake.revoked) == before
+
+    lost = paid_review(score=5)  # a revoke whose reply is lost is looked for, not sent again
+    settle(lost["id"], {"recorded"})
+    fake.lose = True
+    assert admin.post(f"/api/v1/admin/reviews/{lost['id']}/drop").status_code == 200
+    assert settle(lost["id"], {"revoked"})["status"] == "revoked" and fake.revoked.count(lost["invocation_id"]) == 1
+    fake.lose = False
+
+
+def test_two_providers_cannot_share_a_payout_address(stack):
+    theirs = STATE["provider"].get("/api/v1/auth/me").json()["user"]["wallet_address"]
+    body = {"kind": "python", "name": "Borrowed Address", "category": "테스트", "code": CODE, "sample_input": {"x": 1},
+            "pricing": {"model": "per_call", "price": "0.05"}, "payout_address": theirs.upper().replace("0X", "0x")}
+    r = STATE["demo"].post("/api/v1/agents", json=body)  # reviews are recorded on-chain under this address
+    assert r.status_code == 400 and "정산 주소" in r.text
+    assert STATE["provider"].post("/api/v1/agents", json={**body, "name": "Own Address"}).status_code == 201
+
+
+def test_the_attester_is_told_when_it_shares_the_gateways_relayer_key(tmp_path, monkeypatch):
+    from agent_market.app import review_attester
+
+    key, other, dep = tmp_path / "relayer.json", tmp_path / "attester.json", tmp_path / "hashkey-testnet.json"
+    key.write_text(json.dumps({"key": "0x" + "11" * 32}))
+    other.write_text(json.dumps({"key": "0x" + "22" * 32}))
+    dep.write_text(json.dumps({"resolver": "0x" + "aa" * 20, "schema_uid": "0x" + "5c" * 32, "chain_id": 133,
+                               "network": "hashkey-testnet", "register_tx": "0x" + "ee" * 32}))
+    monkeypatch.setenv("REVIEW_ATTEST_NETWORK", "hashkey-testnet")
+    monkeypatch.setenv("REVIEW_DEPLOYMENT_FILE", str(dep))
+    monkeypatch.setenv("HSK_RELAYER_KEY_FILE", str(key))
+    monkeypatch.setenv("REVIEW_ATTESTER_KEY_FILE", str(key))
+    assert review_attester().shares_relayer_key is True  # the app turns recording off unless the gateway chain is simulated
+    monkeypatch.setenv("REVIEW_ATTESTER_KEY_FILE", str(other))
+    assert review_attester().shares_relayer_key is False
+    monkeypatch.delenv("REVIEW_ATTEST_NETWORK")
+    assert review_attester() is None  # both values are needed
+    monkeypatch.delenv("REVIEW_ATTESTER_KEY_FILE")
+    assert review_attester() is None

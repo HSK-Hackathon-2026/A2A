@@ -223,6 +223,10 @@ class Market:
                 raise HTTPException(400, {"message": "엔드포인트 헬스체크 실패", "error": str(e)}) from e
         prov_name = (body.get("provider_name") or user.get("display_name") or user["username"]).strip()
         pid = "u-" + user["id"].split("_", 1)[-1][-10:]
+        payout = body.get("payout_address") or user.get("wallet_address")
+        if payout and self.db.one("SELECT 1 FROM providers WHERE lower(payout_address) = lower(?) AND id != ?", (payout, pid)):
+            # reviews are recorded on-chain under the seller's payout address: two providers must not share one
+            raise HTTPException(400, "다른 공급자가 이미 쓰는 정산 주소입니다")
         await self.ensure_provider(pid, prov_name if not self.db.one("SELECT 1 FROM providers WHERE name = ? AND id != ?",
                                                                       (prov_name, pid)) else f"{prov_name} ({user['username']})",
                                    owner_user_id=user["id"], payout_address=body.get("payout_address") or user.get("wallet_address"),
@@ -411,7 +415,7 @@ class Market:
             p["gross"] += to_decimal(r["gross"])
             p["fees"] += to_decimal(r["fee"])
             p["net"] += to_decimal(r["net"])
-            p["unsettled" if r["status"] == "unsettled" else "settled"] += to_decimal(r["net"])
+            p["unsettled" if r["status"] in ("unsettled", "settling") else "settled"] += to_decimal(r["net"])
         out = []
         for p in per.values():
             prov = self.provider(p["provider_id"]) or {}
@@ -474,6 +478,7 @@ class Market:
         threshold = to_decimal(min_usd) if min_usd is not None else None
         cutoff = iso(now() - timedelta(seconds=max_age_sec)) if max_age_sec else None
         results = []
+        await self._reconcile_settlements()
         rows = self.db.query("SELECT provider_id, COUNT(*) AS n, MIN(created_at) AS oldest FROM ledger "
                              "WHERE status = 'unsettled' GROUP BY provider_id")
         for r in rows:
@@ -496,6 +501,9 @@ class Market:
             sid = new_id("stl")
             rec = {"id": sid, "provider_id": prov["id"], "amount": fmt_amount(amount), "entries": len(entries),
                    "created_at": iso_now(), "mode": mode}
+            ids = [e["id"] for e in entries]
+            marks = ",".join("?" * len(ids))
+            in_flight = False  # the transfer may still go out: its entries must not be paid or refunded meanwhile
             try:
                 d = await self.rt.guard.transfer(treasury["id"], prov["payout_address"], fmt_amount(amount),
                                                  purpose="settlement", reference={"batch_id": sid},
@@ -504,16 +512,88 @@ class Market:
                 rec.update({"status": "executed" if ok else d.get("execution_status"), "tx_hash": d.get("tx_hash"),
                             "decision_id": d.get("decision_id")})
                 if ok:
-                    ids = [e["id"] for e in entries]
-                    self.db.execute(f"UPDATE ledger SET status = 'settled', settlement_id = ? WHERE id IN "
-                                    f"({','.join('?' * len(ids))})", [sid, *ids])
+                    self.db.execute(f"UPDATE ledger SET status = 'settled', settlement_id = ? WHERE id IN ({marks})",
+                                    [sid, *ids])
+                else:
+                    in_flight = d.get("execution_status") not in ("failed", "rejected")
             except PaymentBlocked as e:
                 rec.update({"status": "blocked", "error": e.decision.get("summary"), "decision_id": e.decision.get("decision_id")})
-            except GuardError as e:
-                rec.update({"status": "failed", "error": str(e)})
+            except ApprovalPending as e:  # it goes out when a person approves it in the guard
+                rec.update({"status": "approval", "error": "가드에서 사람 승인을 기다립니다",
+                            "decision_id": e.decision.get("decision_id")})
+                in_flight = True
+            except GuardError as e:  # the guard said it failed, or said nothing: only the first is "not sent"
+                body = e.body if isinstance(e.body, dict) else {}
+                failed = body.get("execution_status") in ("failed", "rejected")
+                rec.update({"status": "failed" if failed else "unknown", "error": str(e), "decision_id": body.get("decision_id")})
+                in_flight = not failed
+            if in_flight:
+                self.db.execute(f"UPDATE ledger SET status = 'settling', settlement_id = ? WHERE id IN ({marks})",
+                                [sid, *ids])
             self.db.insert("settlements", rec)
             results.append({**rec, "provider_name": prov["name"]})
         return results
+
+    async def _reconcile_settlements(self) -> None:
+        """Settlements whose transfer was left open (waiting for a person, or no answer): ask the guard how each
+        ended. Paid → its entries are settled. Refused → they are owed again. Still open → nothing changes."""
+        assert self.rt.guard
+        for st in self.db.query("SELECT * FROM settlements WHERE status IN ('approval', 'unknown') AND decision_id IS NOT NULL"):
+            try:
+                d = await self.rt.guard.get_decision(st["decision_id"])
+            except GuardError:
+                continue
+            status = d.get("execution_status")
+            if status == "executed":
+                self.db.execute("UPDATE ledger SET status = 'settled' WHERE settlement_id = ? AND status = 'settling'", (st["id"],))
+                self.db.update("settlements", "id", st["id"], {"status": "executed", "tx_hash": d.get("tx_hash"), "error": None})
+            elif d.get("result") in ("deny", "rejected") or status in ("rejected", "failed"):
+                self.db.execute("UPDATE ledger SET status = 'unsettled', settlement_id = NULL WHERE settlement_id = ? "
+                                "AND status = 'settling'", (st["id"],))
+                self.db.update("settlements", "id", st["id"], {"status": "rejected"})
+
+    def _finish_refund(self, inv: dict[str, Any], entry: dict[str, Any], d: dict[str, Any]) -> dict[str, Any]:
+        """The buyer has the money back: void the seller's entry and mark the call. Safe to run again."""
+        refund = {"status": "executed", "tx_hash": d.get("tx_hash"), "amount": d.get("amount") or entry["gross"],
+                  "decision_id": d.get("decision_id"), "reason": "bad_review"}
+        if entry["status"] != "refunded":
+            self.db.update("ledger", "invocation_id", inv["id"], {"status": "refunded"})
+            self.db.execute("UPDATE agents SET revenue_usd = ? WHERE id = ?", (fmt_amount(max(
+                Decimal(0), to_decimal(self.agent(inv["agent_id"])["revenue_usd"] or 0) - to_decimal(entry["net"]))),
+                inv["agent_id"]))
+        if inv["status"] != "refunded":
+            self.db.update("invocations", "id", inv["id"], {"status": "refunded", "refund": dumps(refund),
+                                                            "error": "나쁜 리뷰로 운영자가 환불"})
+        return refund
+
+    async def release_disputed(self, invocation_id: str, by: str) -> tuple[int, dict[str, Any]]:
+        """The operator finds for the seller. Under the same lock as refunds and settlements."""
+        assert self.reputation
+        async with self._settle_lock:
+            return self.reputation.release_dispute(invocation_id, by)
+
+    async def resolve_refund(self, invocation_id: str, sent: bool, by: str) -> tuple[int, dict[str, Any]]:
+        """The operator looked for themselves at a refund whose outcome the market could not learn (the request
+        died half-way, no decision id), or refunded a payment this market cannot send back itself (HSP MCP rail).
+        ``sent``: the buyer has the money. Not ``sent``: nothing went out, so refund or release is open again."""
+        rep = self.reputation
+        assert rep
+        async with self._settle_lock:
+            inv = self.invocation(invocation_id)
+            entry = self.db.one("SELECT * FROM ledger WHERE invocation_id = ?", (invocation_id,))
+            d = rep.dispute(invocation_id)
+            open_refund = bool(d and d["decision"] == "refund" and d["status"] in ("sending", "unknown", "unconfirmed"))
+            off_market = bool(inv and not d and rep.bad_review(invocation_id)
+                              and str(inv.get("payment_id") or "").startswith("hsp-mcp:"))
+            if not inv or not entry or entry["status"] != "unsettled" or not (open_refund or (sent and off_market)):
+                return 409, {"error": "nothing_to_resolve", "dispute": d,
+                             "message": "운영자가 직접 확인해 정리할 환불이 없습니다"}
+            if not sent:
+                return 200, {"dispute": rep.note_dispute(invocation_id, "refund", "blocked", by=by,
+                                                         error="운영자 확인: 송금이 나가지 않았습니다")}
+            d = rep.note_dispute(invocation_id, "refund", "done", by=by, amount=(d or {}).get("amount") or entry["gross"],
+                                 error="운영자 확인: 구매자가 환불받았습니다")
+            return 200, {"dispute": d, "refund": self._finish_refund(inv, entry, d)}
 
     async def refund_disputed(self, invocation_id: str, by: str) -> tuple[int, dict[str, Any]]:
         """The operator finds for the buyer of a badly reviewed call: the whole payment goes back from the treasury
@@ -525,19 +605,21 @@ class Market:
         async with self._settle_lock:
             inv = self.invocation(invocation_id)
             entry = self.db.one("SELECT * FROM ledger WHERE invocation_id = ?", (invocation_id,))
-            if not inv or not entry or not rep.bad_review(invocation_id):
-                return 404, {"error": "no_dispute", "message": "나쁜 리뷰로 보류된 결제가 아닙니다"}
             d = rep.dispute(invocation_id)
+            # a refund that is out is followed to its end even if the review was dropped meanwhile
+            open_refund = bool(d and d["decision"] == "refund" and d["status"] != "blocked")
+            if not inv or not entry or not (open_refund or rep.bad_review(invocation_id)):
+                return 404, {"error": "no_dispute", "message": "나쁜 리뷰로 보류된 결제가 아닙니다"}
             if d and d["decision"] == "release":
                 return 409, {"error": "released", "message": "이미 판매자에게 지급하기로 한 결제입니다", "dispute": d}
-            if entry["status"] == "refunded":
-                return 200, {"dispute": d, "refund": inv.get("refund")}
+            if entry["status"] == "refunded" or (d and d["decision"] == "refund" and d["status"] == "done"):
+                return 200, {"dispute": d, "refund": self._finish_refund(inv, entry, d or {})}
             if entry["status"] != "unsettled":
-                return 409, {"error": "already_settled", "message": "이미 판매자에게 지급된 결제입니다"}
-            if d and d["status"] != "blocked":  # sending | approval | unknown: a transfer may exist
+                return 409, {"error": "already_settled", "message": "판매자에게 지급됐거나 지급이 진행 중인 결제입니다"}
+            if open_refund:  # sending | approval | unknown | unconfirmed: a transfer may exist
                 if not d.get("decision_id"):
                     return 409, {"error": "refund_unknown", "dispute": d,
-                                 "message": "이전 환불 요청의 결과를 알 수 없습니다. 가드 기록을 확인하세요"}
+                                 "message": "이전 환불 요청의 결과를 알 수 없습니다. 가드 기록을 확인한 뒤 sent 또는 not-sent 로 정리하세요"}
                 try:
                     out = await self.rt.guard.get_decision(d["decision_id"])
                 except GuardError as e:
@@ -547,7 +629,7 @@ class Market:
                 if not order or order.get("status") != "paid":
                     return 409, {"error": "not_refundable", "message": "환불할 수 있는 결제 상태가 아닙니다"}
                 rep.note_dispute(invocation_id, "refund", "sending", by=by, amount=order["amount"], error=None,
-                                 decision_id=None)
+                                 decision_id=None, tx_hash=None)
                 try:
                     out = await self.rt.refund(MERCHANT_KEY, order, memo=f"나쁜 리뷰 환불 {invocation_id}")
                 except PaymentBlocked as e:  # policy said no: nothing was sent, the operator may try again
@@ -561,29 +643,27 @@ class Market:
                 except ValueError as e:  # refused before anything was asked for (the order names no payer)
                     d = rep.note_dispute(invocation_id, "refund", "blocked", error=str(e))
                     return 409, {"error": "not_refundable", "message": str(e), "dispute": d}
-                except GuardError as e:  # no answer is not a refusal
-                    d = rep.note_dispute(invocation_id, "refund", "unknown", error=str(e))
-                    return 502, {"error": "refund_unknown", "message": str(e), "dispute": d}
-            status = out.get("execution_status")
-            if status == "executed":
-                d = rep.note_dispute(invocation_id, "refund", "done", tx_hash=out.get("tx_hash"), error=None,
-                                     decision_id=out.get("decision_id") or (d or {}).get("decision_id"))
-                refund = {"status": "executed", "tx_hash": out.get("tx_hash"), "amount": d["amount"],
-                          "decision_id": d["decision_id"], "reason": "bad_review"}
-                self.db.update("ledger", "invocation_id", invocation_id, {"status": "refunded"})
-                self.db.update("invocations", "id", invocation_id, {"status": "refunded", "refund": dumps(refund),
-                                                                    "error": "나쁜 리뷰로 운영자가 환불"})
-                self.db.execute("UPDATE agents SET revenue_usd = ? WHERE id = ?", (fmt_amount(max(
-                    Decimal(0), to_decimal(self.agent(inv["agent_id"])["revenue_usd"] or 0) - to_decimal(entry["net"]))),
-                    inv["agent_id"]))
-                return 200, {"dispute": d, "refund": refund}
+                except GuardError as e:  # the guard's "it failed" carries the decision; silence carries nothing
+                    body = e.body if isinstance(e.body, dict) else {}
+                    if not body.get("decision_id"):
+                        d = rep.note_dispute(invocation_id, "refund", "unknown", error=str(e))
+                        return 502, {"error": "refund_unknown", "message": str(e), "dispute": d}
+                    out = body
+            d = rep.dispute(invocation_id) or {}
+            did, status = out.get("decision_id") or d.get("decision_id"), out.get("execution_status")
             if out.get("result") in ("deny", "rejected") or status in ("rejected", "failed"):
-                d = rep.note_dispute(invocation_id, "refund", "blocked", error=out.get("summary") or str(status),
-                                     decision_id=out.get("decision_id") or (d or {}).get("decision_id"))
+                d = rep.note_dispute(invocation_id, "refund", "blocked", decision_id=did,
+                                     error=out.get("summary") or out.get("error") or str(status))
                 return 403, {"error": "refund_blocked", "message": d["error"], "dispute": d}
+            if status == "executed" and (out.get("payment") or {}).get("status") == "included":
+                d = rep.note_dispute(invocation_id, "refund", "done", tx_hash=out.get("tx_hash"), error=None, decision_id=did)
+                return 200, {"dispute": d, "refund": self._finish_refund(inv, entry, d)}
+            if status == "executed":  # broadcast, not yet seen in a block: not done until the chain shows it
+                d = rep.note_dispute(invocation_id, "refund", "unconfirmed", tx_hash=out.get("tx_hash"), decision_id=did,
+                                     error="송금을 보냈지만 아직 블록에서 확인되지 않았습니다")
+                return 202, {"dispute": d}
             d = rep.note_dispute(invocation_id, "refund", "approval" if out.get("approval_id") else "unknown",
-                                 decision_id=out.get("decision_id") or (d or {}).get("decision_id"),
-                                 error=f"아직 실행되지 않았습니다 ({status})")
+                                 decision_id=did, error=f"아직 실행되지 않았습니다 ({status})")
             return 202, {"dispute": d}
 
     def stats(self) -> dict[str, Any]:

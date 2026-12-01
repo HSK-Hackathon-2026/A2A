@@ -71,6 +71,10 @@ def run(input):
     if not _is_address(address):
         return {"verdict": "danger", "checksum": None, "findings": [
             {"code": "NOT_AN_ADDRESS", "level": "danger", "detail": "0x 로 시작하는 16진수 40자가 아닙니다"}]}
+    for name in ("known", "blocklist"):
+        if input.get(name) is not None and not isinstance(input.get(name), list):
+            return {"verdict": "danger", "checksum": None, "findings": [
+                {"code": "BAD_INPUT", "level": "danger", "detail": name + " 는 주소 배열이어야 합니다"}]}
     low, checksum, findings = address.lower(), to_checksum(address), []
     body = address[2:]
     if body != body.lower() and body != body.upper() and address != checksum:

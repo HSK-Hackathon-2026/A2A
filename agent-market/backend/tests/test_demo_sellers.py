@@ -61,12 +61,14 @@ def test_every_demo_agent_passes_the_code_policy_and_runs_its_sample_in_the_sand
 
 def test_sign_explainer_says_who_gets_how_much_until_when():
     run = load("sign_explainer").run
-    out = run({"typed_data": transfer(), "now": NOW})
+    out = run({"typed_data": transfer(), "now": NOW, "expected_to": TREASURY, "expected_amount": "1000201"})
     assert (out["kind"], out["verdict"], out["risks"]) == ("EIP-3009 TransferWithAuthorization", "ok", [])
+    bare = run({"typed_data": transfer(), "now": NOW})  # nothing to compare with: said so, not passed off as checked
+    assert bare["verdict"] == "ok" and codes(bare) == {"NOT_COMPARED"}
     assert (out["payer"], out["receiver"], out["amount"], out["seconds_left"]) == (PAYER.lower(), TREASURY.lower(), "1.000201", 3600)
     assert out["valid_until"] == "2026-12-01T03:11:20Z" and out["chain_id"] == 11155111
-    assert codes(run({"typed_data": transfer(), "now": NOW - 7200})) == {"LONG_VALIDITY"}
-    assert codes(run({"typed_data": transfer(), "now": NOW + 7200})) == {"EXPIRED"}
+    assert codes(run({"typed_data": transfer(), "now": NOW - 7200})) == {"LONG_VALIDITY", "NOT_COMPARED"}
+    assert codes(run({"typed_data": transfer(), "now": NOW + 7200})) == {"EXPIRED", "NOT_COMPARED"}
     swapped = run({"typed_data": transfer(to="0x" + "66" * 20), "now": NOW, "expected_to": TREASURY, "expected_amount": "1000000"})
     assert swapped["verdict"] == "danger" and codes(swapped) == {"RECEIVER_MISMATCH", "AMOUNT_MISMATCH"}
 
@@ -85,6 +87,36 @@ def test_sign_explainer_flags_what_drains_a_wallet():
     assert run({"typed_data": "sign this", "now": NOW})["verdict"] == "danger"
     batch = run({"items": [transfer(), permit2(2 ** 256 - 1, NOW + 300), {"primaryType": "X"}], "now": NOW})
     assert (batch["count"], batch["verdict"], batch["counts"]) == (3, "danger", {"ok": 1, "caution": 0, "danger": 2})
+
+
+def test_sign_explainer_never_answers_ok_for_what_it_could_not_judge():
+    run = load("sign_explainer").run
+    drain = permit2(2 ** 256 - 1, NOW + 300)
+    spender = {"known_spenders": [TREASURY]}
+    bad_inputs = [
+        {"typed_data": drain, "items": [], "now": NOW},                 # an empty list must not hide the request
+        {"items": [], "now": NOW},
+        {"items": [transfer()] * 51, "now": NOW},                       # the 51st is not silently dropped
+        {"items": "all of them", "now": NOW},
+        {"typed_data": transfer(), "now": NOW * 1000},                  # milliseconds would make everything "expired"
+        {"typed_data": transfer(), "now": "soon"},
+        {"typed_data": transfer(), "now": NOW, "expected_amount": "1.00"},     # not token units: do not skip the check
+        {"typed_data": transfer(), "now": NOW, "expected_amount": 1.5},
+        {"typed_data": transfer(), "now": NOW, "expected_to": "treasury"},
+        {"typed_data": transfer(), "now": NOW, "known_spenders": TREASURY},
+    ]
+    for bad in bad_inputs:
+        out = run(bad)
+        assert out["verdict"] == "danger" and codes(out) == {"BAD_INPUT"}, bad
+    for amount in (2 ** 96, 2 ** 128 - 1, 2 ** 160 - 1):  # "everything" comes in more than one spelling
+        out = run({"typed_data": permit2(amount, NOW + 300), "now": NOW, **spender})
+        assert out["verdict"] == "danger" and "UNLIMITED_AMOUNT" in codes(out), amount
+    assert "NO_AMOUNT" in codes(run({"typed_data": transfer(value="-1"), "now": NOW}))
+    for deadline in (NOW * 1000, 2 ** 48 - 1, 2 ** 256 - 1):  # a deadline in milliseconds or at the maximum never ends
+        out = run({"typed_data": permit2(1_000_000, deadline), "now": NOW, **spender})
+        assert out["verdict"] == "danger" and "VERY_LONG_VALIDITY" in codes(out), deadline
+    wrong = run({"typed_data": transfer(), "now": NOW, "expected_to": TREASURY, "expected_amount": "1000000"})
+    assert wrong["verdict"] == "danger" and codes(wrong) == {"AMOUNT_MISMATCH"}
 
 
 def test_address_check_matches_the_reference_checksum_and_finds_lookalikes():
@@ -106,6 +138,9 @@ def test_address_check_matches_the_reference_checksum_and_finds_lookalikes():
         assert out["verdict"] == "danger" and code in {f["code"] for f in out["findings"]}, bad
     assert m.run({"address": PERMIT2})["verdict"] == "caution"
     assert m.run({"address": TREASURY, "blocklist": [TREASURY.lower()]})["verdict"] == "danger"
+    for name in ("blocklist", "known"):  # one address where a list belongs is an error, not an empty list
+        out = m.run({"address": TREASURY, name: TREASURY})
+        assert out["verdict"] == "danger" and out["findings"][0]["code"] == "BAD_INPUT"
 
 
 def test_format_convert_round_trips_and_extracts_amounts_and_dates():
@@ -196,6 +231,10 @@ def test_sellers_are_listed_with_tiers_from_the_labelled_history(stack):
     assert want <= {a["id"] for a in demo.get("/api/v1/agents").json()}
     silver = demo.get("/api/v1/agents/permit-audit").json()["credit"]
     assert (silver["tier"], silver["max_price_usd"], silver["hold_hours"], silver["distinct_payers"]) == ("SILVER", "15.00", 1, 6)
+    assert silver["seeded"] is True and demo.get("/api/v1/agents/hsk-price").json()["credit"]["seeded"] is False
+    for name in ("safesign", "datamint", "quickanswers"):  # nobody can log in as a demo seller with a known password
+        for guess in (f"{name}1234", name, "demo1234"):
+            assert httpx.post(f"{base}/api/v1/auth/login", json={"username": name, "password": guess}).status_code in (400, 401, 403)
     bronze = demo.get("/api/v1/agents/bulk-convert").json()["credit"]
     assert (bronze["tier"], bronze["max_price_usd"], bronze["hold_hours"]) == ("BRONZE", "4.00", 6)
     assert demo.get("/api/v1/agents/hsk-price").json()["credit"]["tier"] == "NEW"

@@ -6,7 +6,8 @@
   now              (선택) 기준 시각, 유닉스 초. 없으면 지금
   decimals         (선택) 토큰 소수 자릿수. 기본 6 (USDC)
   known_spenders   (선택) 믿는 spender 주소 목록
-  expected_to, expected_amount  (선택) 내가 보내려던 받는 주소와 금액(토큰 단위). 다르면 위험으로 표시
+  expected_to, expected_amount  (선택) 내가 보내려던 받는 주소와 금액. 금액은 토큰 최소 단위의 정수
+                   (1 USDC = "1000000"). 다르면 위험으로 표시
 출력 (요청마다)
   kind, summary, payer, receiver, token, amount, amount_units, valid_from, valid_until, seconds_left,
   chain_id, risks [{code, level, detail}], verdict (ok | caution | danger)
@@ -18,8 +19,10 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3"
-MAX160, MAX256, MAX48 = 2 ** 160 - 1, 2 ** 256 - 1, 2 ** 48 - 1
+UNLIMITED = 2 ** 96  # no real balance is this large: treat it as "everything"
 HOUR, MONTH = 3600, 30 * 86400
+MILLIS = 10 ** 11  # a clock value this large is milliseconds, not seconds
+MAX_ITEMS = 50
 
 
 def _int(value):
@@ -51,7 +54,7 @@ def _when(ts):
 def _human(units, decimals):
     if units is None:
         return None
-    if units >= MAX160:
+    if units >= UNLIMITED:
         return "무제한"
     return format(Decimal(units) / (Decimal(10) ** decimals), "f")
 
@@ -101,17 +104,21 @@ def explain(td, now, decimals, known, expected_to, expected_amount):
         risk("NO_RECEIVER", "danger", role + "가 없거나 주소 형식이 아닙니다")
     elif int(receiver, 16) == 0:
         risk("ZERO_RECEIVER", "danger", role + "가 0 주소입니다")
-    if units is None:
+    if units is None or units < 0:
         risk("NO_AMOUNT", "danger", "금액을 읽을 수 없습니다")
-    elif units >= MAX160:
-        risk("UNLIMITED_AMOUNT", "danger", "금액이 무제한입니다. 이 토큰 전부를 꺼내 갈 수 있습니다")
-    if valid_until is None:
+        units = None
+    elif units >= UNLIMITED:
+        risk("UNLIMITED_AMOUNT", "danger", "금액이 사실상 무제한입니다. 이 토큰 전부를 꺼내 갈 수 있습니다")
+    if valid_until is None or valid_until < 0:
         risk("NO_DEADLINE", "danger", "만료 시각이 없습니다")
+        valid_until = None
     else:
         left = valid_until - now
-        if left <= 0:
+        if valid_until >= MILLIS:  # max values, or milliseconds where seconds belong: either way it never ends
+            risk("VERY_LONG_VALIDITY", "danger", "만료 시각이 사실상 없습니다(아주 먼 미래)")
+        elif left <= 0:
             risk("EXPIRED", "info", "이미 만료된 요청입니다")
-        elif valid_until >= MAX48 or left > MONTH:
+        elif left > MONTH:
             risk("VERY_LONG_VALIDITY", "danger", "유효 기간이 30일을 넘습니다. 서명이 오래 살아 있습니다")
         elif left > HOUR:
             risk("LONG_VALIDITY", "caution", "유효 기간이 1시간을 넘습니다")
@@ -120,9 +127,11 @@ def explain(td, now, decimals, known, expected_to, expected_amount):
     if kind != "EIP-3009 TransferWithAuthorization" and kind != "EIP-3009 ReceiveWithAuthorization":
         if receiver is not None and receiver not in known:
             risk("UNKNOWN_SPENDER", "caution", "믿는 목록에 없는 주소가 토큰을 꺼내 갈 권한을 받습니다")
-    if expected_to is not None and receiver is not None and receiver != expected_to:
+    elif expected_to is None and expected_amount is None:
+        risk("NOT_COMPARED", "info", "보내려던 주소·금액(expected_to, expected_amount)을 주지 않아 대조하지 않았습니다")
+    if expected_to is not None and receiver != expected_to:
         risk("RECEIVER_MISMATCH", "danger", "보내려던 주소와 다릅니다")
-    if expected_amount is not None and units is not None and units != expected_amount:
+    if expected_amount is not None and units != expected_amount:
         risk("AMOUNT_MISMATCH", "danger", "보내려던 금액과 다릅니다")
     levels = {r["level"] for r in risks}
     verdict = "danger" if "danger" in levels else "caution" if "caution" in levels else "ok"
@@ -137,16 +146,34 @@ def explain(td, now, decimals, known, expected_to, expected_amount):
             "risks": risks, "verdict": verdict}
 
 
+def _bad(detail):
+    """An input this tool cannot judge is never "ok": the caller would read silence as safe."""
+    return {"kind": "unknown", "summary": detail, "verdict": "danger",
+            "risks": [{"code": "BAD_INPUT", "level": "danger", "detail": detail}]}
+
+
 def run(input):
-    now = _int(input.get("now"))
-    now = int(time.time()) if now is None else now
+    now = int(time.time()) if input.get("now") is None else _int(input.get("now"))
+    if now is None or not 0 < now < MILLIS:
+        return _bad("now 는 유닉스 초입니다(밀리초가 아님)")
     decimals = _int(input.get("decimals"))
     decimals = 6 if decimals is None or not 0 <= decimals <= 36 else decimals
-    known = {a for a in (_addr(x) for x in input.get("known_spenders") or []) if a}
+    spenders = input.get("known_spenders") or []
+    if not isinstance(spenders, list):
+        return _bad("known_spenders 는 주소 배열입니다")
+    known = {a for a in (_addr(x) for x in spenders) if a}
     expected_to, expected_amount = _addr(input.get("expected_to")), _int(input.get("expected_amount"))
+    if input.get("expected_to") is not None and expected_to is None:
+        return _bad("expected_to 가 주소 형식이 아닙니다")
+    if input.get("expected_amount") is not None and (expected_amount is None or expected_amount < 0):
+        return _bad("expected_amount 는 토큰 최소 단위의 정수입니다(1 USDC = 1000000)")
     items = input.get("items")
-    if isinstance(items, list):
-        results = [explain(td, now, decimals, known, expected_to, expected_amount) for td in items[:50]]
+    if items is not None and input.get("typed_data") is not None:
+        return _bad("typed_data 와 items 중 하나만 보내세요")
+    if items is not None:
+        if not isinstance(items, list) or not 0 < len(items) <= MAX_ITEMS:
+            return _bad(f"items 는 1~{MAX_ITEMS}건의 배열입니다")
+        results = [explain(td, now, decimals, known, expected_to, expected_amount) for td in items]
         worst = "danger" if any(r["verdict"] == "danger" for r in results) else \
             "caution" if any(r["verdict"] == "caution" for r in results) else "ok"
         return {"count": len(results), "verdict": worst, "results": results,

@@ -21,7 +21,7 @@ def bad_call(reason: str = "입력과 다른 값이 왔다") -> dict:
     assert res["status"] == "succeeded", res
     r = demo.post("/api/v1/me/reviews", json={"invocation_id": res["invocation_id"], "score": 1, "reason": reason})
     assert r.status_code == 201, r.text
-    return res
+    return {**res, "review_id": r.json()["id"]}
 
 
 def payouts() -> dict:
@@ -134,6 +134,10 @@ def test_a_refund_without_an_answer_is_looked_up_not_sent_again(stack):
         assert decide(inv, "refund").status_code == 202 and sent == [1]  # still waiting for a person: nothing new sent
         assert decide(inv, "release").status_code == 409  # it may still go out: the seller cannot be paid as well
         state.update(execution_status="executed", tx_hash="0x" + "cd" * 32)
+        r = decide(inv, "refund")  # broadcast, not yet in a block: not done until the chain shows it
+        assert r.status_code == 202 and r.json()["dispute"]["status"] == "unconfirmed" and sent == [1]
+        assert payouts()["disputed"] and decide(inv, "release").status_code == 409
+        state.update(payment={"status": "included"})
         r = decide(inv, "refund")  # the approval came: the refund is recorded from the guard's record
         assert r.status_code == 200 and r.json()["dispute"]["status"] == "done" and sent == [1]
         assert market.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (inv,))["status"] == "refunded"
@@ -156,3 +160,127 @@ def test_a_payment_already_paid_to_the_seller_is_not_refunded_from_here(stack):
     r = decide(inv, "refund")
     assert r.status_code == 409 and r.json()["error"] == "already_settled"
     assert decide(inv, "release").status_code == 409
+
+
+def ledger(stack, inv: str) -> str:
+    return stack["app"].state.market.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (inv,))["status"]
+
+
+def test_dropping_the_review_does_not_free_a_payment_whose_refund_is_out(stack):
+    call, market = bad_call(), stack["app"].state.market
+    inv, real_refund, real_get = call["invocation_id"], market.rt.refund, market.rt.guard.get_decision
+    state = {"execution_status": "pending", "approval_id": "apr_2", "decision_id": "dec_drop"}
+
+    async def pending(*a, **kw):
+        raise ApprovalPending("approval", 202, {"decision_id": "dec_drop", "approval_id": "apr_2"})
+
+    async def get_decision(decision_id):
+        return dict(state)
+
+    market.rt.refund, market.rt.guard.get_decision = pending, get_decision
+    try:
+        assert decide(inv, "refund").status_code == 202
+        # the operator drops the review while a person still has to approve the refund in the guard
+        assert STATE["admin"].post(f"/api/v1/admin/reviews/{call['review_id']}/drop").status_code == 200
+        entries = market.db.query("SELECT id, net, invocation_id, created_at FROM ledger WHERE invocation_id = ?", (inv,))
+        market.db.update("ledger", "invocation_id", inv, {"created_at": "2020-01-01T00:00:00Z"})  # long past any hold
+        assert market.reputation.payable(payouts()["provider_id"], entries) == []  # the seller is still not paid
+        assert inv in [d["invocation_id"] for d in payouts()["disputed"]]
+        assert inv in [d["invocation_id"] for d in STATE["admin"].get("/api/v1/admin/disputes").json()]
+        state.update(execution_status="executed", tx_hash="0x" + "ab" * 32, payment={"status": "included"})
+        r = decide(inv, "refund")  # the approval came: the refund is followed to its end without the review
+        assert r.status_code == 200 and r.json()["dispute"]["status"] == "done" and ledger(stack, inv) == "refunded"
+    finally:
+        market.rt.refund, market.rt.guard.get_decision = real_refund, real_get
+
+
+def test_a_refund_the_guard_reports_as_failed_is_not_stuck(stack):
+    inv, market = bad_call()["invocation_id"], stack["app"].state.market
+    real, before = market.rt.refund, usdc(stack, STATE["wallet"])
+
+    async def failed(*a, **kw):  # the guard answers 502 with its decision: the transfer failed, nothing went out
+        raise GuardError("guard HTTP 502", 502, {"decision_id": "dec_fail", "execution_status": "failed", "error": "relayer has no gas"})
+
+    market.rt.refund = failed
+    try:
+        r = decide(inv, "refund")
+        assert r.status_code == 403 and r.json()["dispute"]["status"] == "blocked" and "gas" in r.json()["message"]
+        assert r.json()["dispute"]["decision_id"] == "dec_fail"
+    finally:
+        market.rt.refund = real
+    assert decide(inv, "refund").status_code == 200 and usdc(stack, STATE["wallet"]) > before  # tried again, it goes out
+
+
+def test_the_operator_settles_a_refund_the_market_could_not_follow(stack):
+    market = stack["app"].state.market
+    real = market.rt.refund
+
+    async def lost(*a, **kw):
+        raise GuardError("guard unreachable: timeout")
+
+    market.rt.refund = lost
+    try:
+        a, b = bad_call()["invocation_id"], bad_call()["invocation_id"]
+        assert decide(a, "refund").status_code == 502 and decide(b, "refund").status_code == 502
+    finally:
+        market.rt.refund = real
+    assert decide(a, "refund").status_code == 409 and decide(a, "release").status_code == 409  # nobody guesses
+    r = decide(a, "not-sent")  # the operator looked: nothing went out, so both ways are open again
+    assert r.status_code == 200 and r.json()["dispute"]["status"] == "blocked"
+    assert decide(a, "refund").status_code == 200 and ledger(stack, a) == "refunded"
+    r = decide(b, "sent")  # the operator looked: the buyer has the money
+    assert r.status_code == 200 and r.json()["dispute"]["status"] == "done" and ledger(stack, b) == "refunded"
+    assert market.invocation(b)["status"] == "refunded" and decide(b, "release").status_code == 409
+    plain = bad_call()["invocation_id"]  # nothing is out for this one: there is nothing to assert about it
+    assert decide(plain, "sent").status_code == 409 and decide(plain, "not-sent").status_code == 409
+    assert decide(plain, "release").status_code == 200
+
+
+def test_a_settlement_that_may_still_go_out_is_neither_sent_again_nor_refunded(stack):
+    market, admin = stack["app"].state.market, STATE["admin"]
+    inv = bad_call()["invocation_id"]
+    assert decide(inv, "release").status_code == 200  # the seller is to be paid for this one
+    market.db.update("ledger", "invocation_id", inv, {"created_at": "2020-01-01T00:00:00Z"})  # past the hold
+    real_transfer, real_get, sent = market.rt.guard.transfer, market.rt.guard.get_decision, []
+    state = {"execution_status": "pending", "approval_id": "apr_3", "decision_id": "dec_settle"}
+
+    async def pending(*a, **kw):
+        sent.append(kw.get("purpose"))
+        raise ApprovalPending("approval", 202, {"decision_id": "dec_settle", "approval_id": "apr_3"})
+
+    async def get_decision(decision_id):
+        return dict(state)
+
+    market.rt.guard.transfer, market.rt.guard.get_decision = pending, get_decision
+    try:
+        done = admin.post("/api/v1/settlements/run").json()
+        mine = [s for s in done if s["provider_id"] == payouts()["provider_id"]]
+        assert [s["status"] for s in mine] == ["approval"] and ledger(stack, inv) == "settling"
+        n = len(sent)
+        admin.post("/api/v1/settlements/run")  # still waiting for a person: not asked for a second time
+        assert len(sent) == n and ledger(stack, inv) == "settling"
+        state.update(execution_status="rejected")  # the person said no: the money is owed again
+        admin.post("/api/v1/settlements/run")
+        assert ledger(stack, inv) == "settling" and len(sent) == n + 1  # reconciled to unsettled, then asked for anew
+        state.update(execution_status="executed", tx_hash="0x" + "ee" * 32)
+        admin.post("/api/v1/settlements/run")
+        assert ledger(stack, inv) == "settled" and len(sent) == n + 1
+    finally:
+        market.rt.guard.transfer, market.rt.guard.get_decision = real_transfer, real_get
+        market.db.execute("UPDATE ledger SET status = 'unsettled', settlement_id = NULL WHERE status = 'settling'")
+        market.db.execute("UPDATE settlements SET status = 'rejected' WHERE status IN ('approval', 'unknown')")
+
+
+def test_a_badly_reviewed_payment_waits_even_at_a_seller_without_a_hold(stack):
+    rep, db = stack["app"].state.reputation, stack["app"].state.market.db
+    platform = db.one("SELECT id FROM providers WHERE owner_user_id IS NULL")["id"]
+    entries = [{"id": 1, "net": "0.01", "invocation_id": "inv_plat_ok", "created_at": "2020-01-01T00:00:00Z"},
+               {"id": 2, "net": "0.01", "invocation_id": "inv_plat_bad", "created_at": "2020-01-01T00:00:00Z"}]
+    assert rep.payable(platform, entries) == entries  # no hold for the platform's own providers
+    db.insert("reviews", {"id": "rev_plat_bad", "invocation_id": "inv_plat_bad", "agent_id": "web-search",
+                          "provider_id": platform, "user_id": "u", "payer": "0x" + "42" * 20, "amount": "0.01", "score": 1,
+                          "reason": "틀렸다", "status": "recorded", "source": "human", "flags": "[]",
+                          "created_at": "2020-01-02T00:00:00Z"})
+    assert rep.payable(platform, entries) == entries[:1]  # ...but a bad review still puts its payment before the operator
+    rep.note_dispute("inv_plat_bad", "release", "done", by="admin")
+    assert rep.payable(platform, entries) == entries

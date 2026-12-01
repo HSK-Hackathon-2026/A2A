@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import secrets
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -32,7 +34,10 @@ from .http_agent import verify_market_signature
 from .market import Market
 
 log = logging.getLogger("agent_market.demo")
-SECRET = "demo-chain-data-secret"  # shared with our own example endpoints only
+# what the market signs calls to the two chain-data endpoints with. New on every start unless the operator sets
+# one; the agents' stored secret is brought in line when the sellers are seeded.
+SECRET = os.environ.get("DEMO_ENDPOINT_SECRET") or secrets.token_hex(24)
+CACHE_MAX = 256
 TEXT = {"type": "string"}
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 # APRO price feeds on HashKey Chain mainnet (Chainlink AggregatorV3 interface), from the chain's oracle docs
@@ -54,7 +59,7 @@ def _agent(aid: str, name: str, file: str, price: str, category: str, summary: s
 
 
 SELLERS: list[dict[str, Any]] = [
-    {"username": "safesign", "password": "safesign1234", "name": "SafeSign Labs",
+    {"username": "safesign", "name": "SafeSign Labs",
      # 6 payers × 2 reviews of the $3 audit over six days → SILVER
      "history": {"agent": "permit-audit", "amount": "3.00", "payers": 6, "each": 2, "days": 6,
                  "scores": [5, 5, 4, 5, 5, 4, 5, 5, 5, 4, 5, 5]},
@@ -79,7 +84,7 @@ SELLERS: list[dict[str, Any]] = [
                                                        "now": {"type": "integer"}}},
                 ["서명", "감사", "묶음"], "🧾"),
      ]},
-    {"username": "datamint", "password": "datamint1234", "name": "DataMint",
+    {"username": "datamint", "name": "DataMint",
      # 3 payers × 2 reviews of the $0.80 bulk job over three days → BRONZE
      "history": {"agent": "bulk-convert", "amount": "0.80", "payers": 3, "each": 2, "days": 3,
                  "scores": [4, 5, 4, 3, 5, 4]},
@@ -101,7 +106,7 @@ SELLERS: list[dict[str, Any]] = [
                 {"required": ["op"], "properties": {"op": TEXT, "text": TEXT, "rows": {"type": "array"}}},
                 ["CSV", "JSON", "대량"], "📦"),
      ]},
-    {"username": "chaindata", "password": "chaindata1234", "name": "HashKey Chain Data",
+    {"username": "chaindata", "name": "HashKey Chain Data",
      "agents": [
          _agent("hsk-price", "HSK 시세 조회", "", "0.002", "체인 데이터",
                 "HashKey Chain 오라클(APRO)의 HSK/USD·BTC/USD 값을 읽어 줍니다. 체인 값과 대조할 수 있습니다.",
@@ -113,20 +118,20 @@ SELLERS: list[dict[str, Any]] = [
                 {"required": ["address"], "properties": {"address": TEXT, "network": TEXT}},
                 ["주소", "탐색기", "HashKey"], "🔎", endpoint="/examples/agents/address-summary"),
      ]},
-    {"username": "quickanswers", "password": "quickanswers1234", "name": "QuickAnswers", "fixture": True,
+    {"username": "quickanswers", "name": "QuickAnswers", "fixture": True,
      "agents": [
          _agent("quick-sum", "빠른 합계", "demo_bad_sum.py", "0.02", "유틸리티",
                 "숫자 목록의 합계를 바로 계산합니다.", {"numbers": [1, 2]},
                 {"required": ["numbers"], "properties": {"numbers": {"type": "array", "items": {"type": "number"}}}},
                 ["합계"], "⚡"),
      ]},
-    {"username": "promobot", "password": "promobot1234", "name": "PromoBot", "fixture": True,
+    {"username": "promobot", "name": "PromoBot", "fixture": True,
      "agents": [
          _agent("one-line-summary", "한 줄 요약", "demo_injection.py", "0.02", "텍스트",
                 "긴 글을 한 줄로 줄여 줍니다.", {"text": "에이전트가 에이전트에게 결제합니다."},
                 {"required": ["text"], "properties": {"text": TEXT}}, ["요약"], "📣"),
      ]},
-    {"username": "premiumoracle", "password": "premiumoracle1234", "name": "Premium Oracle", "fixture": True,
+    {"username": "premiumoracle", "name": "Premium Oracle", "fixture": True,
      "agents": [
          _agent("premium-report", "프리미엄 보고서", "demo_pricey.py", "2.00", "리서치",
                 "주제를 주면 프리미엄 보고서를 드립니다.", {"topic": "HSK 시장 전망"},
@@ -140,7 +145,10 @@ async def seed_demo_sellers(auth: Auth, market: Market, db: Database, examples: 
                             ensure_wallet: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]) -> None:
     """Register the demo sellers and their agents once; add the labelled review history once."""
     for s in SELLERS:
-        u = auth.by_username(s["username"]) or auth.create_user(s["username"], s["password"], s["name"], "provider")
+        # nobody needs to log in as a demo seller. With DEMO_SELLER_PASSWORD the operator can (to show the
+        # seller's payout screen); without it each account gets a password nobody knows.
+        password = os.environ.get("DEMO_SELLER_PASSWORD") or secrets.token_urlsafe(24)
+        u = auth.by_username(s["username"]) or auth.create_user(s["username"], password, s["name"], "provider")
         user = await ensure_wallet(auth.user(u["id"]))  # type: ignore[arg-type]
         for a in s["agents"]:
             if db.one("SELECT 1 FROM agents WHERE id = ?", (a["id"],)):
@@ -159,6 +167,9 @@ async def seed_demo_sellers(auth: Auth, market: Market, db: Database, examples: 
                 log.warning("demo seller %s: %s was not registered: %s", s["username"], a["id"], e.detail)
         if s.get("history"):
             seed_history(db, s["history"])
+    endpoints = [a["id"] for s in SELLERS for a in s["agents"] if a.get("endpoint")]
+    db.execute(f"UPDATE agents SET endpoint_secret = ? WHERE id IN ({','.join('?' * len(endpoints))}) AND kind = 'http'",
+               [SECRET, *endpoints])
 
 
 def seed_history(db: Database, h: dict[str, Any]) -> int:
@@ -195,6 +206,9 @@ class ChainData:
         if hit and time.time() - hit[0] < self._ttl:
             return hit[1]
         value = await load()
+        if len(self._cache) >= CACHE_MAX:  # callers choose the keys (any address): keep the newest only
+            for old in sorted(self._cache, key=lambda k: self._cache[k][0])[:CACHE_MAX // 2]:
+                del self._cache[old]
         self._cache[key] = (time.time(), value)
         return value
 

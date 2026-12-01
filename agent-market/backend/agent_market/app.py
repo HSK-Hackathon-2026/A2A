@@ -185,12 +185,15 @@ def review_attester() -> ReviewAttester | None:
             rpcs[int(chain_id)] = url.strip()
         else:
             log.warning("REVIEW_PAYMENT_RPCS 항목을 읽지 못했습니다(체인ID=URL 형식)")
+    # a short wait: a transaction that is not seen at once is left as pending and looked at on later sweeps
     attester = ReviewAttester.from_files(deployment, key_file, os.environ.get("REVIEW_ATTEST_RPC") or spec["rpc"],
-                                         payment_rpcs=rpcs, explorer=spec.get("explorer"))
+                                         payment_rpcs=rpcs, explorer=spec.get("explorer"), receipt_wait=20.0)
     if attester is None:
         log.warning("리뷰 체인 기록 꺼짐: 배포 기록(%s) 또는 키 파일이 없거나 스키마 등록 전입니다", deployment)
-    else:
-        log.info("리뷰 체인 기록 켜짐: %s resolver %s", network, attester.resolver)
+        return None
+    relayer_files = [os.environ.get("HSK_RELAYER_KEY_FILE"), ROOT.parent / "hsp-gateway-sandbox" / ".secrets" / "hsk-relayer.json"]
+    attester.shares_relayer_key = any(f and Path(f).resolve() == Path(key_file).resolve() for f in relayer_files)
+    log.info("리뷰 체인 기록 켜짐: %s resolver %s", network, attester.resolver)
     return attester
 
 
@@ -235,7 +238,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
 
     def attest_soon() -> None:
         """Write new reviews on-chain without making the reviewer wait for a block."""
-        if reputation.attester is not None:
+        if reputation.attester is not None and not background:  # one sweep at a time is enough: it reads the rows afresh
             task = asyncio.create_task(reputation.attest_pending())
             background.add(task)
             task.add_done_callback(background.discard)
@@ -301,7 +304,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
                 done = await market.sweep_unredeemed()
                 if done:
                     log.info("refunded %d unredeemed payments", len(done))
-                await reputation.attest_pending()  # retries, receipts that came late, reviews dropped since
+                attest_soon()  # retries, receipts that came late, reviews dropped since
             except Exception:  # noqa: BLE001
                 log.exception("housekeeping failed")
 
@@ -352,6 +355,18 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
             guard.guard.helpers = bool(hz.get("upstream"))
             if guard.guard.helpers and hz.get("chain") == "simulated":
                 log.warning("live bridge runs a simulated chain: refunds and settlements will not reach HashKey Chain")
+        if reputation.attester is not None and getattr(reputation.attester, "shares_relayer_key", False):
+            # the gateway keeps its own nonce for the relayer key: a second sender with that key makes its
+            # settlement transactions collide. Fine while the gateway's chain is simulated, not otherwise.
+            try:
+                async with httpx.AsyncClient(timeout=5) as c:
+                    chain_mode = (await c.get(f"{gateway}/healthz")).json().get("chain")
+            except (httpx.HTTPError, ValueError):
+                chain_mode = None
+            if chain_mode != "simulated":
+                log.warning("리뷰 체인 기록 꺼짐: 기록자 키가 게이트웨이 relayer 키와 같습니다. 게이트웨이가 실제 체인에 "
+                            "거래를 보내는 동안에는 기록자 전용 키를 쓰세요 (REVIEW_ATTESTER_KEY_FILE)")
+                reputation.attester = None
         await market.seed()
         sync_skills(mcp_server, backend)
         app.state.seed_task = asyncio.create_task(seed_and_sync())
@@ -739,12 +754,14 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         return reputation.list(status="held")
 
     @app.post("/api/v1/admin/reviews/{review_id}/attest")
-    async def attest_review(review_id: str, user: dict = Depends(admin)) -> dict:
-        """The operator retries the on-chain record of a review (after a failure or a skip) and sees where it is."""
+    async def attest_review(review_id: str, retry: bool = True, user: dict = Depends(admin)) -> dict:
+        """The operator retries the on-chain record of a review (after a failure, a skip or a stuck transaction)
+        and sees where it is. ``retry=false`` only looks."""
         if reputation.attester is None:
             raise HTTPException(409, "리뷰 체인 기록이 꺼져 있습니다")
-        reputation.retry_attestation(review_id)
-        await reputation.attest_pending()
+        if retry:
+            reputation.retry_attestation(review_id)
+        await reputation.attest_pending(only=review_id)
         return {"review_id": review_id, "onchain": reputation.onchain_view(review_id, detail=True)}
 
     @app.post("/api/v1/admin/reviews/{review_id}/{action}")
@@ -769,9 +786,11 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         if action == "refund":
             status, out = await market.refund_disputed(invocation_id, user["username"])
         elif action == "release":
-            status, out = reputation.release_dispute(invocation_id, user["username"])
+            status, out = await market.release_disputed(invocation_id, user["username"])
+        elif action in ("sent", "not-sent"):  # the operator checked a refund the market could not follow itself
+            status, out = await market.resolve_refund(invocation_id, action == "sent", user["username"])
         else:
-            raise HTTPException(400, "action 은 refund 또는 release 입니다")
+            raise HTTPException(400, "action 은 refund, release, sent, not-sent 중 하나입니다")
         return JSONResponse(out, status_code=status)
 
     # ------------------------------------------------------------ chat (gemma4 user agent)
