@@ -102,6 +102,21 @@ HashKey Chain 에는 EAS 가 미리 배포돼 있다(`0x4200…0021`, 테스트�
 
 스키마는 배포 뒤 바꿀 수 없다. 메인넷은 `--network hashkey --allow-mainnet --key-file <전용 키> --owner <다른 주소>` 가 모두 필요하다.
 
+**HashKey 테스트넷(133)에 배포돼 있다 (2026-12-01).** 기록은 `contracts/deployments/hashkey-testnet.json`.
+
+| | |
+|---|---|
+| ReviewResolver | `0xA3E7E259021f83e83967Fd25605490911B0b2C2e` |
+| 스키마 UID | `0xb7f7e99733d3c2dd4cfd72e171fa2b58452362891cc49a1c2a65a6aed15356ba` |
+
+마켓이 쓰는 기록자 코드가 이 컨트랙트와 맞는지는 테스트넷의 로컬 복사본에서 확인한다. 공개 체인에는 아무것도 나가지 않는다(anvil 필요).
+
+```bash
+.venv/bin/python scripts/review-fork-check.py   # 미등록 키 거부 → 결제 확인 → 기록 → 다시 물어도 그대로 → 취소, 17개 확인
+```
+
+실제 결제의 리뷰를 테스트넷에 기록하는 것은 아직 하지 않았다(실제 결제가 먼저 있어야 한다).
+
 ### 마켓이 자동으로 기록하기
 
 배포 기록(`contracts/deployments/<network>.json`)이 있고 아래 두 값을 주면, 마켓은 기록된 리뷰를 체인에도 쓴다. 기본은 꺼져 있다.
@@ -150,6 +165,8 @@ REVIEW_PAYMENT_RPCS="11155111=https://<sepolia rpc>"   # 결제가 다른 체인
 | gitleaks (파일·git 이력) | 이력에 실제 키 없음. 로컬 키 파일 3건은 `.gitignore` 대상이고 권한 600 |
 | osv-scanner | 설치된 파이썬 패키지 75개, npm 195개: 알려진 취약점 0건 |
 | semgrep (python·security-audit·secrets) | 2건, 둘 다 CORS `*` 경고 |
+| npm audit | 0건 |
+| trivy (시크릿·설정) | 로컬 키 파일 1건(`agent-market/data/`, `.gitignore` 대상, 이력에 없음, 권한 600). 설정 0건. 취약점 DB 가 없어 의존성 검사는 osv-scanner 로 대신했다 |
 
 읽어서 찾은 것 중 이번에 막은 것:
 
