@@ -284,10 +284,21 @@ contract ReviewResolverTest {
         try res.voidReview(REF) {
             revert("voided twice");
         } catch {}
-        try res.voidReview(keccak256("never reviewed")) {
-            revert("voided a review that does not exist");
-        } catch {}
         require(res.reviewCount(SELLER) == 1 && res.scoreSum(SELLER) == 2, "counted once");
+    }
+
+    function testAGateCanCloseAPaymentBeforeAVoucherThatIsOutIsUsed() public {
+        // the market vouched, then withdrew the review before anything reached the chain
+        Attestation memory a = _att(keccak256("flow-3"), SELLER, PAYER, 5);
+        res.voidReview(keccak256("flow-3"));
+        require(_rejected(a), "a voucher was used after the market closed its payment");
+        require(res.reviewCount(SELLER) == 0 && res.scoreSum(SELLER) == 0, "nothing counted, nothing subtracted");
+        try res.voidReview(keccak256("flow-3")) {
+            revert("closed twice");
+        } catch {}
+        try res.voidReview(bytes32(0)) {
+            revert("closed the empty reference");
+        } catch {}
     }
 
     function testOnlyAGateCanVoid() public {

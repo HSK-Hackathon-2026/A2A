@@ -149,6 +149,10 @@ class ReviewIn(BaseModel):
     agent_output: str | None = None  # an AI reviewer's raw answer: only a score and a reason are read from it
 
 
+class ReviewSignatureIn(BaseModel):
+    signature: str  # the paying wallet's signature over the review ticket: 0x and 130 hex digits (r, s, v)
+
+
 class McpDispatch:
     """Route ``/mcp`` (exact path) to the MCP Streamable HTTP app; everything else to FastAPI."""
 
@@ -189,7 +193,8 @@ def review_attester() -> ReviewAttester | None:
     attester = ReviewAttester.from_files(deployment, key_file, os.environ.get("REVIEW_ATTEST_RPC") or spec["rpc"],
                                          payment_rpcs=rpcs, explorer=spec.get("explorer"), receipt_wait=20.0)
     if attester is None:
-        log.warning("리뷰 체인 기록 꺼짐: 배포 기록(%s) 또는 키 파일이 없거나 스키마 등록 전입니다", deployment)
+        log.warning("리뷰 체인 기록 꺼짐: 배포 기록(%s) 또는 키 파일이 없거나, 스키마 등록 전이거나, 구매자 서명 방식 이전(v1) "
+                    "컨트랙트의 기록입니다", deployment)
         return None
     relayer_files = [os.environ.get("HSK_RELAYER_KEY_FILE"), ROOT.parent / "hsp-gateway-sandbox" / ".secrets" / "hsk-relayer.json"]
     attester.shares_relayer_key = any(f and Path(f).resolve() == Path(key_file).resolve() for f in relayer_files)
@@ -753,6 +758,21 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         status, out = reputation.submit(user, body.invocation_id, order=order, score=body.score, reason=body.reason,
                                         agent_output=body.agent_output, human=bool(ctx and ctx.human), paid_by=paid_by)
         if status == 201:
+            attest_soon()
+        return JSONResponse(out, status_code=status)
+
+    @app.post("/api/v1/me/reviews/{review_id}/ticket")
+    async def review_ticket(review_id: str, user: dict = Depends(actor)) -> JSONResponse:
+        """What the buyer has to sign for this review to be written on-chain. The market vouches for the payment
+        here; the review itself is the buyer's: it reaches the chain only with the paying wallet's signature."""
+        status, out = await reputation.ticket(user, review_id)
+        return JSONResponse(out, status_code=status)
+
+    @app.post("/api/v1/me/reviews/{review_id}/signature")
+    async def review_signature(review_id: str, body: ReviewSignatureIn, user: dict = Depends(actor)) -> JSONResponse:
+        """The paying wallet's signature over the ticket. The market then carries the review to the chain."""
+        status, out = await reputation.sign(user, review_id, body.signature)
+        if status == 200:
             attest_soon()
         return JSONResponse(out, status_code=status)
 

@@ -17,7 +17,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from hspkit.attester import REVOKED_UID, ZERO_UID, AttestError, AttestPending, ReviewAttester
+from hspkit.attester import VOIDED_UID, ZERO_UID, AttestError, AttestPending, AttestStale, ReviewAttester
 from hspkit.db import Database, dumps, loads
 from hspkit.networks import find_token
 from hspkit.policy import Check
@@ -55,11 +55,16 @@ CREATE TABLE IF NOT EXISTS reviews (
 )"""
 
 
-# one row per review that has a settlement transaction to point at.
-#   waiting → pending (a transaction is out; its hash is written before it is sent) → recorded
+# one row per review that has a settlement transaction to point at. The buyer writes the on-chain review, so a row
+# starts without anything to send:
+#   unsigned → (ticket: the market vouches, `data` holds the review with the voucher; the buyer signs it)
+#   → waiting (`buyer_sig` is in) → pending (a transaction is out; its hash is written before it is sent) → recorded
 #           → failed (refused a few times) | skipped (nothing on-chain to point at) | stuck (sent, never seen)
-#   recorded → revoke_pending → revoked | revoke_failed | revoke_stuck   when the operator drops the review
-# failed, skipped and the stuck ones wait for the operator (retry_attestation).
+#           → unsigned again when the signature can no longer be used (its deadline or its turn has passed)
+#   recorded → revoke_pending → revoked | revoke_failed | revoke_stuck   when the operator drops the review:
+#   the review is voided on the resolver. A dropped review that never reached the chain but has a voucher out
+#   takes the same path: its payment is closed so the voucher cannot be used.
+# failed, skipped and the stuck ones wait for the operator (retry_attestation) or a new ticket.
 ATTESTATIONS_TABLE = """
 CREATE TABLE IF NOT EXISTS review_attestations (
   review_id TEXT PRIMARY KEY,
@@ -75,8 +80,13 @@ CREATE TABLE IF NOT EXISTS review_attestations (
   error TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
   looks INTEGER NOT NULL DEFAULT 0,
-  updated_at TEXT
+  updated_at TEXT,
+  data TEXT,
+  sig_nonce INTEGER,
+  sig_deadline INTEGER,
+  buyer_sig TEXT
 )"""
+_SIGNING_COLUMNS = (("data", "TEXT"), ("sig_nonce", "INTEGER"), ("sig_deadline", "INTEGER"), ("buyer_sig", "TEXT"))
 ATTEST_ATTEMPTS = 3  # refusals before a row waits for the operator
 PENDING_LOOKS = 20  # sweeps a sent transaction is looked for (about ten minutes) before it counts as stuck
 LATER_LOOKS = 6  # times a payment that the chain does not show yet is asked for again, spaced out (see later_spacing)
@@ -115,6 +125,10 @@ class Reputation:
         self._attesting = asyncio.Lock()
         db.execute(REVIEWS_TABLE)
         db.execute(ATTESTATIONS_TABLE)
+        have = {c["name"] for c in db.query("PRAGMA table_info(review_attestations)")}
+        for name, kind in _SIGNING_COLUMNS:  # a table made before reviews were signed by the buyer
+            if name not in have:
+                db.execute(f"ALTER TABLE review_attestations ADD COLUMN {name} {kind}")
         db.execute(DISPUTES_TABLE)
         db.execute("CREATE INDEX IF NOT EXISTS idx_reviews_provider ON reviews(provider_id, status)")
 
@@ -246,7 +260,68 @@ class Reputation:
         self.db.insert("review_attestations", {
             "review_id": review["id"], "invocation_id": review["invocation_id"], "payment_tx": order["tx_hash"],
             "payment_chain_id": token.chain_id, "pay_to": order.get("pay_to"), "token": token.contract,
-            "status": "waiting", "attempts": 0, "looks": 0, "updated_at": iso_now()})
+            "status": "unsigned", "attempts": 0, "looks": 0, "updated_at": iso_now()})
+
+    async def ticket(self, user: dict[str, Any], review_id: str) -> tuple[int, dict[str, Any]]:
+        """The market vouches for the payment behind one review and says what its buyer has to sign. Only for the
+        account that wrote the review, and only for a review that stands (not one held for a look, not a dropped
+        one): a voucher lets the buyer put the review on-chain without the market, so none is given earlier."""
+        at = self.attester
+        if at is None:
+            return 409, {"error": "onchain_off", "message": "리뷰 체인 기록이 꺼져 있습니다"}
+        async with self._attesting:  # never while a row is being sent
+            r = self.db.one("SELECT * FROM reviews WHERE id = ?", (review_id,))
+            if not r or r["user_id"] != user["id"]:
+                return 404, {"error": "not_found", "message": "내 리뷰가 아닙니다"}
+            if r["status"] != "recorded":
+                return 409, {"error": "review_not_recorded", "message": "기록된 리뷰만 체인에 올릴 수 있습니다"}
+            a = self.db.one("SELECT * FROM review_attestations WHERE review_id = ?", (review_id,))
+            if not a:
+                return 409, {"error": "no_payment_tx", "message": "이 결제에는 체인에서 찾을 결제 거래가 없습니다"}
+            if a["status"] not in ("unsigned", "waiting", "failed", "skipped"):
+                return 409, {"error": "already_out", "message": "이미 체인에 보냈거나 기록된 리뷰입니다", "status": a["status"]}
+            provider = self._provider(r["provider_id"])
+            if not provider:
+                return 409, {"error": "no_seller", "message": "판매자 기록이 없습니다"}
+            try:
+                ok, why, _later = await at.payment_settled(a["payment_tx"], int(a["payment_chain_id"]), r["payer"],
+                                                           a["pay_to"], a["token"])
+                if not ok:
+                    return 409, {"error": "payment_not_found", "message": why}
+                t = await at.ticket(ref=r["invocation_id"], payment_tx=a["payment_tx"],
+                                    payment_chain_id=int(a["payment_chain_id"]), seller=provider["payout_address"],
+                                    payer=r["payer"], amount_usd=r["amount"], score=int(r["score"]), reason=r["reason"],
+                                    now=self.clock().timestamp())
+            except AttestError as e:
+                return 502, {"error": "ticket_failed", "message": str(e)}
+            except ValueError as e:
+                return 422, {"error": "ticket_failed", "message": str(e)}
+            self._set(review_id, status="unsigned", data=t["data"], sig_nonce=t["nonce"], sig_deadline=t["deadline"],
+                      buyer_sig=None, attempts=0, looks=0, error=None)
+            return 200, {"review_id": review_id, "invocation_id": r["invocation_id"], "score": r["score"],
+                         "reason": r["reason"], "amount": r["amount"], "payment_tx": a["payment_tx"],
+                         "payment_chain_id": a["payment_chain_id"], **t}
+
+    async def sign(self, user: dict[str, Any], review_id: str, signature: Any) -> tuple[int, dict[str, Any]]:
+        """Take the buyer's signature over the ticket. It is checked here against the paying wallet, so a wrong
+        one never costs a transaction; the sweep then carries the review to the chain."""
+        at = self.attester
+        if at is None:
+            return 409, {"error": "onchain_off", "message": "리뷰 체인 기록이 꺼져 있습니다"}
+        async with self._attesting:
+            r = self.db.one("SELECT * FROM reviews WHERE id = ?", (review_id,))
+            if not r or r["user_id"] != user["id"]:
+                return 404, {"error": "not_found", "message": "내 리뷰가 아닙니다"}
+            a = self.db.one("SELECT * FROM review_attestations WHERE review_id = ?", (review_id,))
+            if r["status"] != "recorded" or not a or not a["data"] or a["status"] != "unsigned":
+                return 409, {"error": "no_ticket", "message": "서명할 리뷰가 없습니다. 먼저 ticket 을 받으세요"}
+            try:
+                at.signed_by_payer(ref=r["invocation_id"], data=a["data"], signature=signature, payer=r["payer"],
+                                   nonce=int(a["sig_nonce"]), deadline=int(a["sig_deadline"]))
+            except (ValueError, TypeError) as e:
+                return 422, {"error": "bad_signature", "message": str(e)}
+            self._set(review_id, status="waiting", buyer_sig=signature, attempts=0, looks=0, error=None)
+        return 200, {"review_id": review_id, "onchain": self.onchain_view(review_id)}
 
     def decide(self, review_id: str, accept: bool) -> dict[str, Any] | None:
         """The operator releases or drops a held review, or withdraws a recorded one (a review that turned out to
@@ -263,7 +338,9 @@ class Reputation:
               "((a.status = 'waiting' AND r.status = 'recorded') OR a.status IN ('pending', 'revoke_pending') "
               # a dropped review is followed as long as a record of it exists or a transaction for one ever went out
               "OR (r.status = 'dropped' AND (a.status IN ('recorded', 'failed', 'stuck') "
-              "OR (a.status = 'waiting' AND a.tx_hash IS NOT NULL))))")
+              "OR (a.status = 'waiting' AND a.tx_hash IS NOT NULL) "
+              # a voucher is out: the buyer could still put this review on-chain without us
+              "OR (a.status IN ('unsigned', 'waiting') AND a.data IS NOT NULL))))")
 
     def retry_attestation(self, review_id: str) -> bool:
         """The operator asks for another try at a record that failed, was skipped or got stuck."""
@@ -329,7 +406,7 @@ class Reputation:
         tx = a["revoke_tx"] if revoking else a["tx_hash"]
         try:
             state = await at.review_state(a["invocation_id"])
-            done = state == REVOKED_UID if revoking else state not in (ZERO_UID, REVOKED_UID)
+            done = state == VOIDED_UID if revoking else state not in (ZERO_UID, VOIDED_UID)
             mined = None if done or not tx else await at.receipt_ok(tx)
         except AttestError as e:
             self._set(rid, error=str(e))
@@ -353,13 +430,19 @@ class Reputation:
         if a["review_status"] == "dropped":
             # whatever this row says, the chain decides whether there is something to revoke
             state = await at.review_state(ref)
-            if state == REVOKED_UID:
+            if state == VOIDED_UID:
                 self._set(rid, status="revoked", error=None)
             elif state == ZERO_UID:
                 # a uid on the row: the chain showed this record once (it may have been written by a transaction
                 # this row never knew), so a zero now is a node that is behind
                 mined = True if a["uid"] else await at.receipt_ok(a["tx_hash"]) if a["tx_hash"] else False
-                if mined is False:  # no write ever went out, or the one that did was reverted
+                if mined is False and a["data"]:
+                    # nothing of ours reached the chain, but the voucher we gave is out: close the payment so
+                    # the buyer cannot use it to write this review without us
+                    out = await at.void(ref, close=True,
+                                        on_sent=lambda h: self._set(rid, status="revoke_pending", revoke_tx=h, looks=0))
+                    self._set(rid, status="revoked", error=None, **({"revoke_tx": out["tx_hash"]} if out["tx_hash"] else {}))
+                elif mined is False:  # no write ever went out and no voucher either, or the write was reverted
                     self._set(rid, status="skipped", error="버린 리뷰입니다. 체인에 기록되지 않았습니다")
                 elif int(a["looks"] or 0) + 1 < PENDING_LOOKS:
                     # a write is out and may still land (None), or it succeeded and the node that answered the
@@ -369,7 +452,7 @@ class Reputation:
                     self._set(rid, status="revoke_stuck", looks=0,
                               error=f"기록 거래 {a['tx_hash']} 의 결과가 체인 상태에 보이지 않습니다. 기록됐다면 취소해야 하니 다시 확인하세요")
             else:
-                out = await at.revoke(ref, on_sent=lambda h: self._set(rid, status="revoke_pending", revoke_tx=h, looks=0))
+                out = await at.void(ref, on_sent=lambda h: self._set(rid, status="revoke_pending", revoke_tx=h, looks=0))
                 self._set(rid, status="revoked", error=None, **({"revoke_tx": out["tx_hash"]} if out["tx_hash"] else {}))
             return
         provider = self._provider(a["provider_id"])
@@ -386,10 +469,16 @@ class Reputation:
             else:
                 self._set(rid, status="skipped", error=why, looks=0)
             return
-        out = await at.attest(ref=ref, payment_tx=a["payment_tx"], payment_chain_id=int(a["payment_chain_id"]),
-                              seller=provider["payout_address"], payer=a["payer"], amount_usd=a["amount"],
-                              score=int(a["score"]), reason=a["reason"],
-                              on_sent=lambda h: self._set(rid, status="pending", tx_hash=h, looks=0))
+        if not a["data"] or not a["buyer_sig"]:  # nothing to carry until the buyer has signed
+            self._set(rid, status="unsigned", error=None, looks=0)
+            return
+        try:
+            out = await at.attest(ref=ref, data=a["data"], signature=a["buyer_sig"], payer=a["payer"],
+                                  nonce=int(a["sig_nonce"]), deadline=int(a["sig_deadline"]), now=self.clock().timestamp(),
+                                  on_sent=lambda h: self._set(rid, status="pending", tx_hash=h, looks=0))
+        except AttestStale as e:  # nothing was sent: the buyer signs again on a new ticket
+            self._set(rid, status="unsigned", buyer_sig=None, error=str(e), looks=0)
+            return
         self._set(rid, status="recorded", uid=out["uid"], error=None,
                   **({"tx_hash": out["tx_hash"]} if out["tx_hash"] else {}))
 

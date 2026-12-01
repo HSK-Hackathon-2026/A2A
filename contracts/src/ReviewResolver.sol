@@ -206,15 +206,21 @@ contract ReviewResolver {
 
     // ------------------------------------------------------------------ gate
     /// @notice Take a review out of the count (a refund, a dispute). The payment stays closed to further reviews.
+    /// A payment that has no review yet can be closed the same way: when the market withdraws a review it already
+    /// vouched for, the voucher that is out can no longer be used. Nothing was counted, so nothing is subtracted.
     function voidReview(bytes32 paymentRef) external {
         if (!isGate[msg.sender]) revert NotGate();
         bytes32 uid = reviewOf[paymentRef];
-        if (uid == bytes32(0) || uid == VOIDED) revert UnknownReview();
-        Review memory r = abi.decode(IEASRead(eas).getAttestation(uid).data, (Review));
-        reviewOf[paymentRef] = VOIDED; // still set: the payment cannot be reviewed again, nor voided twice
-        reviewCount[r.seller] -= 1;
-        scoreSum[r.seller] -= r.score;
-        emit ReviewVoided(paymentRef, r.seller, uid, msg.sender);
+        if (paymentRef == bytes32(0) || uid == VOIDED) revert UnknownReview();
+        reviewOf[paymentRef] = VOIDED; // the payment cannot be reviewed again, nor voided twice
+        address seller;
+        if (uid != bytes32(0)) {
+            Review memory r = abi.decode(IEASRead(eas).getAttestation(uid).data, (Review));
+            seller = r.seller;
+            reviewCount[seller] -= 1;
+            scoreSum[seller] -= r.score;
+        }
+        emit ReviewVoided(paymentRef, seller, uid, msg.sender);
     }
 
     // ------------------------------------------------------------------ owner

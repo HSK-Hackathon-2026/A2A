@@ -128,7 +128,7 @@ def test_the_review_is_the_paying_wallets_and_names_that_payment(stack):
     assert row["payer"].lower() == STATE["payer"].lower()  # the wallet that paid, not the account's market wallet
     noted = rep.db.one("SELECT * FROM review_attestations WHERE invocation_id = ?", (inv,))
     assert noted["payment_tx"] == STATE["paid"]["receipt"]["tx_hash"] and noted["payment_chain_id"] == 11155111
-    assert noted["pay_to"] == TREASURY and noted["status"] == "waiting"
+    assert noted["pay_to"] == TREASURY and noted["status"] == "unsigned"
 
 
 def test_a_seller_cannot_buy_from_itself_and_an_account_pays_from_one_wallet(stack):
