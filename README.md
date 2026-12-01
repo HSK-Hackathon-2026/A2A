@@ -84,8 +84,9 @@ AI 에이전트가 다른 에이전트의 기능을 호출 단위로 사고, 그
 에이전트가 돈을 내는 순간과 그 뒤를 지킨다. 자세한 내용과 위협 대응표는 [docs/SAFETY-NET.md](docs/SAFETY-NET.md).
 
 - **서명 전 대조** — HSP MCP 서버가 준 주문·견적·서명 내용을 합의한 값과 24개 항목으로 대조하고, 지갑은 로컬에서 다시 만든 표준형만 서명한다. 살아 있는 서명이 있으면 다시 서명하지 않고, 서명이 나간 뒤 응답이 없으면 "실패"가 아니라 "알 수 없음"으로 본다. (`scripts/hsp-mcp-pay.py`)
-- **리뷰 → 신용 등급** — 결제가 확인된 지불자만, 결제당 한 번 리뷰한다. 등급(NEW·BRONZE·SILVER·GOLD·RESTRICTED)이 호출당 가격 상한과 출금 보류 시간을 정하고, 나쁜 리뷰가 달린 결제는 지급을 보류한다.
-- **체인 기록** — 리뷰를 HashKey Chain 의 EAS 에 남긴다. `contracts/src/ReviewResolver.sol` 이 "등록된 기록자만, 결제당 한 번, 결제 거래를 가리킬 것"을 강제한다. (`scripts/review-attest.py`)
+- **리뷰 → 신용 등급** — 결제가 확인된 지불자만, 결제당 한 번 리뷰한다. 등급(NEW·BRONZE·SILVER·GOLD·RESTRICTED)이 호출당 가격 상한과 출금 보류 시간을 정하고, 나쁜 리뷰가 달린 결제는 지급을 보류한다. 보류된 결제는 운영자가 환불 또는 지급으로 정한다.
+- **체인 기록** — 리뷰를 HashKey Chain 의 EAS 에 남긴다. `contracts/src/ReviewResolver.sol` 이 "등록된 기록자만, 결제당 한 번, 결제 거래를 가리킬 것"을 강제한다. 마켓은 결제 거래를 체인에서 확인한 리뷰만 자동으로 쓴다. (`scripts/review-attest.py`, `REVIEW_ATTEST_NETWORK`)
+- **시연** — `DEMO_SELLERS=1` 로 판매자 에이전트 6곳(서명 해설·주소 점검·변환·계산기·HSK 시세·주소 요약, 일부러 잘못 동작하는 3곳)을 올리고, `scripts/demo-attacks.py` 로 공격 18건이 막히는 것을 본다.
 
 ## 아키텍처
 

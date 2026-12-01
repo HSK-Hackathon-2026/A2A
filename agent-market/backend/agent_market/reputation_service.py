@@ -174,11 +174,14 @@ class Reputation:
 
     def submit(self, user: dict[str, Any], invocation_id: str, *, order: dict[str, Any] | None,
                score: Any = None, reason: Any = None, agent_output: str | None = None,
-               human: bool = True) -> tuple[int, dict[str, Any]]:
+               human: bool = True, paid_by: str | None = None) -> tuple[int, dict[str, Any]]:
         """Record a review of one paid invocation. ``order`` is the paywall's order for it, freshly refreshed by
         the caller. With ``agent_output`` the score and reason are read from an AI reviewer's raw answer.
         ``human`` is how the caller authenticated. Who wrote a review is decided by that, not by which fields the
-        request used: a program holding an API token is an agent even when it fills in score and reason itself."""
+        request used: a program holding an API token is an agent even when it fills in score and reason itself.
+        ``paid_by`` is for a call paid from a wallet the market does not keep (the HSP MCP rail): the address HSP
+        reported as the payer, taken from the market's own order record. The account that placed that order
+        reviews as that wallet; everyone else is, as always, not the payer."""
         checks: list[Check] = []
         source = "human" if human and agent_output is None else "agent"
         if agent_output is not None:
@@ -190,6 +193,10 @@ class Reputation:
         agent = self.db.one("SELECT id, provider_id FROM agents WHERE id = ?", (inv["agent_id"],)) if inv else None
         provider = self._provider(agent["provider_id"]) if agent else None
         payer = self.db.one("SELECT wallet_address FROM users WHERE id = ?", (inv.get("user_id") or "",)) if inv else None
+        reviewer = user.get("wallet_address") or ""
+        if inv and paid_by:
+            payer = {"wallet_address": paid_by}
+            reviewer = paid_by if user["id"] == inv.get("user_id") else reviewer
         payment = seller = None
         if inv and provider and payer and payer.get("wallet_address"):
             # paid and delivered: the call succeeded and the paywall still holds the payment (not refunded)
@@ -198,7 +205,10 @@ class Reputation:
             payment = PaymentFact(invocation_id, payer["wallet_address"], provider["payout_address"], inv["amount"],
                                   status or "", None, parse_iso(inv.get("paid_at")))
             seller = self._seller(provider)
-        draft = ReviewDraft(invocation_id, user.get("wallet_address") or "", seller.seller_id if seller else "",
+            if paid_by and provider.get("owner_user_id") == inv.get("user_id"):
+                # the seller's own account ordered this call: whatever wallet paid, it is the seller's
+                seller = Seller(seller.seller_id, seller.pay_to, (*seller.own_wallets, paid_by))
+        draft = ReviewDraft(invocation_id, reviewer, seller.seller_id if seller else "",
                             score, reason if isinstance(reason, str) else "")
         seen = [r["invocation_id"] for r in self.db.query("SELECT invocation_id FROM reviews WHERE invocation_id = ?",
                                                           (invocation_id,))]

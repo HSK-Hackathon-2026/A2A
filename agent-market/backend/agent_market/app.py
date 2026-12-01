@@ -21,7 +21,9 @@ from hspkit.attester import ReviewAttester
 from hspkit.canonical import fmt_amount, to_decimal
 from hspkit.db import Database
 from hspkit.guard_client import GuardError
+from hspkit.hsp_mcp import HspMcpClient
 from hspkit.llm import LlmClient
+from hspkit.networks import find_token
 from hspkit.runtime import HspRuntime, MerchantSpec
 from hspkit.util import env_int, iso_now
 from hspkit.web import mount_spa
@@ -38,6 +40,7 @@ from .guard_routes import build_router as build_guard_router
 from .http_agent import verify_market_signature
 from .market import MERCHANT_KEY, Market
 from .mcp_bridge import MarketBackend
+from .mcp_rail import McpRail
 from .mcp_server import build_server, sync_skills
 from .openai_api import build_router as build_openai_router
 from .reputation_service import Reputation
@@ -134,6 +137,11 @@ class ChatMsgIn(BaseModel):
     text: str
 
 
+class HspOrderIn(BaseModel):
+    input: dict[str, Any] = {}
+    payer: str  # the wallet that will pay the HSP order
+
+
 class ReviewIn(BaseModel):
     invocation_id: str
     score: StrictInt | None = None
@@ -186,6 +194,25 @@ def review_attester() -> ReviewAttester | None:
     return attester
 
 
+def mcp_rail(db: Database, market: Market) -> McpRail | None:
+    """Calls can also be paid through HSP's Agentic Payment MCP server when the operator names the team and the
+    receiving address: ``HSP_MCP_MERCHANT`` and ``HSP_MCP_PAY_TO`` (token: ``HSP_MCP_NETWORK``/``HSP_MCP_COIN``,
+    default sepolia USDC; server and proxy: ``HSP_MCP_URL``, ``HSP_PROXY_URL``)."""
+    merchant, pay_to = os.environ.get("HSP_MCP_MERCHANT"), os.environ.get("HSP_MCP_PAY_TO")
+    if not merchant and not pay_to:
+        return None
+    token = find_token(os.environ.get("HSP_MCP_NETWORK", "sepolia"), os.environ.get("HSP_MCP_COIN", "USDC"))
+    try:
+        if not merchant or not pay_to or token is None:
+            raise ValueError("HSP_MCP_MERCHANT, HSP_MCP_PAY_TO 와 지원하는 토큰이 모두 필요합니다")
+        rail = McpRail(db, market, HspMcpClient, merchant=merchant, pay_to=pay_to, token=token)
+    except ValueError as e:
+        log.warning("HSP MCP 결제 경로 꺼짐: %s", e)
+        return None
+    log.info("HSP MCP 결제 경로 켜짐: %s → %s (%s %s)", merchant, pay_to, token.network, token.coin)
+    return rail
+
+
 def create_app(data_dir: str | Path | None = None, public_url: str | None = None,
                gateway_url: str | None = None) -> FastAPI:
     port = env_int("PORT", 4100)
@@ -203,6 +230,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     market = Market(db, rt, llm, data / "media", public)
     # reviews of paid calls → credit tier → price ceiling per call and payout hold for user-registered providers
     market.reputation = reputation = Reputation(db, attester=review_attester())
+    rail = mcp_rail(db, market)
     background: set[asyncio.Task] = set()
 
     def attest_soon() -> None:
@@ -343,6 +371,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
                   description="Pay-per-call AI agent marketplace on HSP (x402 / AP2 mandates).")
     app.state.market = market
     app.state.reputation = reputation
+    app.state.mcp_rail = rail
     app.state.guard = guard
     app.state.auth = auth
     app.add_middleware(McpDispatch, mcp_app=mcp_app)
@@ -657,6 +686,23 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     async def settle(user: dict = Depends(admin)) -> list:
         return await market.run_settlement()
 
+    # ------------------------------------------------------------ HSP MCP rail
+    @app.post("/api/v1/agents/{agent_id}/hsp-order")
+    async def hsp_order(agent_id: str, body: HspOrderIn, user: dict = Depends(actor)) -> JSONResponse:
+        """Open an HSP order for one call. The buyer pays it from its own wallet, then redeems the result."""
+        if app.state.mcp_rail is None:
+            raise HTTPException(409, "HSP MCP 결제 경로가 꺼져 있습니다")
+        status, out = await app.state.mcp_rail.create(user, agent_id, body.input, body.payer)
+        return JSONResponse(out, status_code=status)
+
+    @app.post("/api/v1/invocations/{invocation_id}/redeem")
+    async def redeem(invocation_id: str, user: dict = Depends(actor)) -> JSONResponse:
+        """The result of a call paid through HSP, once HSP reports that payment."""
+        if app.state.mcp_rail is None:
+            raise HTTPException(409, "HSP MCP 결제 경로가 꺼져 있습니다")
+        status, out = await app.state.mcp_rail.redeem(user, invocation_id)
+        return JSONResponse(out, status_code=status)
+
     # ------------------------------------------------------------ reviews / credit
     @app.post("/api/v1/me/reviews")
     async def add_review(body: ReviewIn, request: Request, user: dict = Depends(actor)) -> JSONResponse:
@@ -664,9 +710,15 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         user = await ensure_user_wallet(user)
         ctx = auth.context(request)
         inv = market.invocation(body.invocation_id)
-        order = await rt.paywalls[MERCHANT_KEY].refresh(inv["payment_id"]) if inv and inv.get("payment_id") else None
+        rail = app.state.mcp_rail
+        paid_by = None
+        if inv and rail is not None and rail.order(inv["id"]):  # paid through HSP MCP: our record of that order
+            order = rail.paid_order(inv["id"])
+            paid_by = order["payer"] if order else None
+        else:
+            order = await rt.paywalls[MERCHANT_KEY].refresh(inv["payment_id"]) if inv and inv.get("payment_id") else None
         status, out = reputation.submit(user, body.invocation_id, order=order, score=body.score, reason=body.reason,
-                                        agent_output=body.agent_output, human=bool(ctx and ctx.human))
+                                        agent_output=body.agent_output, human=bool(ctx and ctx.human), paid_by=paid_by)
         if status == 201:
             attest_soon()
         return JSONResponse(out, status_code=status)

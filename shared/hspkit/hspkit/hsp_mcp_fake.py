@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -275,8 +276,16 @@ class FakeHspMcp:
             o["status"] = _STATUSES[min(o["queries"], len(_STATUSES) - 1)]
             o["queries"] += 1
         sub = next((s for s in self.submitted if s["flow_id"] == o["flow_id"]), {})
+        method = o["contents"]["payment_request"]["method_data"][0]["data"]
+        broadcast = bool(sub) and o["status"] not in ("payment-required", "payment-submitted")
         return {"merchant_name": o["merchant_name"], "expected_merchant_name": expected_merchant_name,
                 "payment_request_id": o["payment_request_id"], "flow_id": o["flow_id"], "status": o["status"],
                 "attribution_verified": self.tamper.get("attribution", o["merchant_name"] == expected_merchant_name),
+                # field names as in the QA server's output schema for query_payment
                 "payment": {"gas_fee_advanced": True, "payer_address": sub.get("from"),
-                            "to_pay_address": sub.get("to"), "pay_amount": str(sub.get("value", ""))}}
+                            "to_pay_address": sub.get("to"), "pay_amount": str(sub.get("value", "")),
+                            "chain": f"eip155:{method['chain_id']}", "network": method["network"],
+                            "token": method["coin"], "token_address": method["contract_address"],
+                            "usd_amount": o["contents"]["payment_request"]["details"]["total"]["amount"]["value"],
+                            "tx_signature": "0x" + hashlib.sha256(o["flow_id"].encode()).hexdigest() if broadcast else "",
+                            **self.tamper.get("payment", {})}}
