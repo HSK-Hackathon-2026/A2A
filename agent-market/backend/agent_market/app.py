@@ -31,6 +31,8 @@ from .agent import UserAgent
 from .auth import CSRF_COOKIE, SESSION_COOKIE, SESSION_DAYS, TOKEN_TTL_DAYS, Auth
 from .calls import CallJobs
 from .chat import ChatService
+from .demo_sellers import ChainData, seed_demo_sellers
+from .demo_sellers import build_router as build_demo_router
 from .guard import RULES, EmbeddedGuard
 from .guard_routes import build_router as build_guard_router
 from .http_agent import verify_market_signature
@@ -275,8 +277,12 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
             except Exception:  # noqa: BLE001
                 log.exception("housekeeping failed")
 
+    demo_sellers = os.environ.get("DEMO_SELLERS") == "1"  # the demo's seller line-up and its labelled history
+
     async def seed_and_sync() -> None:
         await seed_demo()
+        if demo_sellers:
+            await seed_demo_sellers(auth, market, db, EXAMPLES, public, ensure_user_wallet)
         sync_skills(mcp_server, backend)
 
     # automatic provider settlement: every SETTLEMENT_INTERVAL_SEC (0 = off) pay providers owed ≥ SETTLEMENT_MIN_USD,
@@ -768,6 +774,9 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
             raise HTTPException(400, f"지원하지 않는 단위: {f} → {t}")
         return {"output": {"value": v, "from": f, "to": t, "result": round(out, 6)}}
 
+    if demo_sellers:
+        app.state.chain_data = ChainData()
+        app.include_router(build_demo_router(app.state.chain_data))
     mount_spa(app, ROOT / "frontend" / "dist", "Agent Market")
     return app
 

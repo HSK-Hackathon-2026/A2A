@@ -48,7 +48,7 @@ TWA_TYPES = ["address", "address", "uint256", "uint256", "uint256", "bytes32", "
 # Testnet only. Mainnet (chain id 177) is deliberately absent: this sandbox never moves real funds.
 CHAINS: dict[str, dict[str, Any]] = {
     "hashkey-testnet": {"chain_id": 133, "label": "HashKey Chain Testnet", "native": "HSK",
-                        "rpc_url": "https://testnet.hsk.xyz", "explorer_url": "https://testnet-explorer.hsk.xyz",
+                        "rpc_url": "https://testnet.hsk.xyz", "explorer_url": "https://testnet-explorer.hskchain.net",
                         "faucet_url": "https://faucet.hsk.xyz"},
 }
 DEFAULT_RELAYER_KEY_FILE = Path(__file__).resolve().parents[2] / ".secrets" / "hsk-relayer.json"
@@ -193,7 +193,7 @@ class ChainConfig:
     network: str = "hashkey-testnet"
     chain_id: int = 133
     rpc_url: str = "https://testnet.hsk.xyz"
-    explorer_url: str = "https://testnet-explorer.hsk.xyz"
+    explorer_url: str = "https://testnet-explorer.hskchain.net"
     gas_multiplier: float = 1.25
     timeout: float = 15.0
 

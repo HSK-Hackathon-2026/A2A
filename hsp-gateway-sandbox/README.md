@@ -97,7 +97,7 @@ treasury 환불·공급자 정산(`POST /sandbox/chain/transfer`)도 같은 방�
 |---|---|---|
 | `CHAIN_MODE` | `simulated` | `hashkey-testnet` 이면 실제 체인 |
 | `HSK_RPC_URL` | `https://testnet.hsk.xyz` | JSON-RPC |
-| `HSK_EXPLORER_URL` | `https://testnet-explorer.hsk.xyz` | tx·주소 링크 |
+| `HSK_EXPLORER_URL` | `https://testnet-explorer.hskchain.net` | tx·주소 링크 |
 | `HSK_RELAYER_KEY_FILE` | `hsp-gateway-sandbox/.secrets/hsk-relayer.json` | relayer 키 파일(권한 0600, 처음 실행할 때 생성). `data/` 밖에 있어 `reset-data.sh` 로 지워지지 않습니다 |
 | `HSK_RELAYER_KEY` | – | 키 파일 대신 쓸 키(이미 자금이 있는 테스트넷 키를 쓸 때) |
 | `CHAIN_FAUCET_AMOUNT` | `1` | 온체인 faucet 1회 상한(토큰 단위). `0` 이면 끔 |

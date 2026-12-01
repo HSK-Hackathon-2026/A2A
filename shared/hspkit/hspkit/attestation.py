@@ -31,7 +31,7 @@ ZERO32 = b"\x00" * 32
 _UINT64 = 2**64
 # where reviews can be written: EAS is predeployed on both
 REVIEW_NETWORKS: dict[str, dict[str, Any]] = {
-    "hashkey-testnet": {"chain_id": 133, "rpc": "https://testnet.hsk.xyz", "explorer": "https://testnet-explorer.hsk.xyz"},
+    "hashkey-testnet": {"chain_id": 133, "rpc": "https://testnet.hsk.xyz", "explorer": "https://testnet-explorer.hskchain.net"},
     "hashkey": {"chain_id": 177, "rpc": "https://mainnet.hsk.xyz", "explorer": "https://hsk.blockscout.com", "mainnet": True},
 }
 
