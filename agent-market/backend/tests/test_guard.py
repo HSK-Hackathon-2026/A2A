@@ -3,7 +3,7 @@
 1. Engine end-to-end (ported from the former stand-alone service): provider paywall (402) → PayingClient →
    embedded guard (policy + signing, in-process transport) → HSP gateway sandbox; blocks, approvals, refunds.
 2. HspRuntime on top of the embedded guard (treasury, paywall, refund).
-3. The user-facing guard of 대화형 에이전트: overview, decision log, policy / freeze / reset, approvals,
+3. The user-facing guard (Delego): overview, decision log, policy / freeze / reset, approvals,
    per-session decisions and the agent's read-only guard answer.
 """
 import asyncio
@@ -254,7 +254,7 @@ def test_runtime_end_to_end(tmp_path):
         gw.stop()
 
 
-# ====================================================================== 3. user-facing guard of 대화형 에이전트
+# ====================================================================== 3. user-facing guard (Delego)
 def _codes(d: dict) -> set[str]:
     return {v["code"] for v in d.get("violations") or []}
 
@@ -265,9 +265,10 @@ def test_guard_overview_and_human_controls(stack):
     assert ov["embedded"] is True and ov["mode"] == "sandbox"
     pol = ov["wallet"]["policy"]
     assert pol["max_per_tx_usd"] == "1.00" and pol["require_approval_over_usd"] == "0.08"
-    assert pol["allowed_merchants"] == ["Agent Market"] and ov["default_policy"]["daily_limit_usd"] == "10.00"
+    assert pol["allowed_merchants"] == ["AgentPort"] and ov["default_policy"]["daily_limit_usd"] == "10.00"
     assert {"PER_TX_LIMIT", "SCOPE_BUDGET", "APPROVAL_THRESHOLD", "WALLET_FROZEN"} <= {r["code"] for r in ov["rules"]}
-    assert any(m["name"] == "Agent Market" and m["pay_to"] for m in ov["merchants"])
+    assert any(m["name"] == "AgentPort" and m["pay_to"] for m in ov["merchants"])
+    assert not any(m["name"] == "Agent Market" for m in ov["merchants"])
     assert {"decisions", "blocked", "spent_24h_usd", "daily_remaining_usd", "channels"} <= set(ov["stats"])
     system = c.get("/api/v1/system").json()
     assert system["hsp"]["guard"]["embedded"] is True and "guard_url" not in system["hsp"]
@@ -276,11 +277,11 @@ def test_guard_overview_and_human_controls(stack):
     w = c.put("/api/v1/me/policy", json={"max_per_tx_usd": "0.001", "allowed_tokens": ["usdc", "USDC"]}).json()
     assert w["policy"]["max_per_tx_usd"] == "0.001" and w["policy"]["allowed_tokens"] == ["USDC"]
     res = c.post("/api/v1/me/calls", json={"agent_id": "translator-lite",
-                                            "input": {"text": "안녕하세요", "target_lang": "en"}, "wait": True}).json()
+                                            "input": {"text": "Hello", "target_lang": "ko"}, "wait": True}).json()
     assert res["status"] == "blocked" and "PER_TX_LIMIT" in _codes(res["decision"])
     did = res["decision"]["decision_id"]
     d = c.get(f"/api/v1/me/decisions/{did}").json()
-    assert d["result"] == "deny" and d["signature"] is None and d["channel"] == "web" and d["channel_label"] == "웹"
+    assert d["result"] == "deny" and d["signature"] is None and d["channel"] == "web" and d["channel_label"] == "Web"
     assert any(x["decision_id"] == did for x in c.get("/api/v1/me/decisions", params={"result": "deny"}).json())
     assert all(x["channel"] == "web" for x in c.get("/api/v1/me/decisions", params={"channel": "web"}).json())
 
@@ -288,7 +289,7 @@ def test_guard_overview_and_human_controls(stack):
     c.post("/api/v1/me/guard/policy/reset")
     assert c.post("/api/v1/me/guard/freeze", json={"frozen": True}).json()["frozen"] is True
     res = c.post("/api/v1/me/calls", json={"agent_id": "translator-lite",
-                                            "input": {"text": "동결", "target_lang": "en"}, "wait": True}).json()
+                                            "input": {"text": "Frozen", "target_lang": "ko"}, "wait": True}).json()
     assert res["status"] == "blocked" and "WALLET_FROZEN" in _codes(res["decision"])
     assert c.post("/api/v1/me/guard/freeze", json={"frozen": False}).json()["frozen"] is False
 
@@ -301,7 +302,7 @@ def test_guard_overview_and_human_controls(stack):
 
     stats = c.get("/api/v1/me/guard").json()["stats"]
     assert stats["blocked"] >= 2 and any(v["code"] == "WALLET_FROZEN" for v in stats["violation_codes"])
-    assert any(ch["channel"] == "web" and ch["label"] == "웹" for ch in stats["channels"])
+    assert any(ch["channel"] == "web" and ch["label"] == "Web" for ch in stats["channels"])
 
     # another user cannot read this wallet's decisions
     other = login(stack["market"].url, "provider", "provider1234")
@@ -311,15 +312,15 @@ def test_guard_overview_and_human_controls(stack):
 
 def test_chat_session_decisions_and_approval_from_guard(stack):
     c = login(stack["market"].url)
-    s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.50", "title": "가드 승인"}).json()
-    run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages", json={"text": "HD 고화질로 고양이 그림 그려줘"}).json()
+    s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.50", "title": "Guard approval"}).json()
+    run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages", json={"text": "Draw a cat in HD quality"}).json()
     end, appr = time.time() + 40, None
     while time.time() < end and not appr:
         pend = c.get("/api/v1/me/approvals").json()
         appr = next((a for a in pend if a["decision"].get("session_id") == s["id"]), None)
         time.sleep(0.3)
     assert appr, "chat payment should wait for a human approval"
-    assert appr["decision"]["channel"] == "chat" and appr["decision"]["session_title"] == "가드 승인"
+    assert appr["decision"]["channel"] == "chat" and appr["decision"]["session_title"] == "Guard approval"
     ok = c.post(f"/api/v1/me/approvals/{appr['id']}/approve", json={}).json()
     assert ok["execution_status"] == "executed" and ok["tx_hash"]
     end = time.time() + 60
@@ -343,7 +344,7 @@ def test_chat_session_decisions_and_approval_from_guard(stack):
 def test_agent_answers_guard_questions_without_paying(stack):
     c = login(stack["market"].url)
     s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.30"}).json()
-    run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages", json={"text": "이번 대화 예산 얼마 남았어?"}).json()
+    run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages", json={"text": "How much budget is left in this conversation?"}).json()
     end, r = time.time() + 30, {}
     while time.time() < end:
         r = c.get(f"/api/v1/chat/runs/{run['run_id']}").json()
@@ -351,7 +352,7 @@ def test_agent_answers_guard_questions_without_paying(stack):
             break
         time.sleep(0.3)
     answer = next(e["content"] for e in r["events"] if e["type"] == "assistant")
-    assert "지출 정책 가드" in answer and "$0.30" in answer and "사람만" in answer
+    assert "Spend Guard" in answer and "$0.30" in answer and "Only you" in answer
     assert not any(e["type"] == "tool_call" for e in r["events"])
 
 
@@ -368,11 +369,11 @@ def test_mcp_approval_link_points_to_guard(stack):
     async def mcp_hd():  # a genuine MCP delegated call (the channel is never taken from a request body)
         http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {tok}"}, timeout=120)
         async with Client(streamable_http_client(f"{base}/mcp", http_client=http)) as m:
-            return await m.call_tool("skill_image_gen", {"prompt": "등대", "quality": "hd"})
+            return await m.call_tool("skill_image_gen", {"prompt": "a lighthouse", "quality": "hd"})
 
     res = asyncio.run(mcp_hd())
     st = (res.meta or {}).get(mp.META_STATUS) or {}
-    assert "/chat/guard?approval=" in str(st.get("approvalUrl"))
+    assert "/delego/guard?approval=" in str(st.get("approvalUrl"))
     end, appr = time.time() + 30, None
     while time.time() < end and not appr:
         appr = next((a for a in c.get("/api/v1/me/approvals").json() if a["decision"]["channel"] == "mcp"), None)
@@ -380,6 +381,7 @@ def test_mcp_approval_link_points_to_guard(stack):
     assert appr and appr["id"] == st.get("approvalId")
     rej = c.post(f"/api/v1/me/approvals/{appr['id']}/reject", json={"note": "no"}).json()
     assert rej["execution_status"] == "rejected"
-    from agent_market import mcp_bridge
-    src = Path(mcp_bridge.__file__).read_text(encoding="utf-8")
-    assert "/chat/guard?approval=" in src and "/wallet?approval=" not in src
+    from agent_market import mcp_bridge, mcp_server
+    for mod in (mcp_bridge, mcp_server):                     # approval links point at the Delego guard console
+        src = Path(mod.__file__).read_text(encoding="utf-8")
+        assert "/delego/guard?approval=" in src and "/chat/guard?approval=" not in src and "/wallet?approval=" not in src

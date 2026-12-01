@@ -1,4 +1,4 @@
-"""Agent Market on the gateway's on-chain mode (CHAIN_MODE=hashkey-testnet) against an in-memory HashKey Chain.
+"""AgentPort on the gateway's on-chain mode (CHAIN_MODE=hashkey-testnet) against an in-memory HashKey Chain.
 
 Every money movement is a transferWithAuthorization relayed to the USDC contract. The fake chain verifies each one the
 way FiatToken does. Covered: paid call (payer wallet → treasury), automatic refund (treasury → payer), and provider
@@ -64,7 +64,7 @@ def test_paid_call_refund_and_settlement_move_real_usdc(onchain):
     treasury = demo.get("/api/v1/system").json()["hsp"]["treasury"]
 
     # 1) paid call: the payer's Payment Mandate signature moves USDC wallet → treasury on chain
-    ok = demo.post("/api/v1/me/calls", json={"agent_id": "web-search", "input": {"query": "온체인"}, "wait": True}).json()
+    ok = demo.post("/api/v1/me/calls", json={"agent_id": "web-search", "input": {"query": "on-chain"}, "wait": True}).json()
     assert ok["status"] == "succeeded", ok
     pay = _relayed(fake, ok["receipt"]["tx_hash"])
     assert pay["from"].lower() == wallet.lower() and pay["to"].lower() == treasury.lower() and pay["value"] == 11_000
@@ -74,7 +74,7 @@ def test_paid_call_refund_and_settlement_move_real_usdc(onchain):
     # 2) the provider's code fails → the treasury refunds the payer on chain
     prov = login(base, "provider", "provider1234")
     code = "def run(input):\n    if input.get('fail'):\n        raise ValueError('boom')\n    return {'ok': True}\n"
-    reg = prov.post("/api/v1/agents", json={"kind": "python", "name": "On-chain Fail", "category": "테스트",
+    reg = prov.post("/api/v1/agents", json={"kind": "python", "name": "On-chain Fail", "category": "Test",
                                             "pricing": {"model": "per_call", "price": "0.02"}, "code": code,
                                             "sample_input": {"x": 1}})
     assert reg.status_code == 201, reg.text

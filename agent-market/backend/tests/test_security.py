@@ -46,7 +46,7 @@ def test_api_token_cannot_use_human_only_controls(stack):
     t = _bearer(base, tok["token"])
     assert t.get("/api/v1/me/guard").status_code == 200                                 # read
     paid = t.post("/api/v1/me/calls", json={"agent_id": "translator-lite", "wait": True,
-                                            "input": {"text": "토큰 결제", "target_lang": "en"}}).json()
+                                            "input": {"text": "Token payment", "target_lang": "ko"}}).json()
     assert paid["status"] == "succeeded"                                                # pay
     for method, path, body in (("PUT", "/api/v1/me/policy", {"max_per_tx_usd": "50.00"}),
                                ("POST", "/api/v1/me/guard/policy/reset", {}),
@@ -54,9 +54,9 @@ def test_api_token_cannot_use_human_only_controls(stack):
                                ("POST", "/api/v1/me/tokens", {"label": "escalate"}),
                                ("DELETE", f"/api/v1/me/tokens/{tok['id']}", None)):
         r = t.request(method, path, json=body)
-        assert r.status_code == 403 and "로그인한 사람만" in r.json()["detail"], (path, r.text)
+        assert r.status_code == 403 and "Only a signed-in person" in r.json()["detail"], (path, r.text)
     # an over-threshold payment waits for a human: the token cannot approve it, the session can
-    job = c.post("/api/v1/me/calls", json={"agent_id": "image-gen", "input": {"prompt": "등대", "quality": "hd"}}).json()
+    job = c.post("/api/v1/me/calls", json={"agent_id": "image-gen", "input": {"prompt": "a lighthouse", "quality": "hd"}}).json()
     ev = _wait_approval(c, job["id"])
     assert ev and ev["approval_id"]
     assert t.post(f"/api/v1/me/approvals/{ev['approval_id']}/approve", json={}).status_code == 403
@@ -78,7 +78,7 @@ def test_read_only_token_reads_but_never_pays(stack):
     assert t.get("/api/v1/me/decisions").status_code == 200
     r = t.post("/api/v1/me/calls", json={"agent_id": "translator-lite", "input": {"text": "x", "target_lang": "en"},
                                          "wait": True})
-    assert r.status_code == 403 and "결제(pay)" in r.json()["detail"]
+    assert r.status_code == 403 and "payment (pay)" in r.json()["detail"]
     assert t.post("/api/v1/chat/sessions", json={"budget_usd": "0.10"}).status_code == 403
     o = t.post("/v1/chat/completions", json={"model": "skill/translator-lite", "messages": [
         {"role": "user", "content": json.dumps({"text": "x", "target_lang": "en"})}]})
@@ -89,7 +89,7 @@ def test_read_only_token_reads_but_never_pays(stack):
         async with Client(streamable_http_client(f"{base}/mcp", http_client=http)) as m:
             names = {x.name for x in (await m.list_tools()).tools}
             ws = await m.call_tool("wallet_status", {})
-            paid = await m.call_tool("skill_translator_lite", {"text": "읽기 전용", "target_lang": "en"})
+            paid = await m.call_tool("skill_translator_lite", {"text": "Read only", "target_lang": "ko"})
             inst = await m.call_tool("market_install", {"agent_id": "summarizer"})
         return names, ws, paid, inst
 
@@ -97,7 +97,7 @@ def test_read_only_token_reads_but_never_pays(stack):
     assert "wallet_status" in names and json.loads(ws.content[0].text)["policy"]["max_per_tx_usd"] == "1.00"
     # no delegated payment without the pay scope: the client is treated like an anonymous x402 client
     assert paid.is_error and (paid.structured_content or {}).get("x402Version") == 2
-    assert "결제(pay)" in inst.content[0].text
+    assert "payment (pay)" in inst.content[0].text
 
 
 def test_token_expiry_and_revocation(stack):
@@ -116,7 +116,7 @@ def test_token_expiry_and_revocation(stack):
     stack["app"].state.auth.db.execute("UPDATE api_tokens SET expires_at = ? WHERE id = ?", (iso(now()), b["id"]))
     assert _bearer(base, b["token"]).get("/api/v1/me/guard").status_code == 401
     o = httpx.post(f"{base}/v1/chat/completions", headers={"Authorization": f"Bearer {b['token']}"}, timeout=60, json={
-        "model": "agent-market/auto", "messages": [{"role": "user", "content": "안녕"}]})
+        "model": "agent-market/auto", "messages": [{"role": "user", "content": "Hi"}]})
     assert o.status_code == 401  # an expired token is nobody
     listed = {x["id"]: x["status"] for x in c.get("/api/v1/me/tokens").json()}
     assert listed[a["id"]] == "revoked" and listed[b["id"]] == "expired"
@@ -148,10 +148,10 @@ def test_cookie_session_needs_csrf_for_human_only_actions(stack):
 def test_admin_only_settlement_and_scoped_ledger(stack):
     base = stack["market"].url
     demo = login(base)
-    demo.post("/api/v1/me/calls", json={"agent_id": "web-search", "input": {"query": "정산 점검"}, "wait": True})
+    demo.post("/api/v1/me/calls", json={"agent_id": "web-search", "input": {"query": "settlement check"}, "wait": True})
     assert httpx.get(f"{base}/api/v1/ledger", timeout=10).status_code == 401
     r = demo.post("/api/v1/settlements/run")
-    assert r.status_code == 403 and "운영자" in r.json()["detail"]
+    assert r.status_code == 403 and "operator (admin)" in r.json()["detail"]
     tok = _token(demo)["token"]
     assert _bearer(base, tok).post("/api/v1/settlements/run").status_code == 403
     mine = demo.get("/api/v1/ledger").json()

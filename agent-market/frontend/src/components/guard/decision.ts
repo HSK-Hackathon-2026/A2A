@@ -71,18 +71,18 @@ export function refundsOf(d: GuardDecision): GuardRefundEntry[] {
 }
 
 export function channelLabelOf(d: Pick<GuardDecision, "channel" | "channel_label">): string {
-  return d.channel_label || labelOf(CHANNEL_LABEL, d.channel, "기타");
+  return d.channel_label || labelOf(CHANNEL_LABEL, d.channel, "Other");
 }
 
 /** What was bought: the skill/resource label, then the tool, then the merchant. */
 export function decisionTitle(d: GuardDecision): string {
   const c = d.context ?? {};
-  return str(c.label) ?? str(c.tool) ?? str(c.resource) ?? d.merchant_name ?? (d.kind === "transfer" ? "이체" : "결제");
+  return str(c.label) ?? str(c.tool) ?? str(c.resource) ?? d.merchant_name ?? (d.kind === "transfer" ? "Transfer" : "Payment");
 }
 
 /** Receiving side: the merchant for payments; memo / address for transfers. */
 export function counterparty(d: GuardDecision): string {
-  if (d.kind === "transfer") return str(d.context?.memo) ?? d.merchant_name ?? "직접 이체";
+  if (d.kind === "transfer") return str(d.context?.memo) ?? d.merchant_name ?? "Direct transfer";
   return d.merchant_name ?? "—";
 }
 
@@ -95,7 +95,7 @@ export function checkState(c: PolicyCheck): CheckState {
   return "info";
 }
 
-export const CHECK_STATE_TEXT: Record<CheckState, string> = { ok: "통과", fail: "차단", warn: "승인 필요", info: "정보" };
+export const CHECK_STATE_TEXT: Record<CheckState, string> = { ok: "Passed", fail: "Blocked", warn: "Needs approval", info: "Info" };
 
 // ------------------------------------------------------------------ signing pipeline
 /** ok: done · fail: stopped here · wait: parked · active: in progress · skip: not reached · none: deliberately not signed */
@@ -109,15 +109,15 @@ export interface GuardStep {
 }
 
 export const STEP_STATE_TEXT: Record<StepState, string> = {
-  ok: "완료",
-  fail: "중단",
-  wait: "대기",
-  active: "진행 중",
-  skip: "진행 안 됨",
-  none: "서명 안 함",
+  ok: "Done",
+  fail: "Stopped",
+  wait: "Waiting",
+  active: "In progress",
+  skip: "Not reached",
+  none: "Not signed",
 };
 
-/** 요청 → 정책 검사 → 서명 → 제출 → 온체인 */
+/** request → policy check → signature → submission → on chain */
 export function guardSteps(d: GuardDecision): GuardStep[] {
   const blocked = isBlocked(d);
   const stoppedByHuman = isStoppedByHuman(d);
@@ -130,48 +130,48 @@ export function guardSteps(d: GuardDecision): GuardStep[] {
   const signed = !!d.signature;
 
   const request: GuardStep = transfer
-    ? { key: "request", title: "이체 요청", sub: `${formatUsd(d.amount_usd)} → ${counterparty(d)}`, state: "ok" }
+    ? { key: "request", title: "Transfer request", sub: `${formatUsd(d.amount_usd)} → ${counterparty(d)}`, state: "ok" }
     : {
         key: "request",
-        title: "결제 요청",
+        title: "Payment request",
         sub: `${formatUsd(d.amount_usd)}${d.merchant_name ? ` · ${d.merchant_name}` : ""}`,
         state: "ok",
       };
 
   const nBlock = blockingViolations(d).length || violationsOf(d).length;
   let policy: GuardStep;
-  if (blocked) policy = { key: "policy", title: "정책 검사", sub: `위반 ${nBlock}건 → 차단`, state: "fail" };
-  else if (d.execution_status === "rejected") policy = { key: "policy", title: "정책 검사", sub: "승인 기준 초과 → 사람이 거절", state: "fail" };
-  else if (d.execution_status === "expired") policy = { key: "policy", title: "정책 검사", sub: "승인 대기 시간 초과", state: "fail" };
-  else if (awaiting) policy = { key: "policy", title: "정책 검사", sub: "승인 기준 초과 → 사람 승인 대기", state: "wait" };
+  if (blocked) policy = { key: "policy", title: "Policy check", sub: `${nBlock} ${nBlock === 1 ? "violation" : "violations"} → blocked`, state: "fail" };
+  else if (d.execution_status === "rejected") policy = { key: "policy", title: "Policy check", sub: "Over approval threshold → rejected by a human", state: "fail" };
+  else if (d.execution_status === "expired") policy = { key: "policy", title: "Policy check", sub: "Approval timed out", state: "fail" };
+  else if (awaiting) policy = { key: "policy", title: "Policy check", sub: "Over approval threshold → awaiting human approval", state: "wait" };
   else
     policy = {
       key: "policy",
-      title: "정책 검사",
-      sub: d.approval_id ? "사람 승인 후 통과" : `규칙 ${checksOf(d).length}개 통과`,
+      title: "Policy check",
+      sub: d.approval_id ? "Passed after human approval" : `${checksOf(d).length} ${checksOf(d).length === 1 ? "rule" : "rules"} passed`,
       state: "ok",
     };
 
-  const signTitle = transfer ? "지갑 서명 (EIP-3009)" : "지갑 서명 (EIP-712)";
+  const signTitle = transfer ? "Wallet signature (EIP-3009)" : "Wallet signature (EIP-712)";
   let sign: GuardStep;
-  if (signed) sign = { key: "sign", title: signTitle, sub: "보관 키로 서명", state: "ok" };
-  else if (stopped) sign = { key: "sign", title: signTitle, sub: "서명 없음 · 키 미사용", state: "none" };
-  else if (awaiting) sign = { key: "sign", title: signTitle, sub: "승인 후 서명", state: "wait" };
-  else if (failed) sign = { key: "sign", title: signTitle, sub: "서명 전 실패", state: "fail" };
-  else sign = { key: "sign", title: signTitle, sub: executing ? "서명 중" : "—", state: executing ? "active" : "skip" };
+  if (signed) sign = { key: "sign", title: signTitle, sub: "Signed with the stored key", state: "ok" };
+  else if (stopped) sign = { key: "sign", title: signTitle, sub: "No signature · key not used", state: "none" };
+  else if (awaiting) sign = { key: "sign", title: signTitle, sub: "Signs after approval", state: "wait" };
+  else if (failed) sign = { key: "sign", title: signTitle, sub: "Failed before signing", state: "fail" };
+  else sign = { key: "sign", title: signTitle, sub: executing ? "Signing…" : "—", state: executing ? "active" : "skip" };
 
-  const submitTitle = transfer ? "체인 제출" : "HSP Gateway 제출";
+  const submitTitle = transfer ? "Chain submission" : "HSP Gateway submission";
   let submit: GuardStep;
-  if (!signed) submit = { key: "submit", title: submitTitle, sub: stopped ? "제출하지 않음" : "대기", state: awaiting ? "wait" : "skip" };
-  else if (p || d.tx_hash) submit = { key: "submit", title: submitTitle, sub: transfer ? "transferWithAuthorization" : "pay-mandate 접수", state: "ok" };
-  else if (failed) submit = { key: "submit", title: submitTitle, sub: "제출 거부", state: "fail" };
-  else submit = { key: "submit", title: submitTitle, sub: "제출 중", state: "active" };
+  if (!signed) submit = { key: "submit", title: submitTitle, sub: stopped ? "Not submitted" : "Waiting", state: awaiting ? "wait" : "skip" };
+  else if (p || d.tx_hash) submit = { key: "submit", title: submitTitle, sub: transfer ? "transferWithAuthorization" : "pay-mandate accepted", state: "ok" };
+  else if (failed) submit = { key: "submit", title: submitTitle, sub: "Submission rejected", state: "fail" };
+  else submit = { key: "submit", title: submitTitle, sub: "Submitting…", state: "active" };
 
-  const chainTitle = "온체인 결과";
+  const chainTitle = "On-chain result";
   let chain: GuardStep;
   if (isGatewayPayment(p)) {
     const st = p.status ?? "";
-    if (st === "payment-failed") chain = { key: "chain", title: chainTitle, sub: p.status_reason || "결제 실패", state: "fail" };
+    if (st === "payment-failed") chain = { key: "chain", title: chainTitle, sub: p.status_reason || "Payment failed", state: "fail" };
     else if (PAYMENT_SUCCESS.has(st))
       chain = {
         key: "chain",
@@ -181,12 +181,12 @@ export function guardSteps(d: GuardDecision): GuardStep[] {
       };
     else chain = { key: "chain", title: chainTitle, sub: labelOf(PAYMENT_STATUS_LABEL, st), state: "active" };
   } else if (isChainTx(p)) {
-    if (p.status === "failed") chain = { key: "chain", title: chainTitle, sub: p.fail_reason ?? "실패", state: "fail" };
-    else if (p.status === "included") chain = { key: "chain", title: chainTitle, sub: `블록 #${p.block_number ?? "?"} 포함`, state: "ok" };
-    else chain = { key: "chain", title: chainTitle, sub: "블록 대기", state: "active" };
-  } else if (signed && failed) chain = { key: "chain", title: chainTitle, sub: d.error ? "실행 실패" : "실패", state: "fail" };
-  else if (signed && d.tx_hash && d.execution_status === "executed") chain = { key: "chain", title: chainTitle, sub: "실행 완료", state: "ok" };
-  else if (signed) chain = { key: "chain", title: chainTitle, sub: "확인 중", state: "active" };
+    if (p.status === "failed") chain = { key: "chain", title: chainTitle, sub: p.fail_reason ?? "Failed", state: "fail" };
+    else if (p.status === "included") chain = { key: "chain", title: chainTitle, sub: `Included in block #${p.block_number ?? "?"}`, state: "ok" };
+    else chain = { key: "chain", title: chainTitle, sub: "Awaiting a block", state: "active" };
+  } else if (signed && failed) chain = { key: "chain", title: chainTitle, sub: d.error ? "Execution failed" : "Failed", state: "fail" };
+  else if (signed && d.tx_hash && d.execution_status === "executed") chain = { key: "chain", title: chainTitle, sub: "Executed", state: "ok" };
+  else if (signed) chain = { key: "chain", title: chainTitle, sub: "Confirming…", state: "active" };
   else chain = { key: "chain", title: chainTitle, sub: "—", state: awaiting ? "wait" : "skip" };
 
   return [request, policy, sign, submit, chain];
@@ -201,6 +201,8 @@ export function isLive(d: GuardDecision): boolean {
 }
 
 // ------------------------------------------------------------------ policy values
+const WEEKDAY_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
 /** Human-readable value of one policy field (used by the rule catalog and summaries). */
 export function policyValue(policy: SpendPolicy | null | undefined, field: string): string {
   if (!policy) return "—";
@@ -210,29 +212,31 @@ export function policyValue(policy: SpendPolicy | null | undefined, field: strin
     case "daily_limit_usd":
       return formatUsd(v);
     case "monthly_limit_usd":
-      return v ? formatUsd(v) : "제한 없음";
+      return v ? formatUsd(v) : "No limit";
     case "require_approval_over_usd":
-      if (v === null || v === undefined || v === "") return "사용 안 함";
-      return Number(v) === 0 ? "모든 결제" : `${formatUsd(v)} 초과`;
+      if (v === null || v === undefined || v === "") return "Off";
+      return Number(v) === 0 ? "Every payment" : `Over ${formatUsd(v)}`;
     case "skill_rules": {
       const rules = (Array.isArray(v) ? v : []) as SkillRule[];
-      if (!rules.length) return "없음";
+      if (!rules.length) return "None";
       return rules
-        .map((r) => `${r.match === "agent" ? r.value : `${r.value} 카테고리`} ${labelOf(POLICY_ACTION_LABEL, r.action)}${r.max_per_tx_usd ? ` (≤ ${formatUsd(r.max_per_tx_usd)})` : ""}`)
+        .map((r) => `${r.match === "agent" ? r.value : `${r.value} category`}: ${labelOf(POLICY_ACTION_LABEL, r.action)}${r.max_per_tx_usd ? ` (≤ ${formatUsd(r.max_per_tx_usd)})` : ""}`)
         .join(", ");
     }
     case "default_skill_action":
       return labelOf(POLICY_ACTION_LABEL, typeof v === "string" ? v : "allow");
     case "channel_rules": {
       const entries = Object.entries((v ?? {}) as Record<string, string>);
-      return entries.length ? entries.map(([k, a]) => `${labelOf(CHANNEL_LABEL, k)} ${labelOf(POLICY_ACTION_LABEL, a)}`).join(", ") : "모두 허용";
+      return entries.length ? entries.map(([k, a]) => `${labelOf(CHANNEL_LABEL, k)}: ${labelOf(POLICY_ACTION_LABEL, a)}`).join(", ") : "All allowed";
     }
     case "time_window": {
       const w = v as TimeWindow | null | undefined;
-      if (!w) return "제한 없음";
-      const days = w.weekdays.length === 7 ? "매일" : w.weekdays.join(",") === "0,1,2,3,4" ? "평일" : w.weekdays.map((d) => "월화수목금토일"[d]).join("·");
+      if (!w) return "Any time";
+      const days = w.weekdays.length === 7 ? "Every day" : w.weekdays.join(",") === "0,1,2,3,4" ? "Mon–Fri" : w.weekdays.map((d) => WEEKDAY_SHORT[d]).join(", ");
       const hh = (h: number) => `${String(h).padStart(2, "0")}:00`;
-      return `${days} ${hh(w.start_hour)}~${hh(w.end_hour)} (밖: ${w.outside === "approval" ? "승인" : "차단"})`;
+      const off = w.tz_offset_hours ?? 9;
+      const tz = off === 9 ? "KST" : `UTC${off < 0 ? "-" : "+"}${Math.abs(off)}`;
+      return `${days} ${hh(w.start_hour)}–${hh(w.end_hour)} ${tz} (outside: ${w.outside === "approval" ? "approval" : "block"})`;
     }
     case "min_remaining_sec":
     case "max_cart_ttl_sec":
@@ -240,10 +244,10 @@ export function policyValue(policy: SpendPolicy | null | undefined, field: strin
     case "velocity_window_sec":
       return typeof v === "number" ? formatDuration(v) : "—";
     case "velocity_max_tx":
-      return typeof v === "number" ? `${v}건` : "—";
+      return typeof v === "number" ? `${v} ${v === 1 ? "payment" : "payments"}` : "—";
     default:
-      if (typeof v === "boolean") return v ? "예" : "아니오";
-      if (Array.isArray(v)) return v.length ? v.join(", ") : "제한 없음";
+      if (typeof v === "boolean") return v ? "Yes" : "No";
+      if (Array.isArray(v)) return v.length ? v.join(", ") : "No restriction";
       return v === null || v === undefined || v === "" ? "—" : String(v);
   }
 }

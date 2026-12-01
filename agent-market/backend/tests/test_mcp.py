@@ -21,19 +21,19 @@ def test_mcp_stdio_proxy_end_to_end(stack):
             names = {t.name for t in (await session.list_tools()).tools}
             assert {"market_search", "market_call", "market_install", "wallet_status", "payment_status"} <= names
             assert "skill_translator" not in names                     # delegated hosts see installed skills only
-            found = await session.call_tool("market_search", {"query": "번역"})
+            found = await session.call_tool("market_search", {"query": "translat"})
             assert "skill_translator" in found.content[0].text
             inst = await session.call_tool("market_install", {"agent_id": "translator", "max_price_usd": "0.10"})
             assert "skill_translator" in inst.content[0].text
             tools = {t.name: t for t in (await session.list_tools()).tools}
             assert "skill_translator" in tools and mp.META_PRICING in (tools["skill_translator"].meta or {})
-            tr = await session.call_tool("skill_translator", {"text": "안녕하세요", "target_lang": "en"})
+            tr = await session.call_tool("skill_translator", {"text": "Hello", "target_lang": "ko"})
             assert not tr.is_error, tr.content
             assert tr.meta[mp.META_RECEIPT]["txHash"].startswith("0x")
-            img = await session.call_tool("market_call", {"agent_id": "image-gen", "input": {"prompt": "우주 로켓"}})
+            img = await session.call_tool("market_call", {"agent_id": "image-gen", "input": {"prompt": "a space rocket"}})
             assert not img.is_error and "ImageContent" in {type(x).__name__ for x in img.content}
             blocked = await session.call_tool("market_call", {"agent_id": "image-gen",
-                                                              "input": {"prompt": "포스터", "quality": "ultra"}})
+                                                              "input": {"prompt": "a poster", "quality": "ultra"}})
             assert blocked.is_error and blocked.structured_content["error"] == mp.Codes.POLICY_BLOCKED
             assert "PER_TX_LIMIT" in blocked.content[0].text
             ws = await session.call_tool("wallet_status", {})

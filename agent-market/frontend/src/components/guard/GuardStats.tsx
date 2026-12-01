@@ -63,56 +63,56 @@ export function GuardKpis({
   return (
     <div className="g-kpis">
       <Kpi
-        label="총 결정"
+        label="Total decisions"
         icon="🧾"
         value={formatCount(n(stats.decisions))}
-        sub={stats.last_decision_at ? `마지막 결정 ${timeAgo(stats.last_decision_at)}` : "아직 결정이 없습니다"}
+        sub={stats.last_decision_at ? `Last decision ${timeAgo(stats.last_decision_at)}` : "No decisions yet"}
         to={links.decisions}
       />
       <Kpi
-        label="허용"
+        label="Allowed"
         icon="✓"
         tone="success"
         value={formatCount(n(stats.allowed))}
         sub={
           n(stats.approved) > 0
-            ? `사람 승인 후 ${formatCount(n(stats.approved))}건 포함 · 실패 ${formatCount(n(stats.failed))}`
-            : `실행 완료 ${formatCount(n(stats.executed))} · 실패 ${formatCount(n(stats.failed))}`
+            ? `Incl. ${formatCount(n(stats.approved))} after human approval · ${formatCount(n(stats.failed))} failed`
+            : `${formatCount(n(stats.executed))} executed · ${formatCount(n(stats.failed))} failed`
         }
         to={links.allow}
       />
       <Kpi
-        label="차단"
+        label="Blocked"
         icon="⛔"
         tone="danger"
         value={formatCount(n(stats.blocked))}
-        sub={`차단율 ${pct(n(stats.blocked), n(stats.decisions))} · 서명 없음`}
+        sub={`Block rate ${pct(n(stats.blocked), n(stats.decisions))} · not signed`}
         to={links.deny}
       />
       <Kpi
-        label="승인 대기"
+        label="Awaiting approval"
         icon="✋"
         tone="warning"
         value={formatCount(n(stats.pending_approvals))}
-        sub={`누적 승인 요청 ${formatCount(n(stats.approval_requests ?? stats.approvals))}건 · 승인 ${formatCount(n(stats.approved))}`}
+        sub={`${formatCount(n(stats.approval_requests ?? stats.approvals))} requests in total · ${formatCount(n(stats.approved))} approved`}
         to={links.approvals}
       />
       <Kpi
-        label="집행액"
+        label="Spent"
         icon="💸"
         tone="accent"
         value={formatUsd(stats.spent_usd ?? "0")}
-        sub={stats.refunded_usd && Number(stats.refunded_usd) > 0 ? `실행 완료 합계 · 환불 ${formatUsd(stats.refunded_usd)}` : "실행 완료된 결제 합계"}
+        sub={stats.refunded_usd && Number(stats.refunded_usd) > 0 ? `Executed total · ${formatUsd(stats.refunded_usd)} refunded` : "Total of executed payments"}
       />
-      <Kpi label="차단액" icon="🛡" tone="danger" value={formatUsd(stats.blocked_usd ?? "0")} sub="서명 단계에서 막은 금액" />
+      <Kpi label="Blocked amount" icon="🛡" tone="danger" value={formatUsd(stats.blocked_usd ?? "0")} sub="Stopped at the signing step" />
     </div>
   );
 }
 
 const SEGMENTS = [
-  { key: "allowed", label: "허용", cls: "is-allow" },
-  { key: "approvals", label: "승인 필요", cls: "is-approval" },
-  { key: "blocked", label: "차단", cls: "is-block" },
+  { key: "allowed", label: "Allowed", cls: "is-allow" },
+  { key: "approvals", label: "Approval", cls: "is-approval" },
+  { key: "blocked", label: "Blocked", cls: "is-block" },
 ] as const;
 
 /** Thin segmented bar (part-to-whole) + legend that carries the figures. */
@@ -128,17 +128,17 @@ export function DecisionSplit({ allowed, approvals, blocked, compact = false }: 
             key={s.key}
             className={cx("g-seg", s.cls)}
             style={{ flexGrow: values[s.key] }}
-            title={`${s.label} ${formatCount(values[s.key])}건 · ${pct(values[s.key], total)}`}
+            title={`${s.label} ${formatCount(values[s.key])} · ${pct(values[s.key], total)}`}
           />
         ))}
       </div>
-      <ul className="g-legend" aria-label="결정 분포">
+      <ul className="g-legend" aria-label="Decision breakdown">
         {SEGMENTS.map((s) => (
           <li key={s.key}>
             <i className={cx("g-swatch", s.cls)} aria-hidden="true" />
             <span>{s.label}</span>
             <strong>{formatCount(values[s.key])}</strong>
-            <span className="sr-only">건</span>
+            <span className="sr-only"> decisions</span>
             {total > 0 && <span className="muted">{pct(values[s.key], total)}</span>}
           </li>
         ))}
@@ -147,7 +147,7 @@ export function DecisionSplit({ allowed, approvals, blocked, compact = false }: 
   );
 }
 
-/** Ranked horizontal bars of violation codes (one series, value at the tip). The long tail folds into "기타". */
+/** Ranked horizontal bars of violation codes (one series, value at the tip). The long tail folds into "Other". */
 export function ViolationBars({ data, max = 8 }: { data: ViolationCount[]; max?: number }) {
   const byCode = new Map<string, { code: string; name: string; count: number }>();
   for (const r of data ?? []) {
@@ -157,18 +157,18 @@ export function ViolationBars({ data, max = 8 }: { data: ViolationCount[]; max?:
   }
   const sorted = [...byCode.values()].filter((r) => r.count > 0).sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
   if (!sorted.length) {
-    return <EmptyState compact icon="🛡" title="차단된 위반이 없습니다" description="정책 위반으로 서명이 거부되면 위반 코드별 빈도가 여기에 쌓입니다." />;
+    return <EmptyState compact icon="🛡" title="No blocked violations" description="When a policy violation stops a signature, counts per violation code build up here." />;
   }
   const head = sorted.slice(0, max);
   const rest = sorted.slice(max);
-  const rows = rest.length ? [...head, { code: "", name: `기타 ${rest.length}종`, count: rest.reduce((s, r) => s + r.count, 0) }] : head;
+  const rows = rest.length ? [...head, { code: "", name: `Other (${rest.length})`, count: rest.reduce((s, r) => s + r.count, 0) }] : head;
   const total = sorted.reduce((s, r) => s + r.count, 0);
   const top = Math.max(...rows.map((r) => r.count), 1);
   return (
     <div className="g-vbars">
-      <ul className="g-vbar-list" aria-label="위반 코드별 차단 횟수">
+      <ul className="g-vbar-list" aria-label="Blocks per violation code">
         {rows.map((r) => {
-          const tip = `${r.name}${r.code ? ` (${r.code})` : ""} — ${formatCount(r.count)}건 · ${pct(r.count, total)}`;
+          const tip = `${r.name}${r.code ? ` (${r.code})` : ""} — ${formatCount(r.count)} · ${pct(r.count, total)}`;
           return (
             <li className="g-vbar-row" key={r.code || "other"} title={tip}>
               <span className="g-vbar-label">
@@ -179,14 +179,14 @@ export function ViolationBars({ data, max = 8 }: { data: ViolationCount[]; max?:
                 <span className="g-vbar" style={{ width: `calc((100% - 44px) * ${(r.count / top).toFixed(4)})` }} aria-hidden="true" />
                 <span className="g-vbar-value">
                   {formatCount(r.count)}
-                  <span className="sr-only">건 ({pct(r.count, total)})</span>
+                  <span className="sr-only"> ({pct(r.count, total)})</span>
                 </span>
               </span>
             </li>
           );
         })}
       </ul>
-      <p className="g-vbars-foot">총 {formatCount(total)}건 · 한 결정에 여러 위반이 있을 수 있습니다</p>
+      <p className="g-vbars-foot">Total {formatCount(total)} · one decision can break more than one rule</p>
     </div>
   );
 }
@@ -195,11 +195,11 @@ export function ViolationBars({ data, max = 8 }: { data: ViolationCount[]; max?:
 export function ChannelBreakdown({ channels, onSelect }: { channels: GuardChannelStat[]; onSelect?: (channel: string) => void }) {
   const rows = (channels ?? []).filter((c) => c && c.decisions > 0).sort((a, b) => b.decisions - a.decisions);
   if (!rows.length) {
-    return <EmptyState compact icon="🔌" title="아직 채널별 기록이 없습니다" description="대화·MCP·API 로 결제를 요청하면 채널별로 집계됩니다." />;
+    return <EmptyState compact icon="🔌" title="No channel activity yet" description="Payments requested through chat, MCP or the API are counted per channel." />;
   }
   return (
     <>
-      <ul className="g-legend g-legend-inline" aria-label="분포 막대 범례">
+      <ul className="g-legend g-legend-inline" aria-label="Breakdown bar legend">
         {SEGMENTS.map((s) => (
           <li key={s.key}>
             <i className={cx("g-swatch", s.cls)} aria-hidden="true" />
@@ -209,25 +209,25 @@ export function ChannelBreakdown({ channels, onSelect }: { channels: GuardChanne
       </ul>
       <div className="table-wrap">
         <table className="table g-channel-table">
-          <caption className="sr-only">채널별 결정 분포와 집행액</caption>
+          <caption className="sr-only">Decisions and spend by channel</caption>
           <thead>
             <tr>
-              <th scope="col">채널</th>
+              <th scope="col">Channel</th>
               <th scope="col" className="num">
-                결정
+                Decisions
               </th>
-              <th scope="col">분포</th>
+              <th scope="col">Breakdown</th>
               <th scope="col" className="num">
-                허용
-              </th>
-              <th scope="col" className="num">
-                승인
+                Allowed
               </th>
               <th scope="col" className="num">
-                차단
+                Approval
               </th>
               <th scope="col" className="num">
-                집행액
+                Blocked
+              </th>
+              <th scope="col" className="num">
+                Spent
               </th>
             </tr>
           </thead>
@@ -236,7 +236,7 @@ export function ChannelBreakdown({ channels, onSelect }: { channels: GuardChanne
               <tr key={c.channel}>
                 <th scope="row">
                   {onSelect ? (
-                    <button type="button" className="g-link-btn" onClick={() => onSelect(c.channel)} title="이 채널의 결정 로그 보기">
+                    <button type="button" className="g-link-btn" onClick={() => onSelect(c.channel)} title="View this channel's decision log">
                       <span aria-hidden="true">{CHANNEL_ICON[c.channel] ?? "•"}</span> {c.label || c.channel}
                     </button>
                   ) : (
@@ -250,7 +250,7 @@ export function ChannelBreakdown({ channels, onSelect }: { channels: GuardChanne
                   <div
                     className="g-segbar is-thin"
                     role="img"
-                    aria-label={`허용 ${c.allowed}건, 승인 필요 ${c.approvals}건, 차단 ${c.blocked}건`}
+                    aria-label={`Allowed ${c.allowed}, approval ${c.approvals}, blocked ${c.blocked}`}
                   >
                     {c.allowed > 0 && <span className="g-seg is-allow" style={{ flexGrow: c.allowed }} />}
                     {c.approvals > 0 && <span className="g-seg is-approval" style={{ flexGrow: c.approvals }} />}

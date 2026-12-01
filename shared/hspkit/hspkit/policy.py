@@ -20,10 +20,10 @@ Result = Literal["allow", "deny", "approval_required"]
 Action = Literal["allow", "approval", "block"]
 
 # payment channels (who asked the wallet to pay) — the guard derives the channel from the trusted caller label
-CHANNELS: dict[str, str] = {"chat": "대화형 에이전트", "mcp": "MCP 외부 에이전트", "openai": "OpenAI 호환 API",
-                            "web": "웹", "api": "HTTP API"}
-ACTION_LABEL: dict[str, str] = {"allow": "자동 결제", "approval": "사람 승인 후 결제", "block": "결제 금지"}
-WEEKDAYS_KO = ("월", "화", "수", "목", "금", "토", "일")
+CHANNELS: dict[str, str] = {"chat": "Delego chat", "a2a": "A2A (external agent → Delego)", "mcp": "MCP (external agent)",
+                            "openai": "OpenAI-compatible API", "web": "Web", "api": "HTTP API"}
+ACTION_LABEL: dict[str, str] = {"allow": "Auto-pay", "approval": "Pay after human approval", "block": "Block"}
+WEEKDAYS_KO = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")  # name kept for importers; values are English
 
 
 def _money_or_none(v: str | None) -> str | None:
@@ -90,14 +90,14 @@ class TimeWindow(BaseModel):
     def describe(self) -> str:
         days = self.weekdays
         if days == [0, 1, 2, 3, 4]:
-            d = "평일"
+            d = "Weekdays"
         elif days == [5, 6]:
-            d = "주말"
+            d = "Weekends"
         elif len(days) == 7:
-            d = "매일"
+            d = "Every day"
         else:
-            d = "·".join(WEEKDAYS_KO[i] for i in days)
-        return f"{d} {self.start_hour:02d}:00~{self.end_hour:02d}:00"
+            d = ", ".join(WEEKDAYS_KO[i] for i in days)
+        return f"{d} {self.start_hour:02d}:00–{self.end_hour:02d}:00"
 
 
 class SpendPolicy(BaseModel):
@@ -119,10 +119,10 @@ class SpendPolicy(BaseModel):
     block_duplicate_cart: bool = True
     require_merchant_signature: bool = True
     allowed_purposes: list[str] = Field(default_factory=list)
-    # scope (범위): which skills / categories the agent may buy, and how
+    # scope: which skills / categories the agent may buy, and how
     skill_rules: list[SkillRule] = Field(default_factory=list)
     default_skill_action: Action = "allow"
-    # method (방식): which payment channels may spend, and when
+    # method: which payment channels may spend, and when
     channel_rules: dict[str, Action] = Field(default_factory=dict)
     time_window: TimeWindow | None = None
 
@@ -244,27 +244,28 @@ def evaluate(policy: SpendPolicy, intent: PaymentIntent, ctx: GuardContext) -> D
     pay_to = intent.pay_to.lower()
 
     # 0. kill switches
-    add("WALLET_FROZEN", "지갑 동결", not ctx.wallet_frozen,
-        "지갑이 동결되어 모든 서명이 차단됩니다" if ctx.wallet_frozen else "지갑 활성")
-    add("POLICY_DISABLED", "정책 활성", policy.enabled,
-        "정책이 비활성화되어 결제를 허용하지 않습니다" if not policy.enabled else "정책 활성")
+    add("WALLET_FROZEN", "Freeze wallet", not ctx.wallet_frozen,
+        "The wallet is frozen; every signature is blocked" if ctx.wallet_frozen else "Wallet active")
+    add("POLICY_DISABLED", "Policy enabled", policy.enabled,
+        "The policy is turned off, so no payment is allowed" if not policy.enabled else "Policy enabled")
 
     # 1. amount sanity
-    add("AMOUNT_INVALID", "금액 유효성", amount > 0, f"결제 금액 {_usd(amount)}")
+    add("AMOUNT_INVALID", "Valid amount", amount > 0, f"Payment amount {_usd(amount)}")
     if intent.kind == "payment":
-        add("TOTAL_MISMATCH", "카트 금액 일관성", intent.totals_consistent,
-            "표시 항목 합계와 결제 금액 일치" if intent.totals_consistent else "표시 항목 합계와 서명 금액이 다릅니다")
+        add("TOTAL_MISMATCH", "Cart total consistency", intent.totals_consistent,
+            "Display items add up to the payment amount" if intent.totals_consistent
+            else "Display items do not add up to the amount to sign")
 
     # 2. network / token
-    add("NETWORK_NOT_ALLOWED", "허용 네트워크", intent.network in policy.allowed_networks,
-        f"{intent.network} ({'허용' if intent.network in policy.allowed_networks else '허용 목록에 없음'})")
+    add("NETWORK_NOT_ALLOWED", "Allowed networks", intent.network in policy.allowed_networks,
+        f"{intent.network} ({'allowed' if intent.network in policy.allowed_networks else 'not in the allow list'})")
     tok_ok = intent.token.upper() in {t.upper() for t in policy.allowed_tokens}
-    add("TOKEN_NOT_ALLOWED", "허용 토큰", tok_ok, f"{intent.token} ({'허용' if tok_ok else '허용 목록에 없음'})")
+    add("TOKEN_NOT_ALLOWED", "Allowed tokens", tok_ok, f"{intent.token} ({'allowed' if tok_ok else 'not in the allow list'})")
 
     # 3. recipient
     blocked = pay_to in policy.blocked_recipients
-    add("RECIPIENT_BLOCKED", "차단 수신자", not blocked,
-        f"수신 주소 {intent.pay_to} 는 차단 목록에 있습니다" if blocked else "차단 목록 아님")
+    add("RECIPIENT_BLOCKED", "Blocked recipients", not blocked,
+        f"Recipient address {intent.pay_to} is on the block list" if blocked else "Not on the block list")
     allowed_by_addr = pay_to in policy.allowed_recipients
     allowed_by_merchant = False
     merchant_note = ""
@@ -273,133 +274,135 @@ def evaluate(policy: SpendPolicy, intent: PaymentIntent, ctx: GuardContext) -> D
         if pay_to in registered:
             allowed_by_merchant = True
         else:
-            merchant_note = f" — '{intent.merchant_name}'은(는) 허용 가맹점이지만 등록된 수신 주소가 아닙니다"
+            merchant_note = (f" — '{intent.merchant_name}' is an allowed merchant, but this is not one of its registered "
+                             "receiving addresses")
     rec_ok = allowed_by_addr or allowed_by_merchant
-    add("RECIPIENT_NOT_ALLOWED", "허용 수신자", rec_ok,
-        (f"수신자 {intent.merchant_name or ''} {intent.pay_to} 허용" if rec_ok
-         else f"수신자 {intent.merchant_name or '?'} {intent.pay_to} 은(는) 허용 수신자가 아닙니다{merchant_note}"))
+    add("RECIPIENT_NOT_ALLOWED", "Allowed recipients", rec_ok,
+        (f"Recipient {intent.merchant_name or ''} {intent.pay_to} allowed" if rec_ok
+         else f"Recipient {intent.merchant_name or '?'} {intent.pay_to} is not an allowed recipient{merchant_note}"))
 
     # 4. merchant authorization (Cart Mandate JWT)
     if intent.kind == "payment":
         ms = intent.merchant_signature
         if ms == "valid":
-            add("MERCHANT_SIGNATURE", "가맹점 서명(JWT)", True, "ES256K 서명·cart_hash 검증 통과")
+            add("MERCHANT_SIGNATURE", "Merchant signature (JWT)", True, "ES256K signature and cart_hash verified")
         elif ms == "unknown_merchant":
-            add("MERCHANT_SIGNATURE", "가맹점 서명(JWT)", not policy.require_merchant_signature,
-                "가맹점 공개키를 알 수 없어 Cart Mandate 서명을 검증하지 못했습니다",
+            add("MERCHANT_SIGNATURE", "Merchant signature (JWT)", not policy.require_merchant_signature,
+                "Merchant public key is unknown, so the Cart Mandate signature could not be verified",
                 "block" if policy.require_merchant_signature else "info")
         else:
-            reason = {"invalid": "서명 검증 실패", "hash_mismatch": "cart_hash 불일치(카트 변조 의심)",
-                      "expired": "merchant_authorization 만료"}.get(ms, ms)
-            add("MERCHANT_SIGNATURE", "가맹점 서명(JWT)", False, reason)
+            reason = {"invalid": "Signature verification failed", "hash_mismatch": "cart_hash mismatch (possible cart tampering)",
+                      "expired": "merchant_authorization expired"}.get(ms, ms)
+            add("MERCHANT_SIGNATURE", "Merchant signature (JWT)", False, reason)
 
     # 5. expiry
     if intent.kind == "payment":
         if intent.cart_expiry is None:
-            add("CART_EXPIRED", "만료 시간", False, "cart_expiry 가 없습니다")
+            add("CART_EXPIRED", "Expiry time", False, "cart_expiry is missing")
         else:
             remaining = (intent.cart_expiry - ctx.now).total_seconds()
             if remaining <= 0:
-                add("CART_EXPIRED", "만료 시간", False, f"Cart Mandate 가 {int(-remaining)}초 전에 만료되었습니다")
+                add("CART_EXPIRED", "Expiry time", False, f"Cart Mandate expired {int(-remaining)}s ago")
             else:
-                add("CART_EXPIRED", "만료 시간", True, f"만료까지 {int(remaining)}초")
-                add("CART_EXPIRING", "최소 잔여 유효시간", remaining >= policy.min_remaining_sec,
-                    f"잔여 {int(remaining)}초 (최소 {policy.min_remaining_sec}초)")
+                add("CART_EXPIRED", "Expiry time", True, f"Expires in {int(remaining)}s")
+                add("CART_EXPIRING", "Minimum time left", remaining >= policy.min_remaining_sec,
+                    f"{int(remaining)}s left (minimum {policy.min_remaining_sec}s)")
             start = intent.authorized_at or ctx.now
             ttl = (intent.cart_expiry - start).total_seconds()
-            add("CART_TTL_TOO_LONG", "최대 유효기간", ttl <= policy.max_cart_ttl_sec,
-                f"카트 유효기간 {int(ttl)}초 (최대 {policy.max_cart_ttl_sec}초)")
+            add("CART_TTL_TOO_LONG", "Maximum validity", ttl <= policy.max_cart_ttl_sec,
+                f"Cart valid for {int(ttl)}s (maximum {policy.max_cart_ttl_sec}s)")
 
     # 6. limits
     max_tx = to_decimal(policy.max_per_tx_usd)
-    add("PER_TX_LIMIT", "건당 한도", amount <= max_tx, f"{_usd(amount)} / 한도 {_usd(max_tx)}")
+    add("PER_TX_LIMIT", "Per-transaction limit", amount <= max_tx, f"{_usd(amount)} / limit {_usd(max_tx)}")
     spent_24h = to_decimal(ctx.spent_24h_usd)
     daily = to_decimal(policy.daily_limit_usd)
-    add("DAILY_LIMIT", "일일 한도", spent_24h + amount <= daily,
-        f"24시간 누적 {_usd(spent_24h)} + {_usd(amount)} / 한도 {_usd(daily)}")
+    add("DAILY_LIMIT", "Daily limit", spent_24h + amount <= daily,
+        f"24 h total {_usd(spent_24h)} + {_usd(amount)} / limit {_usd(daily)}")
     if policy.monthly_limit_usd:
         spent_30d = to_decimal(ctx.spent_30d_usd)
         monthly = to_decimal(policy.monthly_limit_usd)
-        add("MONTHLY_LIMIT", "월 한도", spent_30d + amount <= monthly,
-            f"30일 누적 {_usd(spent_30d)} + {_usd(amount)} / 한도 {_usd(monthly)}")
+        add("MONTHLY_LIMIT", "Monthly limit", spent_30d + amount <= monthly,
+            f"30-day total {_usd(spent_30d)} + {_usd(amount)} / limit {_usd(monthly)}")
     if intent.scope_id:
         if ctx.scope_missing or ctx.scope is None:
-            add("SCOPE_BUDGET", "세션 예산", False, f"예산 범위 {intent.scope_id} 가 없습니다")
+            add("SCOPE_BUDGET", "Conversation budget", False, f"Budget scope {intent.scope_id} does not exist")
         else:
             s = ctx.scope
             lim = to_decimal(s.limit_usd)
             sp = to_decimal(s.spent_usd)
-            add("SCOPE_BUDGET", f"세션 예산({s.label or s.scope_id})", sp + amount <= lim,
-                f"누적 {_usd(sp)} + {_usd(amount)} / 예산 {_usd(lim)}")
+            add("SCOPE_BUDGET", f"Conversation budget ({s.label or s.scope_id})", sp + amount <= lim,
+                f"Spent {_usd(sp)} + {_usd(amount)} / budget {_usd(lim)}")
             if s.expires_at is not None:
-                add("SCOPE_EXPIRED", "예산 유효기간", s.expires_at > ctx.now,
-                    "예산 범위가 만료되었습니다" if s.expires_at <= ctx.now else "유효")
+                add("SCOPE_EXPIRED", "Budget validity", s.expires_at > ctx.now,
+                    "The budget scope has expired" if s.expires_at <= ctx.now else "Valid")
 
     # 7. velocity / duplicates
-    add("VELOCITY", "결제 빈도", ctx.tx_in_window < policy.velocity_max_tx,
-        f"최근 {policy.velocity_window_sec}초 {ctx.tx_in_window}건 (최대 {policy.velocity_max_tx}건)")
+    add("VELOCITY", "Payment frequency", ctx.tx_in_window < policy.velocity_max_tx,
+        f"Payments in the last {policy.velocity_window_sec}s: {ctx.tx_in_window} (max {policy.velocity_max_tx})")
     if intent.kind == "payment" and policy.block_duplicate_cart:
-        add("DUPLICATE_CART", "중복 결제", not ctx.duplicate_cart,
-            "이미 서명한 Cart Mandate 입니다" if ctx.duplicate_cart else "신규 카트")
+        add("DUPLICATE_CART", "Duplicate payment", not ctx.duplicate_cart,
+            "This Cart Mandate has already been signed" if ctx.duplicate_cart else "New cart")
 
     # 8. purpose / transfer reference
     if policy.allowed_purposes:
         ok = (intent.purpose or "") in policy.allowed_purposes
-        add("PURPOSE_NOT_ALLOWED", "허용 용도", ok,
-            f"용도 '{intent.purpose}' ({'허용' if ok else '허용 용도: ' + ', '.join(policy.allowed_purposes)})")
+        add("PURPOSE_NOT_ALLOWED", "Allowed purposes", ok,
+            f"Purpose '{intent.purpose}' ({'allowed' if ok else 'allowed purposes: ' + ', '.join(policy.allowed_purposes)})")
     if intent.kind == "transfer":
-        add("REFERENCE_CHECK", "근거 거래 검증", bool(intent.reference_ok), intent.reference_detail or "")
+        add("REFERENCE_CHECK", "Reference transaction check", bool(intent.reference_ok), intent.reference_detail or "")
 
-    # 9. scope (범위) and method (방식): skills / categories, payment channel, time window — payments only
+    # 9. scope and method: skills / categories, payment channel, time window — payments only
     if intent.kind == "payment":
         action, rule = skill_action(policy, intent.agent_id, intent.category)
-        what = intent.agent_name or intent.agent_id or "알 수 없는 상품"
-        where = f"{what}({intent.category})" if intent.category else what
-        src = (f"{'에이전트' if rule.match == 'agent' else '카테고리'} '{rule.value}' 규칙" if rule else "기본 규칙")
+        what = intent.agent_name or intent.agent_id or "unknown item"
+        where = f"{what} ({intent.category})" if intent.category else what
+        src = (f"{'agent' if rule.match == 'agent' else 'category'} '{rule.value}' rule" if rule else "default rule")
         if action == "block":
-            add("SKILL_RULE", "스킬 범위", False, f"{where} — {src}: 구매 금지")
+            add("SKILL_RULE", "Agent scope", False, f"{where} — {src}: purchase blocked")
         elif action == "approval":
-            add("SKILL_RULE", "스킬 범위", False, f"{where} — {src}: 사람 승인 후 결제", "approval")
+            add("SKILL_RULE", "Agent scope", False, f"{where} — {src}: pay after human approval", "approval")
         else:
-            add("SKILL_RULE", "스킬 범위", True, f"{where} — {src}: 자동 결제 허용")
+            add("SKILL_RULE", "Agent scope", True, f"{where} — {src}: auto-pay allowed")
         if rule is not None and rule.max_per_tx_usd is not None:
             cap = to_decimal(rule.max_per_tx_usd)
-            add("SKILL_LIMIT", "스킬별 건당 한도", amount <= cap, f"{_usd(amount)} / {src} 한도 {_usd(cap)}")
+            add("SKILL_LIMIT", "Per-agent transaction limit", amount <= cap, f"{_usd(amount)} / {src} limit {_usd(cap)}")
         if intent.channel and intent.channel in CHANNELS:
             ch = policy.channel_rules.get(intent.channel, "allow")
             name = CHANNELS[intent.channel]
             if ch == "block":
-                add("CHANNEL_RULE", "결제 경로", False, f"{name} 경로의 결제는 금지되어 있습니다")
+                add("CHANNEL_RULE", "Payment channel", False, f"Payments via {name} are blocked")
             elif ch == "approval":
-                add("CHANNEL_RULE", "결제 경로", False, f"{name} 경로의 결제는 사람 승인이 필요합니다", "approval")
+                add("CHANNEL_RULE", "Payment channel", False, f"Payments via {name} need human approval", "approval")
             else:
-                add("CHANNEL_RULE", "결제 경로", True, f"{name} 경로 허용")
+                add("CHANNEL_RULE", "Payment channel", True, f"Payments via {name} are allowed")
         if policy.time_window is not None:
             tw = policy.time_window
             local = ctx.now.astimezone(timezone(timedelta(hours=tw.tz_offset_hours)))
-            now_txt = f"지금 {WEEKDAYS_KO[local.weekday()]} {local:%H:%M}"
+            now_txt = f"now {WEEKDAYS_KO[local.weekday()]} {local:%H:%M}"
             if tw.contains(local):
-                add("TIME_WINDOW", "허용 시간대", True, f"{tw.describe()} ({now_txt})")
+                add("TIME_WINDOW", "Allowed hours", True, f"{tw.describe()} ({now_txt})")
             else:
-                add("TIME_WINDOW", "허용 시간대", False, f"허용 시간대({tw.describe()}) 밖 — {now_txt}",
+                add("TIME_WINDOW", "Allowed hours", False, f"Outside allowed hours ({tw.describe()}) — {now_txt}",
                     "block" if tw.outside == "block" else "approval")
 
     # 10. human approval threshold
     if policy.require_approval_over_usd is not None:
         thr = to_decimal(policy.require_approval_over_usd)
-        add("APPROVAL_THRESHOLD", "승인 필요 금액", amount <= thr,
-            f"{_usd(amount)} > 승인 기준 {_usd(thr)} — 사람 승인 필요" if amount > thr else f"승인 기준 {_usd(thr)} 이하",
+        add("APPROVAL_THRESHOLD", "Approval threshold", amount <= thr,
+            f"{_usd(amount)} > approval threshold {_usd(thr)} — human approval required" if amount > thr
+            else f"At or below the approval threshold {_usd(thr)}",
             "approval")
 
     violations = [c for c in checks if not c.ok and c.severity != "info"]
     blocking = [c for c in violations if c.severity == "block"]
     if blocking:
         result: Result = "deny"
-        summary = "차단: " + "; ".join(f"{c.name} — {c.detail}" for c in blocking)
+        summary = "Blocked: " + "; ".join(f"{c.name} — {c.detail}" for c in blocking)
     elif violations:
         result = "approval_required"
-        summary = "승인 대기: " + "; ".join(c.detail for c in violations)
+        summary = "Awaiting approval: " + "; ".join(c.detail for c in violations)
     else:
         result = "allow"
-        summary = f"허용: {_usd(amount)} → {intent.merchant_name or intent.pay_to}"
+        summary = f"Allowed: {_usd(amount)} → {intent.merchant_name or intent.pay_to}"
     return Decision(result=result, checks=checks, violations=violations, summary=summary)

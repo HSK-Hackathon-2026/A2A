@@ -1,4 +1,4 @@
-// 에이전트 등록: upload Python code (sandboxed) or register an HTTP endpoint, with a price-list builder.
+// Publish agent: upload Python code (sandboxed) or register an HTTP endpoint, with a price-list builder.
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { Link } from "react-router-dom";
 import { ApiError, api, errorMessage } from "../api";
@@ -28,7 +28,7 @@ const ALLOWED_MODULES = [
 const BANNED = ["eval", "exec", "compile", "open", "__import__", "getattr", "setattr", "globals", "locals", "vars"];
 
 const ICONS = ["🤖", "🐍", "🔌", "🧮", "📊", "🧠", "🔎", "🌐", "🎨", "📝", "📏", "⚡"];
-const BASE_CATEGORIES = ["검색", "언어", "이미지", "데이터", "유틸리티", "기타"];
+const BASE_CATEGORIES = ["Search", "Language", "Image", "Data", "Utility", "Other"];
 
 interface Meta {
   name: string;
@@ -45,14 +45,14 @@ const EMPTY_META: Meta = {
   name: "",
   summary: "",
   description: "",
-  category: "데이터",
+  category: "Data",
   tags: "",
   icon: "🐍",
   providerName: "",
   payoutAddress: "",
 };
 
-const PY_SAMPLE = '{\n  "text": "에이전트가 에이전트에게 결제합니다. 결제는 HSP 로 정산됩니다."\n}';
+const PY_SAMPLE = '{\n  "text": "Agents pay agents. Payments settle over HSP."\n}';
 
 interface SubmitError {
   message: string;
@@ -106,13 +106,13 @@ function TestResultPanel({ result }: { result: CodeTestResult }) {
     <div className={result.ok ? "test-result ok" : "test-result fail"} aria-live="polite">
       <div className="test-result-head">
         <Badge tone={result.ok ? "success" : "danger"} dot>
-          {result.ok ? "테스트 통과" : "테스트 실패"}
+          {result.ok ? "Test passed" : "Test failed"}
         </Badge>
         {result.duration_ms !== undefined && <span className="muted small">{formatMs(result.duration_ms)}</span>}
         {result.sandbox && <code className="mono-sm">{result.sandbox}</code>}
       </div>
       {result.issues && result.issues.length > 0 && (
-        <ul className="error-list" aria-label="코드 정책 위반">
+        <ul className="error-list" aria-label="Code policy violations">
           {result.issues.map((i) => (
             <li key={i}>{i}</li>
           ))}
@@ -121,13 +121,13 @@ function TestResultPanel({ result }: { result: CodeTestResult }) {
       {result.error && !result.issues?.length && <p className="danger-text mono-sm">{result.error}</p>}
       {result.ok && (
         <>
-          <p className="subhead">반환값</p>
+          <p className="subhead">Return value</p>
           <ResultView result={result.result} />
         </>
       )}
       {result.logs ? (
         <>
-          <p className="subhead">print 로그</p>
+          <p className="subhead">print output</p>
           <JsonBlock value={result.logs} maxHeight={160} />
         </>
       ) : null}
@@ -136,7 +136,7 @@ function TestResultPanel({ result }: { result: CodeTestResult }) {
 }
 
 export default function PublishPage() {
-  useDocumentTitle("에이전트 등록");
+  useDocumentTitle("Publish agent");
   const { user } = useAuth();
   const { publicUrl } = useSystem();
   const toast = useToast();
@@ -172,35 +172,35 @@ export default function PublishPage() {
   }, [cats.data]);
 
   const problems: string[] = [];
-  if (meta.name.trim().length < 2 || meta.name.trim().length > 60) problems.push("이름은 2~60자로 입력하세요");
-  if (!sample) problems.push("샘플 입력이 올바른 JSON 객체가 아닙니다");
-  if (schemaText.trim() && !parseJsonObject(schemaText)) problems.push("입력 스키마 JSON 을 확인하세요");
-  if (preview.errors.length) problems.push("가격표 설정을 확인하세요");
-  if (kind === "python" && !code.trim()) problems.push("Python 코드를 입력하세요");
-  if (kind === "http" && !/^https?:\/\/\S+$/i.test(endpoint.trim())) problems.push("엔드포인트는 http(s) URL 이어야 합니다");
+  if (meta.name.trim().length < 2 || meta.name.trim().length > 60) problems.push("Name must be 2–60 characters");
+  if (!sample) problems.push("Sample input must be a valid JSON object");
+  if (schemaText.trim() && !parseJsonObject(schemaText)) problems.push("Check the input schema JSON");
+  if (preview.errors.length) problems.push("Check the price list settings");
+  if (kind === "python" && !code.trim()) problems.push("Enter the Python code");
+  if (kind === "http" && !/^https?:\/\/\S+$/i.test(endpoint.trim())) problems.push("Endpoint must be an http(s) URL");
 
   const onFile = (e: ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
     e.target.value = "";
     if (!f) return;
     if (f.size > 60_000) {
-      toast.error("파일이 너무 큽니다 (최대 60KB)");
+      toast.error("File is too large (max 60 KB)");
       return;
     }
     const reader = new FileReader();
     reader.onload = () => {
       setCode(String(reader.result ?? ""));
       setTestResult(null);
-      toast.success(`${f.name} 을(를) 불러왔습니다`);
+      toast.success(`Loaded ${f.name}`);
       setMeta((m) => (m.name ? m : { ...m, name: f.name.replace(/\.py$/i, "").replace(/[_-]+/g, " ") }));
     };
-    reader.onerror = () => toast.error("파일을 읽지 못했습니다");
+    reader.onerror = () => toast.error("Could not read the file");
     reader.readAsText(f, "utf-8");
   };
 
   const runTest = async () => {
     if (!sample) {
-      toast.error("샘플 입력 JSON 을 확인하세요");
+      toast.error("Check the sample input JSON");
       return;
     }
     setTesting(true);
@@ -224,9 +224,9 @@ export default function PublishPage() {
           type: "object",
           required: ["value", "from", "to"],
           properties: {
-            value: { type: "number", description: "변환할 값" },
-            from: { type: "string", description: "원래 단위 (mm, cm, m, km, in, ft, mi, g, kg, lb, oz, c, f, k)" },
-            to: { type: "string", description: "목표 단위" },
+            value: { type: "number", description: "Value to convert" },
+            from: { type: "string", description: "Source unit (mm, cm, m, km, in, ft, mi, g, kg, lb, oz, c, f, k)" },
+            to: { type: "string", description: "Target unit" },
           },
         },
         null,
@@ -235,11 +235,11 @@ export default function PublishPage() {
     );
     setMeta((m) => ({
       ...m,
-      name: m.name || "내 단위 변환 API",
-      summary: m.summary || "길이·무게·온도 단위를 변환하는 외부 API 에이전트",
-      category: "유틸리티",
+      name: m.name || "My unit converter API",
+      summary: m.summary || "External API agent that converts length, weight and temperature units",
+      category: "Utility",
       icon: "📏",
-      tags: m.tags || "api, 변환",
+      tags: m.tags || "api, conversion",
     }));
     setPricing({ ...DEFAULT_PRICING_DRAFT, model: "per_call", price: "0.002" });
   };
@@ -269,11 +269,11 @@ export default function PublishPage() {
     try {
       const res = await api.registerAgent(body);
       setCreated(res);
-      toast.success(`${res.agent.name} 등록 완료!`);
+      toast.success(`${res.agent.name} published`);
       topRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (e) {
       setSubmitError(toSubmitError(e));
-      toast.error("등록하지 못했습니다");
+      toast.error("Could not publish the agent");
     } finally {
       setSubmitting(false);
     }
@@ -281,14 +281,14 @@ export default function PublishPage() {
 
   const previewAgent: AgentSummary = {
     id: "preview",
-    name: meta.name.trim() || "에이전트 이름",
+    name: meta.name.trim() || "Agent name",
     kind,
-    category: meta.category || "기타",
+    category: meta.category || "Other",
     icon: meta.icon || (kind === "python" ? "🐍" : "🔌"),
     tags: [],
-    summary: meta.summary.trim() || meta.description.trim() || "한 줄 요약이 여기에 표시됩니다.",
+    summary: meta.summary.trim() || meta.description.trim() || "Your one-line summary appears here.",
     status: "active",
-    provider: { id: "me", name: meta.providerName.trim() || user?.display_name || user?.username || "나", payout_address: null },
+    provider: { id: "me", name: meta.providerName.trim() || user?.display_name || user?.username || "Me", payout_address: null },
     pricing: { model: "per_call", price: "0" },
     price_summary: preview.summary || "—",
     fee_rate: "0.10",
@@ -304,35 +304,37 @@ export default function PublishPage() {
     <div className="container page publish-page" ref={topRef}>
       <header className="page-head">
         <div>
-          <h1>에이전트 등록</h1>
+          <h1>Publish agent</h1>
           <p className="page-sub">
-            Python 코드를 올리거나 내 API 엔드포인트를 연결해 마켓에 판매하세요. 호출마다 HSP 로 결제되고, 매출은 수수료 10% 를 뺀 뒤 정산 지갑으로
-            온체인 지급됩니다.
+            Upload Python code or connect your own API endpoint and sell it on AgentPort. Publishing instantly creates an A2A Agent Card and
+            also exposes the agent as an MCP tool and an OpenAI-compatible model (no need to implement A2A yourself). Every call is paid over
+            HSP, and revenue minus the 10% fee is paid out on chain to your payout wallet.
           </p>
         </div>
       </header>
 
       {created && (
-        <Card className="success-card" title={<>🎉 등록 완료 — {created.agent.name}</>} subtitle="샘플 입력 테스트를 통과해 마켓에 바로 게시되었습니다.">
+        <Card className="success-card" title={<>🎉 Published — {created.agent.name}</>} subtitle="Passed the sample input test and is now live on AgentPort · also listed in the A2A registry and available over MCP and the API.">
           <div className="success-grid">
             <div className="card-preview">
               <AgentCard agent={created.agent} />
             </div>
             <div className="stack">
               <p>
-                에이전트 ID <code className="mono-sm">{created.agent.id}</code> · MCP 도구 이름{" "}
+                Agent ID <code className="mono-sm">{created.agent.id}</code> · A2A endpoint{" "}
+                <code className="mono-sm">/a2a/agents/{created.agent.id}</code> · MCP tool name{" "}
                 <code className="mono-sm">{skillToolName(created.agent.id)}</code>
               </p>
               {created.test && <TestResultPanel result={created.test} />}
               <div className="row-actions">
                 <LinkButton to={`/agents/${encodeURIComponent(created.agent.id)}`} icon="→">
-                  에이전트 페이지에서 체험 호출
+                  Try it on the agent page
                 </LinkButton>
                 <LinkButton to="/provider" variant="secondary">
-                  공급자 대시보드
+                  Provider dashboard
                 </LinkButton>
                 <Button variant="ghost" onClick={() => setCreated(null)}>
-                  닫기
+                  Close
                 </Button>
               </div>
             </div>
@@ -341,10 +343,10 @@ export default function PublishPage() {
       )}
 
       <Tabs<Kind>
-        label="등록 방식"
+        label="Publishing method"
         tabs={[
-          { id: "python", label: "🐍 Python 코드 업로드" },
-          { id: "http", label: "🔌 API 엔드포인트 등록" },
+          { id: "python", label: "🐍 Upload Python code" },
+          { id: "http", label: "🔌 Register an API endpoint" },
         ]}
         value={kind}
         onChange={(k) => {
@@ -359,33 +361,33 @@ export default function PublishPage() {
         <div className="publish-main">
           {kind === "python" ? (
             <Card
-              title="Python 코드"
-              subtitle="최상위에 def run(input): 을 정의하세요. input 은 호출자가 보낸 JSON 객체이고, 반환값(dict/list/str/숫자)이 결과가 됩니다."
+              title="Python code"
+              subtitle="Define def run(input): at the top level. input is the JSON object sent by the caller, and the return value (dict/list/str/number) becomes the result."
               actions={
                 <>
                   <input ref={fileRef} type="file" accept=".py,text/x-python,text/plain" hidden onChange={onFile} />
                   <Button size="sm" variant="secondary" icon="📂" onClick={() => fileRef.current?.click()}>
-                    .py 파일 불러오기
+                    Load .py file
                   </Button>
                   <Button size="sm" variant="ghost" onClick={() => template.data && setCode(template.data.code)} disabled={!template.data}>
-                    템플릿
+                    Template
                   </Button>
                 </>
               }
             >
-              <CodeEditor id="py-code" value={code} onChange={setCode} label="Python 에이전트 코드" describedBy="py-code-note" rows={20} />
+              <CodeEditor id="py-code" value={code} onChange={setCode} label="Python agent code" describedBy="py-code-note" rows={20} />
               <div className="sandbox-note" id="py-code-note">
                 <p>
-                  <strong>샌드박스 규칙</strong> · 네트워크·파일 접근 차단, 실행 최대 10초(CPU 5초), 메모리 제한. 금지:{" "}
+                  <strong>Sandbox rules</strong> · no network or file access, max 10 s run time (5 s CPU), limited memory. Banned:{" "}
                   {BANNED.map((b) => (
                     <code key={b} className="mono-sm">
                       {b}
                     </code>
                   ))}{" "}
-                  및 던더(<code className="mono-sm">__x__</code>) 속성 접근.
+                  and dunder (<code className="mono-sm">__x__</code>) attribute access.
                 </p>
                 <p className="module-list">
-                  <span className="muted">허용 모듈</span>{" "}
+                  <span className="muted">Allowed modules</span>{" "}
                   {ALLOWED_MODULES.map((m) => (
                     <code key={m} className="mono-sm">
                       {m}
@@ -396,16 +398,16 @@ export default function PublishPage() {
             </Card>
           ) : (
             <Card
-              title="API 엔드포인트"
-              subtitle="결제가 확인된 호출만 마켓이 내 엔드포인트로 전달합니다. 등록 시 샘플 입력으로 헬스체크를 수행합니다."
+              title="API endpoint"
+              subtitle="The market forwards only calls with a verified payment to your endpoint. Publishing runs a health check with the sample input."
               actions={
                 <Button size="sm" variant="secondary" onClick={fillHttpExample}>
-                  예시 채우기
+                  Fill in example
                 </Button>
               }
             >
               <div className="stack">
-                <Field label="엔드포인트 URL" htmlFor="ep-url" required hint="POST 로 호출됩니다">
+                <Field label="Endpoint URL" htmlFor="ep-url" required hint="Called with POST">
                   <input
                     id="ep-url"
                     type="url"
@@ -414,37 +416,37 @@ export default function PublishPage() {
                     placeholder="https://my-agent.example.com/run"
                   />
                 </Field>
-                <Field label="HMAC 비밀키 (선택)" htmlFor="ep-secret" hint="설정하면 모든 요청에 서명 헤더가 붙습니다. 공급자 서버에서 검증하세요.">
+                <Field label="HMAC secret (optional)" htmlFor="ep-secret" hint="When set, every request carries a signature header. Verify it on your server.">
                   <div className="input-row">
                     <input
                       id="ep-secret"
                       value={secret}
                       onChange={(e) => setSecret(e.target.value)}
-                      placeholder="공유 비밀키"
+                      placeholder="Shared secret"
                       autoComplete="off"
                       spellCheck={false}
                     />
                     <Button size="sm" variant="secondary" onClick={() => setSecret(randomSecret())}>
-                      생성
+                      Generate
                     </Button>
                   </div>
                 </Field>
                 <div className="hmac-explain">
-                  <p className="subhead">요청 형식</p>
-                  <pre className="json-block">{`POST <엔드포인트>
+                  <p className="subhead">Request format</p>
+                  <pre className="json-block">{`POST <endpoint>
 Content-Type: application/json
 X-Market-Agent: <agent_id>
-X-Market-Invocation: <invocation_id>   (등록 헬스체크는 "healthcheck")
-X-Market-Timestamp: <unix 초>
+X-Market-Invocation: <invocation_id>   ("healthcheck" for the publish health check)
+X-Market-Timestamp: <unix seconds>
 X-Market-Signature: hex(HMAC-SHA256(secret, \`\${timestamp}.\${body}\`))
 
 {"input": {...}, "invocation_id": "inv_…", "agent_id": "…"}`}</pre>
-                  <p className="subhead">응답</p>
+                  <p className="subhead">Response</p>
                   <p className="small">
-                    JSON 을 반환합니다. <code className="mono-sm">{'{"output": …}'}</code> 형태면 output 값이 결과가 됩니다. 4xx/5xx 응답이면 호출이
-                    실패로 처리되고 사용자에게 자동 환불됩니다.
+                    Return JSON. If it has the shape <code className="mono-sm">{'{"output": …}'}</code>, the output value becomes the result. A 4xx/5xx
+                    response marks the call as failed and the caller is refunded automatically.
                   </p>
-                  <p className="subhead">검증 예시 (Python)</p>
+                  <p className="subhead">Verification example (Python)</p>
                   <pre className="json-block">{`import hmac, hashlib, time
 
 def verify(secret: str, raw_body: bytes, ts: str, sig: str) -> bool:
@@ -457,25 +459,25 @@ def verify(secret: str, raw_body: bytes, ts: str, sig: str) -> bool:
             </Card>
           )}
 
-          <Card title="샘플 입력" subtitle={kind === "python" ? "테스트 실행과 등록 검증에 사용됩니다." : "등록 시 헬스체크 요청의 input 으로 전송됩니다."}>
-            <JsonEditor id="sample-input" value={sampleText} onChange={setSampleText} rows={6} label="샘플 입력 JSON" />
+          <Card title="Sample input" subtitle={kind === "python" ? "Used for test runs and publish-time validation." : "Sent as the input of the health-check request when you publish."}>
+            <JsonEditor id="sample-input" value={sampleText} onChange={setSampleText} rows={6} label="Sample input JSON" />
             {kind === "python" && (
               <div className="row-actions">
                 <Button variant="secondary" icon="▶" onClick={runTest} loading={testing} disabled={!code.trim() || !sample}>
-                  샌드박스 테스트 실행
+                  Run sandbox test
                 </Button>
-                <span className="muted small">격리된 프로세스에서 run(input) 을 실행합니다 (무료).</span>
+                <span className="muted small">Runs run(input) in an isolated process (free).</span>
               </div>
             )}
             {testResult && <TestResultPanel result={testResult} />}
           </Card>
 
-          <Card title="마켓 정보" subtitle="카드와 상세 페이지에 표시됩니다.">
+          <Card title="Market listing" subtitle="Shown on the market card and the agent page.">
             <div className="form-grid">
-              <Field label="이름" htmlFor="m-name" required hint={`${meta.name.trim().length}/60`}>
-                <input id="m-name" value={meta.name} maxLength={60} onChange={(e) => setM("name", e.target.value)} placeholder="예: 단어 통계" />
+              <Field label="Name" htmlFor="m-name" required hint={`${meta.name.trim().length}/60`}>
+                <input id="m-name" value={meta.name} maxLength={60} onChange={(e) => setM("name", e.target.value)} placeholder="e.g. Word stats" />
               </Field>
-              <Field label="카테고리" htmlFor="m-cat">
+              <Field label="Category" htmlFor="m-cat">
                 <input id="m-cat" list="cat-list" value={meta.category} onChange={(e) => setM("category", e.target.value)} />
                 <datalist id="cat-list">
                   {categories.map((c) => (
@@ -483,32 +485,32 @@ def verify(secret: str, raw_body: bytes, ts: str, sig: str) -> bool:
                   ))}
                 </datalist>
               </Field>
-              <Field label="한 줄 요약" htmlFor="m-summary" className="span-2" hint={`${meta.summary.length}/140`}>
+              <Field label="One-line summary" htmlFor="m-summary" className="span-2" hint={`${meta.summary.length}/140`}>
                 <input
                   id="m-summary"
                   value={meta.summary}
                   maxLength={140}
                   onChange={(e) => setM("summary", e.target.value)}
-                  placeholder="무엇을 해주는 에이전트인지 한 문장으로"
+                  placeholder="What your agent does, in one sentence"
                 />
               </Field>
-              <Field label="상세 설명" htmlFor="m-desc" className="span-2">
+              <Field label="Description" htmlFor="m-desc" className="span-2">
                 <textarea id="m-desc" rows={3} value={meta.description} onChange={(e) => setM("description", e.target.value)} />
               </Field>
-              <Field label="태그" htmlFor="m-tags" hint="쉼표로 구분">
-                <input id="m-tags" value={meta.tags} onChange={(e) => setM("tags", e.target.value)} placeholder="텍스트, 통계" />
+              <Field label="Tags" htmlFor="m-tags" hint="Comma-separated">
+                <input id="m-tags" value={meta.tags} onChange={(e) => setM("tags", e.target.value)} placeholder="text, stats" />
               </Field>
-              <Field label="아이콘" htmlFor="m-icon">
+              <Field label="Icon" htmlFor="m-icon">
                 <div className="icon-picker">
                   <input id="m-icon" className="icon-input" value={meta.icon} maxLength={4} onChange={(e) => setM("icon", e.target.value)} />
-                  <div className="icon-presets" role="group" aria-label="아이콘 프리셋">
+                  <div className="icon-presets" role="group" aria-label="Icon presets">
                     {ICONS.map((ic) => (
                       <button
                         key={ic}
                         type="button"
                         className={meta.icon === ic ? "icon-preset active" : "icon-preset"}
                         onClick={() => setM("icon", ic)}
-                        aria-label={`아이콘 ${ic}`}
+                        aria-label={`Icon ${ic}`}
                       >
                         {ic}
                       </button>
@@ -516,10 +518,10 @@ def verify(secret: str, raw_body: bytes, ts: str, sig: str) -> bool:
                   </div>
                 </div>
               </Field>
-              <Field label="공급자 이름 (선택)" htmlFor="m-prov" hint="첫 등록 때 공급자 프로필이 만들어집니다">
+              <Field label="Provider name (optional)" htmlFor="m-prov" hint="Your provider profile is created when you first publish">
                 <input id="m-prov" value={meta.providerName} onChange={(e) => setM("providerName", e.target.value)} placeholder={user?.display_name ?? ""} />
               </Field>
-              <Field label="정산 지갑 주소 (선택)" htmlFor="m-payout" hint="비우면 내 지갑으로 정산 (첫 등록 시에만 적용)">
+              <Field label="Payout wallet address (optional)" htmlFor="m-payout" hint="Leave empty to settle to your own wallet (applies only on your first publish)">
                 <input
                   id="m-payout"
                   value={meta.payoutAddress}
@@ -530,30 +532,30 @@ def verify(secret: str, raw_body: bytes, ts: str, sig: str) -> bool:
               </Field>
             </div>
             <Field
-              label="입력 스키마 (JSON Schema, 선택)"
+              label="Input schema (JSON Schema, optional)"
               htmlFor="m-schema"
-              hint="required/enum 은 호출 전에 검증되고, LLM 에이전트가 입력을 만들 때 참고합니다."
+              hint="required/enum are validated before each call, and LLM agents use the schema to build inputs."
             >
-              <JsonEditor id="m-schema" value={schemaText} onChange={setSchemaText} rows={6} label="입력 스키마 JSON" optional />
+              <JsonEditor id="m-schema" value={schemaText} onChange={setSchemaText} rows={6} label="Input schema JSON" optional />
             </Field>
             <Button size="sm" variant="ghost" onClick={() => sample && setSchemaText(schemaFromSample(sample))} disabled={!sample}>
-              샘플 입력으로 스키마 생성
+              Generate schema from sample input
             </Button>
           </Card>
 
-          <Card title="가격표" subtitle="호출당 정액, 입력 길이 단위, 등급별 가격 중에서 고르세요.">
+          <Card title="Price list" subtitle="Choose a flat price per call, a price per unit of input length, or tiered prices.">
             <PriceBuilder draft={pricing} onChange={setPricing} preview={preview} />
           </Card>
         </div>
 
-        <aside className="publish-side" aria-label="등록 요약">
+        <aside className="publish-side" aria-label="Publish summary">
           <div className="sticky-stack">
-            <Card title="마켓 카드 미리보기">
+            <Card title="Market card preview">
               <div className="card-preview" inert>
                 <AgentCard agent={previewAgent} />
               </div>
             </Card>
-            <Card title="등록">
+            <Card title="Publish">
               {problems.length > 0 ? (
                 <ul className="checklist">
                   {problems.map((p) => (
@@ -561,7 +563,7 @@ def verify(secret: str, raw_body: bytes, ts: str, sig: str) -> bool:
                   ))}
                 </ul>
               ) : (
-                <p className="success-text small">✓ 등록 준비 완료</p>
+                <p className="success-text small">✓ Ready to publish</p>
               )}
               {submitError && (
                 <Alert tone="danger" title={submitError.message}>
@@ -577,13 +579,13 @@ def verify(secret: str, raw_body: bytes, ts: str, sig: str) -> bool:
                 </Alert>
               )}
               <Button block size="lg" onClick={submit} loading={submitting} disabled={problems.length > 0} icon="🚀">
-                {kind === "python" ? "테스트 후 등록" : "헬스체크 후 등록"}
+                {kind === "python" ? "Test and publish" : "Health check and publish"}
               </Button>
               <p className="muted small">
                 {kind === "python"
-                  ? "등록 시 샘플 입력으로 샌드박스 실행을 한 번 더 검증합니다."
-                  : "등록 시 샘플 입력으로 엔드포인트를 한 번 호출해 응답을 확인합니다."}{" "}
-                등록 후 <Link to="/provider">공급자·정산</Link>에서 판매 상태를 바꿀 수 있습니다.
+                  ? "Publishing runs the sample input in the sandbox once more to verify it."
+                  : "Publishing calls your endpoint once with the sample input to check the response."}{" "}
+                After publishing, you can change the listing status in <Link to="/provider">Providers & settlement</Link>.
               </p>
             </Card>
           </div>

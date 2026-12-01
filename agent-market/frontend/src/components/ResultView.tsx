@@ -10,14 +10,14 @@ function isObj(v: unknown): v is Obj {
 }
 
 const LANG_NAMES: Record<string, string> = {
-  ko: "한국어",
-  en: "영어",
-  ja: "일본어",
-  zh: "중국어",
-  es: "스페인어",
-  fr: "프랑스어",
-  de: "독일어",
-  vi: "베트남어",
+  ko: "Korean",
+  en: "English",
+  ja: "Japanese",
+  zh: "Chinese",
+  es: "Spanish",
+  fr: "French",
+  de: "German",
+  vi: "Vietnamese",
 };
 
 function langName(code: unknown): string {
@@ -65,7 +65,7 @@ function RawToggle({ value }: { value: unknown }) {
   return (
     <div className="raw-toggle">
       <button type="button" className="link-btn" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        {open ? "▾ 원본 JSON 숨기기" : "▸ 원본 JSON 보기"}
+        {open ? "▾ Hide raw JSON" : "▸ Show raw JSON"}
       </button>
       {open && <JsonBlock value={value} maxHeight={320} />}
     </div>
@@ -75,10 +75,10 @@ function RawToggle({ value }: { value: unknown }) {
 function ImageResult({ r, compact }: { r: Obj; compact?: boolean }) {
   const src = useMediaSrc();
   const spec = isObj(r.spec) ? r.spec : {};
-  const title = typeof spec.title === "string" ? spec.title : String(r.prompt ?? "생성된 이미지");
+  const title = typeof spec.title === "string" ? spec.title : String(r.prompt ?? "Generated image");
   return (
     <figure className={compact ? "result-image compact" : "result-image"}>
-      <a href={src(String(r.image_url))} target="_blank" rel="noopener noreferrer" title="원본 크기로 보기">
+      <a href={src(String(r.image_url))} target="_blank" rel="noopener noreferrer" title="View full size">
         <img src={src(String(r.image_url))} alt={title} loading="lazy" />
       </a>
       <figcaption>
@@ -108,7 +108,7 @@ function SearchResult({ r, compact }: { r: Obj; compact?: boolean }) {
   return (
     <div className="result-search">
       <p className="result-meta">
-        ‘{String(r.query ?? "")}’ 검색 결과 {results.length}건 · <span className="muted">{String(r.source ?? "")}</span>
+        {results.length} {results.length === 1 ? "result" : "results"} for ‘{String(r.query ?? "")}’ · <span className="muted">{String(r.source ?? "")}</span>
       </p>
       <ol className="search-list">
         {shown.map((it, i) => (
@@ -125,7 +125,7 @@ function SearchResult({ r, compact }: { r: Obj; compact?: boolean }) {
           </li>
         ))}
       </ol>
-      {compact && results.length > shown.length && <p className="muted small">외 {results.length - shown.length}건</p>}
+      {compact && results.length > shown.length && <p className="muted small">+{results.length - shown.length} more</p>}
     </div>
   );
 }
@@ -149,7 +149,7 @@ function SummaryResult({ r }: { r: Obj }) {
   return (
     <div className="result-summary">
       <p className="result-meta">
-        요약 <span className="muted">· 원문 {String(r.chars ?? "?")}자 · {String(r.engine ?? "")}</span>
+        Summary <span className="muted">· source {String(r.chars ?? "?")} chars · {String(r.engine ?? "")}</span>
       </p>
       <div className="summary-text">{String(r.summary ?? "")}</div>
     </div>
@@ -206,7 +206,7 @@ function isFlatish(r: Obj): boolean {
 }
 
 export function ResultView({ result, compact }: { result: unknown; compact?: boolean }) {
-  if (result === null || result === undefined) return <p className="muted">결과 없음</p>;
+  if (result === null || result === undefined) return <p className="muted">No result</p>;
   if (typeof result === "string" || typeof result === "number" || typeof result === "boolean") {
     return <div className="result-text">{String(result)}</div>;
   }

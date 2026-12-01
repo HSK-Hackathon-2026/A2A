@@ -2,9 +2,9 @@
 
 Usage (inside a FastAPI lifespan)::
 
-    guard = EmbeddedGuard(DATA / "guard", gateway_url)          # the Agent Market embeds the guard in-process
+    guard = EmbeddedGuard(DATA / "guard", gateway_url)          # AgentPort embeds the guard in-process
     rt = HspRuntime("agent-market", DATA, "http://localhost:4100", guard=guard.client("agent-market"))
-    await rt.start([MerchantSpec("market", "Agent Market", prefix="AM")])
+    await rt.start([MerchantSpec("market", "AgentPort", prefix="AP")])
     app.include_router(rt.webhook_router())          # POST /webhooks/hsp/{key}
     pw = rt.paywalls["market"]                        # Paywall for 402 flows
     wallet = await rt.agent_wallet("user:u1", "User agent wallet", policy={...}, fund={"USDC": "20"})
@@ -43,6 +43,7 @@ class MerchantSpec:
     confirmation: str = "payment-included"
     default_ttl: int = 1800
     treasury_policy: dict[str, Any] = field(default_factory=dict)
+    previous_names: tuple[str, ...] = ()   # earlier display names: the gateway record is renamed, not duplicated
 
 
 class HspRuntime:
@@ -83,7 +84,8 @@ class HspRuntime:
             self.treasuries[spec.key] = treasury
             cfg = await ensure_merchant(gateway_url=self.gateway_url, data_dir=self.data_dir, name=spec.name,
                                         webhook_url=f"{self.public_url}/webhooks/hsp/{spec.key}",
-                                        pay_to=treasury["address"], mode=self.mode)
+                                        pay_to=treasury["address"], mode=self.mode,
+                                        previous_names=spec.previous_names)
             self.paywalls[spec.key] = Paywall(self.db, HspMerchantClient(cfg), prefix=spec.prefix,
                                               confirmation=spec.confirmation, default_ttl=spec.default_ttl)
 

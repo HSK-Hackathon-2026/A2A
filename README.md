@@ -1,215 +1,221 @@
-# HSP2026 — AI 에이전트 자율 결제·정산 (HashKey Settlement Platform)
+# HSP2026 — Autonomous AI-agent payments and settlement (HashKey Settlement Platform)
 
-AI 에이전트가 다른 에이전트의 기능을 호출 단위로 사고, 그 대금을 HSP로 정산하는 솔루션입니다. 한 번의 결제는 다음 순서로 진행됩니다.
+AI agents buy other agents' capabilities one call at a time and settle the bill through HSP. One payment runs in this order:
 
-1. 가맹점 에이전트가 HSP API로 결제 조건(Cart Mandate, HTTP 402 / MCP payment-required)을 보냅니다.
-2. 사용자 에이전트가 **Payment Mandate** 를 만듭니다.
-3. 에이전트에 내장된 **지출 정책 가드(Spend Guard)** 가 정책을 검사한 뒤에만 **지갑 서명(EIP-712)** 을 합니다.
-4. **HSP Gateway** 가 온체인 결제를 검증하고 실행합니다.
-   - 기본: 로컬 시뮬레이션 체인
-   - `CHAIN_MODE=hashkey-testnet`: **HashKey Chain 테스트넷의 실제 USDC 컨트랙트**
-5. 공급자 몫은 원장에 쌓입니다. 운영자가 정산하거나, 자동 정산 루프가 기준에 맞으면 온체인으로 지급합니다.
+1. The merchant agent sends its payment terms through the HSP API (Cart Mandate — A2A `payment-required` / HTTP 402 / MCP payment-required).
+2. The user agent creates a **Payment Mandate**.
+3. The **Spend Guard** built into the agent checks the policy, and only then makes the **wallet signature (EIP-712)**.
+4. **HSP Gateway** verifies and executes the payment on chain.
+   - Default: a local simulated chain
+   - `CHAIN_MODE=hashkey-testnet`: **the real USDC contract on HashKey Chain testnet**
+5. The provider's share accrues in the ledger. The operator settles it, or the automatic settlement loop pays it out on chain once its thresholds are met.
 
-| 구성 | 내용 | 주소 |
+| Component | What it does | URL |
 |---|---|---|
-| [Agent Market](agent-market/README.md) | Pay-per-call 에이전트 마켓. 검색·번역·이미지 에이전트가 가격표를 공개하고, Python 코드·API로 에이전트를 올릴 수 있습니다. **MandatePay MCP 서버(`/mcp`)·OpenAI 호환 API(`/v1`)** 를 제공합니다. | http://localhost:4100 |
-| └ 대화형 에이전트 | **gemma4 26B-A4B MoE** 채팅 에이전트. OpenAI 호환 API로 생각하고, 직접 못 하는 일은 MCP로 유료 스킬을 삽니다. **Spend Guard 내장**: 키 보관, 서명 전 정책 검사, 사람 승인, 결정 로그, 킬 스위치. 화면은 `/chat`, 가드는 `/chat/guard` | http://localhost:4100/chat |
-| [HSP Gateway Sandbox](hsp-gateway-sandbox/README.md) | HashKey Merchant API v2.3.0 호환 로컬 게이트웨이. 체크아웃, 웹훅, 탐색기. 체인은 시뮬레이션(기본) 또는 **HashKey Chain 테스트넷 실거래**(`CHAIN_MODE=hashkey-testnet`). `HSP_UPSTREAM_URL` 이면 실제 HashKey HSP로 잇는 **live 브리지**(고정 IP) | http://localhost:4000 |
+| [AgentPort](agent-market/README.md) | **The Gateway to Agent Economy.** Agent market and publishing, A2A·MCP·OpenAI-compatible API integrations, the MandatePay standard, provider settlement, per-account wallet and history. Every published agent is an **A2A agent** (Agent Card + JSON-RPC, registry `/a2a/agents`) and also an **MCP tool (`/mcp`) and an OpenAI model (`/v1`)**. | http://localhost:4100 |
+| [Delego](agent-market/README.md) | **Think, Delegate, and Execute.** An AI agent service you hand work to over A2A. It understands requests with gemma4 26B-A4B MoE, finds AgentPort agents over A2A, delegates to them and pays with A2A x402. It is an A2A agent itself (`/a2a/delego`), so other agents can hand it work too. **Built-in Spend Guard**: key custody, policy check before signing, human approval, decision log, kill switch. Screens: Home · Chat · Spend policy · Wallet · History · A2A connect | http://localhost:4100/delego |
+| [HSP Gateway Sandbox](hsp-gateway-sandbox/README.md) | Local gateway compatible with HashKey Merchant API v2.3.0. Checkout, webhooks, explorer. The chain is simulated (default) or **real transactions on HashKey Chain testnet** (`CHAIN_MODE=hashkey-testnet`). With `HSP_UPSTREAM_URL` it becomes a **live bridge** to the real HashKey HSP (fixed IP) | http://localhost:4000 |
 
-## 요구 조건 점검
+## Requirements check
 
-| 조건 | 구현 | 상태 |
+| Requirement | Implementation | Status |
 |---|---|---|
-| AI 에이전트 간 자율 결제 시스템 | gemma4 대화형 에이전트가 MCP로 유료 스킬을 고르고 MandatePay로 스스로 결제합니다. 외부 에이전트(Claude MCP 위임, OpenAI 호환 API)도 같은 경로를 씁니다. 사람은 정책과 승인으로만 개입합니다. | 충족 |
-| HSP API 기반 Payment Mandate 생성 | 가맹점이 HSP Merchant API(`POST /api/v1/merchant/orders`, HMAC + ES256K JWT)로 Cart Mandate를 만듭니다. 사용자 에이전트의 가드가 그 flow로 AP2 Payment Mandate를 만들고(mandate_core: cart_hash·금액·수신자·request_id 결합), `/api/v1/payment/pay-mandate` 로 제출합니다. | 충족 (Merchant API는 v2.3.0 스펙 구현. 실제 HSP 연동은 live 브리지로 준비됨. HSP QA 인증은 IP 허용·자격증명 후 확인 필요. 결제자 API 페이로드는 비공개라 자체 정의) |
-| 지갑 서명을 통한 결제 승인 | 가드가 정책 통과 시에만 보관 키로 EIP-712 서명합니다. USDC는 EIP-3009 `TransferWithAuthorization`, USDT는 Permit2 형식입니다. 승인 기준을 넘으면 사람 승인 뒤에 서명합니다. 이 서명은 **실제 HSK 테스트넷 USDC 컨트랙트가 그대로 받아들이는 서명**입니다(`scripts/hsk-chain-check.py` 로 확인). | 충족 |
-| HSP Gateway를 활용한 온체인 결제 검증 및 실행 | 게이트웨이가 mandate·서명·만료·nonce·잔액을 검증한 뒤 실행합니다. `CHAIN_MODE=hashkey-testnet` 이면 relayer가 `transferWithAuthorization` 을 HashKey Chain 테스트넷에 방송합니다. 그 뒤 영수증과 노드의 safe·finalized 블록으로 included → safe → finalized 를 확정합니다. | 충족 (실거래에는 relayer 가스(HSK)와 테스트 USDC 입금이 필요. 실제 HSP Gateway 경유는 live 브리지 + IP 허용 필요) |
-| 에이전트 간 자동화된 결제 및 정산 프로세스 | 호출마다 자동 결제를 합니다. 실행 실패와 결과 미수령은 자동 온체인 환불합니다. 공급자 정산은 운영자 실행에 더해 **자동 정산 루프**가 돌립니다(`SETTLEMENT_INTERVAL_SEC` 마다 `SETTLEMENT_MIN_USD` 이상 또는 `SETTLEMENT_MAX_AGE_SEC` 이 지난 미정산을 지급). | 충족 |
+| Autonomous payments between AI agents | Delego (gemma4) finds AgentPort agents over A2A, delegates to them, and pays the x402 payment requests they send on its own (A2A x402 extension + MandatePay). External agents use the same payment path through A2A (Delego, or AgentPort agents directly), MCP delegation (Claude) and the OpenAI-compatible API. People step in only through policy and approvals. | Met |
+| Payment Mandate creation on the HSP API | The merchant creates a Cart Mandate with the HSP Merchant API (`POST /api/v1/merchant/orders`, HMAC + ES256K JWT). The user agent's guard builds the AP2 Payment Mandate from that flow (mandate_core binds cart_hash, amount, recipient and request_id) and submits it to `/api/v1/payment/pay-mandate`. | Met (the Merchant API implements the v2.3.0 spec. Real HSP integration is ready through the live bridge. HSP QA authentication still has to be confirmed once merchant credentials are issued; the fixed IP is already allowed. The payer API payload is not public, so we defined our own) |
+| Payment approval with a wallet signature | The guard signs EIP-712 with the custodied key only when the policy passes. USDC uses EIP-3009 `TransferWithAuthorization`; USDT uses the Permit2 format. Above the approval threshold it signs only after a person approves. The signature is **exactly what the real HSK testnet USDC contract accepts** (checked with `scripts/hsk-chain-check.py`). | Met |
+| On-chain payment verification and execution with HSP Gateway | The gateway verifies the mandate, signature, expiry, nonce and balance, then executes. With `CHAIN_MODE=hashkey-testnet` the relayer broadcasts `transferWithAuthorization` to HashKey Chain testnet. It then confirms included → safe → finalized from the receipt and the node's safe and finalized blocks. | Met (real transactions need relayer gas (HSK) and test USDC. Going through the real HSP Gateway needs the live bridge and an allowed IP) |
+| Automated payment and settlement between agents | Every call is paid automatically. Failed runs and uncollected results are refunded on chain automatically. Provider settlement runs both by operator action and through an **automatic settlement loop** (every `SETTLEMENT_INTERVAL_SEC` it pays out unsettled balances of at least `SETTLEMENT_MIN_USD`, or older than `SETTLEMENT_MAX_AGE_SEC`). | Met |
 
-## HashKey Chain 테스트넷 실거래 (`CHAIN_MODE=hashkey-testnet`)
+## Real transactions on HashKey Chain testnet (`CHAIN_MODE=hashkey-testnet`)
 
-기본 실행은 로컬 시뮬레이션 체인입니다. 잔액은 SQLite에 두고, tx 해시는 가짜입니다. 실제 HSK Chain으로 거래하려면 다음 순서를 따릅니다.
+By default everything runs on a local simulated chain: balances live in SQLite and tx hashes are fake. To transact on the real HSK Chain:
 
-1. 점검 스크립트를 실행합니다(읽기 전용, 자금을 쓰지 않음).
+1. Run the check script (read-only, spends no funds).
 
    ```bash
    .venv/bin/python scripts/hsk-chain-check.py
    ```
 
-   - chain id 133 연결을 확인합니다.
-   - USDC 컨트랙트의 `DOMAIN_SEPARATOR` 가 우리 서명 도메인과 같은지 확인합니다.
-   - 우리 EIP-712 서명이 컨트랙트의 서명 검사를 통과하는지(잔액 검사에서 멈춤), 변조 서명이 거부되는지 확인합니다.
-   - relayer 주소와 잔액을 보여 줍니다.
-2. relayer 주소로 테스트넷 HSK(가스)를 받습니다: https://faucet.hsk.xyz
-3. 결제용 테스트 USDC를 받습니다.
-   - 컨트랙트 `0x8FE3cB719Ee4410E236Cd6b72ab1fCDC06eF53c6` 는 공개 faucet이 없습니다. HSP/HashKey에서 받아야 합니다.
-   - 사용자 지갑이나 relayer로 보냅니다. relayer에 넣으면 새 지갑마다 `CHAIN_FAUCET_AMOUNT`(기본 1 USDC)씩 나눠 줍니다.
-4. `CHAIN_MODE=hashkey-testnet bash scripts/dev-all.sh` 로 실행합니다. `.env` 에 `CHAIN_MODE=hashkey-testnet` 을 넣어도 됩니다.
+   - Confirms the connection to chain id 133.
+   - Confirms the USDC contract's `DOMAIN_SEPARATOR` matches our signing domain.
+   - Confirms our EIP-712 signature passes the contract's signature check (it stops at the balance check) and that a tampered signature is rejected.
+   - Shows the relayer address and balance.
+2. Get testnet HSK (gas) for the relayer address: https://faucet.hsk.xyz
+3. Get test USDC for payments.
+   - The contract `0x8FE3cB719Ee4410E236Cd6b72ab1fCDC06eF53c6` has no public faucet; get it from HSP/HashKey.
+   - Send it to a user wallet or to the relayer. Funds in the relayer are handed out to each new wallet, `CHAIN_FAUCET_AMOUNT` (default 1 USDC) at a time.
+4. Start with `CHAIN_MODE=hashkey-testnet bash scripts/dev-all.sh`, or put `CHAIN_MODE=hashkey-testnet` in `.env`.
+   - Before switching, pay out unsettled revenue with an operator settlement (`POST /api/v1/settlements/run`). The provider ledger does not track the chain mode, so otherwise revenue earned on the simulated chain would be settled in real-chain USDC.
+   - The gateway keeps a separate DB per chain mode (`gateway-hashkey-testnet.db`), so the merchant is registered again and the explorer starts empty. Wallet balances are read from the real chain.
 
-결제·환불·정산은 모두 USDC `transferWithAuthorization` 으로 실행합니다. 가스는 relayer가 냅니다. 자세한 내용은 [hsp-gateway-sandbox/README.md](hsp-gateway-sandbox/README.md#hashkey-chain-테스트넷-모드-chain_modehashkey-testnet) 에 있습니다.
+Payments, refunds and settlements all run as USDC `transferWithAuthorization`; the relayer pays the gas. Details are in [hsp-gateway-sandbox/README.md](hsp-gateway-sandbox/README.md#hashkey-chain-testnet-mode-chain_modehashkey-testnet).
 
-## 지출 정책 가드 — 대화형 에이전트에 내장
+## Spend Guard — built into Delego
 
-에이전트에게 지갑 키를 직접 주지 않습니다. 키는 Agent Market 프로세스 안의 가드가 암호화해 보관하고, 모든 결제를 **서명 직전에** 검사합니다.
+Agents never get the wallet key directly. Delego's built-in guard (running in the same process as AgentPort) keeps the key encrypted and checks every payment from the account wallet **right before signing**.
 
-- 검사 규칙 27개: 건당·일일·월 한도, 대화별 세션 예산, 허용 가맹점의 등록 수신 주소, 카트 만료·유효기간, 가맹점 JWT·cart_hash, 결제 빈도, 중복 카트, 동결, 그리고 사용자가 정하는 **범위**(스킬·카테고리별 자동/승인/금지)와 **방식**(결제 경로·허용 시간대)
-- **지출 정책 페이지(`/policy`)**: 원하는 지출 방식을 말로 적으면 gemma4가 정책 초안으로 바꾸고, 파라미터를 직접 조정한 뒤 스킬 × 결제 경로 판정표로 미리 보고 적용합니다.
-- 위반하면 서명을 만들지 않고 차단합니다. 승인 기준을 넘으면 사람 승인을 기다립니다.
-- 에이전트(gemma4)는 가드 상태를 **읽기만** 합니다(`spend_guard_status` 도구). 정책 변경·지갑 동결·결제 승인은 사람만 `/chat/guard` 화면에서 할 수 있습니다.
-- 이 경계는 서버가 강제합니다. 외부 에이전트에게 주는 API 토큰은 조회(`read`)·결제(`pay`) 권한만 가질 수 있습니다. 정책 변경·승인·동결·토큰 발급은 사람의 로그인 세션(쿠키면 CSRF 토큰 포함)으로만 됩니다. 토큰에는 유효기간(기본 30일)이 있고, 폐기하면 그 즉시 무효가 됩니다.
-- 같은 가드가 MCP 위임 결제(Claude 등), OpenAI 호환 API, 웹 직접 호출, treasury 환불·공급자 정산까지 모두 검사합니다. 결정 로그에는 채널이 함께 남습니다.
-- 자세한 설계: [agent-market/docs/지출-가드.md](agent-market/docs/지출-가드.md)
+- 27 rules: per-transaction, daily and monthly limits, per-conversation session budgets, registered recipient addresses of allowed merchants, cart expiry and validity, merchant JWT and cart_hash, payment frequency, duplicate carts, freezing, plus a user-defined **scope** (auto, approval or block per skill and category) and **method** (payment channels, allowed hours)
+- **Spend policy page (`/delego/policy`)**: describe how you want to spend in plain words and gemma4 turns it into a policy draft. Adjust the parameters, preview the outcome as an agent × payment channel table, then apply it. The payment channels are Delego chat, A2A (external agent → Delego), MCP, OpenAI API, web and HTTP API.
+- A violation is blocked without creating a signature. Above the approval threshold the payment waits for a person.
+- The agent (gemma4) can only **read** the guard state (the `spend_guard_status` tool). Only a person can change the policy, freeze the wallet or approve payments, in Delego's **Wallet** (`/delego/wallet`) and **Spend Guard console** (`/delego/guard`) screens.
+- The server enforces this boundary. API tokens given to external agents can carry only the `read` and `pay` scopes. Policy changes, approvals, freezing and token issuance need a person's login session (with a CSRF token for cookies). Tokens expire (30 days by default) and stop working the moment they are revoked.
+- The same guard checks Delego's A2A delegations, A2A requests from external agents, MCP delegated payments (Claude and others), the OpenAI-compatible API, AgentPort web console calls, and treasury refunds and provider settlements. Each decision logs its channel.
+- Full design: [agent-market/docs/spend-guard.md](agent-market/docs/spend-guard.md)
 
-## MandatePay — MCP·OpenAI 호환 API 결제 확장 표준
+## MandatePay — a payment extension standard for A2A, MCP and the OpenAI-compatible API
 
-에이전트가 도구·에이전트를 호출할 때, 호출 메시지 자체에 **결제 요구 → 결제 증명 → 영수증**을 싣는 표준을 새로 정의했습니다. 명세는 [docs/standards/MandatePay-v0.1.md](docs/standards/MandatePay-v0.1.md) 입니다.
+We defined a new standard that carries **payment request → payment proof → receipt** inside the call messages themselves when an agent calls a tool or another agent. The spec is [docs/standards/MandatePay-v0.1.md](docs/standards/MandatePay-v0.1.md).
 
-| 바인딩 | 결제 요구 | 결제 증명 | 영수증 |
+| Binding | Payment request | Payment proof | Receipt |
 |---|---|---|---|
-| **Protocol (MCP)** | 확장 전용 결과 `org.hsp2026/mandatepay/payment-required` (x402 클라이언트에는 `isError` PaymentRequired) | `tools/call` 의 `_meta["org.hsp2026/mandatepay/payment"]` (또는 `x402/payment`) | 결과 `_meta` 의 HSP Receipt + `x402/payment-response` |
-| **API (OpenAI 호환)** | HTTP 402 + `PAYMENT-REQUIRED` 헤더, OpenAI 오류 객체 | `PAYMENT-SIGNATURE` 또는 `X-HSP-Payment` 헤더 | `PAYMENT-RESPONSE` 헤더 + 응답의 `mandatepay.receipts` |
+| **Agent (A2A)** | Task `input-required` + `x402.payment.status = payment-required` · `x402.payment.required` | `message/send` on the same `taskId` with `payment-submitted` · `x402.payment.payload` | `x402.payment.receipts` on the `completed` task + HSP Receipt |
+| **Protocol (MCP)** | Extension-only result `org.hsp2026/mandatepay/payment-required` (`isError` PaymentRequired for x402 clients) | `_meta["org.hsp2026/mandatepay/payment"]` on `tools/call` (or `x402/payment`) | HSP Receipt + `x402/payment-response` in the result `_meta` |
+| **API (OpenAI-compatible)** | HTTP 402 + `PAYMENT-REQUIRED` header, OpenAI error object | `PAYMENT-SIGNATURE` or `X-HSP-Payment` header | `PAYMENT-RESPONSE` header + `mandatepay.receipts` in the response |
 
-- MCP 공식 확장 구조로 능력을 협상하고, 결제 메시지는 x402 v2 형식과 호환됩니다.
-- 결제 대상은 HSP Cart Mandate(가맹점 서명, 호출 인자 해시 결합)입니다.
-- 결제 서명은 지출 정책 가드가 정책을 통과한 경우에만 만듭니다.
-- 결제 방식은 세 가지입니다.
-  - native: 클라이언트가 직접 결제
-  - x402: 확장이 없는 x402 클라이언트
-  - delegated: Claude 같은 호스트에서 토큰으로 위임 결제(사용자 지갑, 같은 가드가 검사)
-- 사람 승인, 실행 실패 환불, 결제 후 미수령 자동 환불까지 정의합니다.
-- 참조 구현은 `shared/hspkit/hspkit/mandatepay` 입니다(서버·클라이언트 확장, 가드·로컬 키 결제자, OpenAI SDK용 전송 계층).
+- Capabilities are negotiated through MCP's official extension mechanism, and payment messages are compatible with the x402 v2 format.
+- What gets paid is an HSP Cart Mandate (merchant-signed, bound to the hash of the call arguments).
+- The payment signature is created only when the spend policy passes.
+- There are three payment modes.
+  - native: the client pays directly
+  - x402: x402 clients without the extension
+  - delegated: a host such as Claude pays on the user's behalf with a token (the user's wallet, checked by the same guard)
+- It also covers human approval, refunds for failed runs, and automatic refunds when a paid result is never collected.
+- The reference implementation is `shared/hspkit/hspkit/mandatepay` (server and client extensions, guard and local-key payers, a transport layer for the OpenAI SDK).
 
-## 아키텍처
+## Architecture
 
 ```
- 사람(UI) · gemma4 대화형 에이전트 · Claude(MCP) · OpenAI SDK · 외부 에이전트
-            │  HTTP 402 / MCP payment-required + Cart Mandate (x402 v2 / AP2)
+ Person (UI) · external agent (A2A) · Claude (MCP) · OpenAI SDK
+            │  A2A message/send · MCP tools/call · HTTP 402  (+ Cart Mandate, x402 v2 / AP2)
             ▼
- ┌─────────────────────────────── Agent Market (:4100) ───────────────────────────────┐
- │ 대화형 에이전트 (gemma4)  ──authorize(flow_id)──▶  Spend Guard (내장)               │
- │ MCP 위임·OpenAI API·웹    ◀─ 차단 / 승인 대기 ──   키 보관 · 정책 평가 · 승인 · 감사 │
- │                                                    허용 시에만 EIP-712 서명          │
- │ 가맹점(Paywall·treasury) ◀── 결과 + HSP 영수증 ──          │ pay-mandate            │
- └──────────────┬─────────────────────────────────────────────┼────────────────────────┘
-                │ HMAC merchant API · ES256K JWT · 웹훅        ▼
+ ┌──────────────────── AgentPort (/) · Delego (/delego) — :4100 ──────────────────────┐
+ │ Delego (gemma4) ──A2A message/send──▶ AgentPort A2A gateway (/a2a/agents/<id>)     │
+ │   └ x402 payment-required ──authorize(flow_id)──▶  Spend Guard (built into Delego) │
+ │ MCP delegation · OpenAI API · web ◀─ blocked / awaiting approval ─ key custody     │
+ │                                                  policy · approval · audit         │
+ │                                                  EIP-712 signature only if allowed │
+ │ Merchant (Paywall · treasury) ◀── result + HSP receipt ──     │ pay-mandate        │
+ └──────────────┬────────────────────────────────────────────────┼────────────────────┘
+                │ HMAC merchant API · ES256K JWT · webhooks      ▼
                 └──────────────────────────────────▶ HSP Gateway (:4000)
-                                                     검증 → 온체인 실행 (included→safe→finalized)
-                                                     시뮬레이션 체인 | HashKey Chain 테스트넷 (relayer)
+                                                     verify → on-chain execution (included→safe→finalized)
+                                                     simulated chain | HashKey Chain testnet (relayer)
 ```
 
-- **공통 모듈 `shared/hspkit`**
-  - 가맹점 쪽: HMAC, ES256K, Cart Mandate 생성, Paywall(402)
-  - 사용자 쪽: PayingClient, AP2 Payment Mandate와 EIP-3009/Permit2 서명, MandatePay
-  - 정책 엔진(`policy.py`), 가드 프로토콜 클라이언트, 런타임 부트스트랩, gemma4 LLM 클라이언트
-- **가드 엔진**: `agent-market/backend/agent_market/guard/` (키 보관·정책 평가·서명·승인·감사 로그). 마켓 코드는 엔진을 직접 호출하고, 결제 코드는 같은 엔진을 프로세스 내 전송(ASGI)으로 호출합니다. 별도 포트가 없습니다.
-- **기술 스택**
-  - 백엔드: Python 3.14 + FastAPI + SQLite
-  - 프론트엔드: React 19 + TypeScript + Vite
-  - LLM: Ollama `gemma4:26b-a4b-it-q4_K_M` 을 **OpenAI 호환 Chat Completions API**(`/v1/chat/completions`, 표준 tool calling)로 호출합니다. `LLM_BASE_URL`·`LLM_API_KEY` 만 바꾸면 다른 OpenAI 호환 서버도 쓸 수 있습니다(`LLM_API=ollama` 면 기존 네이티브 API). 모델이 없으면 규칙 기반 폴백으로 동작합니다.
+- **Shared module `shared/hspkit`**
+  - Merchant side: HMAC, ES256K, Cart Mandate creation, Paywall (402)
+  - User side: PayingClient, AP2 Payment Mandate and EIP-3009/Permit2 signing, MandatePay
+  - Policy engine (`policy.py`), guard protocol client, runtime bootstrap, gemma4 LLM client
+- **Guard engine**: `agent-market/backend/agent_market/guard/` (key custody, policy evaluation, signing, approvals, audit log). Market code calls the engine directly, and payment code calls the same engine through an in-process (ASGI) transport. It has no port of its own.
+- **Tech stack**
+  - Backend: Python 3.14 + FastAPI + SQLite
+  - Frontend: React 19 + TypeScript + Vite
+  - LLM: Ollama `gemma4:26b-a4b-it-q4_K_M`, called through the **OpenAI-compatible Chat Completions API** (`/v1/chat/completions`, standard tool calling). Change only `LLM_BASE_URL` and `LLM_API_KEY` to use any other OpenAI-compatible server (`LLM_API=ollama` uses the native API instead). Without the model, a rule-based fallback takes over.
 
-## 빠른 시작
-
-```bash
-bash scripts/setup.sh        # .venv + 패키지 설치, npm install, 프론트엔드 빌드
-```
+## Quick start
 
 ```bash
-bash scripts/dev-all.sh      # 게이트웨이(:4000)·Agent Market(:4100) 백그라운드 실행 (logs/)
+bash scripts/setup.sh        # .venv + packages, npm install, frontend build
 ```
 
 ```bash
-bash scripts/stop-all.sh     # 모두 종료
-```
-
-- 데모 계정: `demo/demo1234`(사용자), `provider/provider1234`(공급자), `admin/admin1234`(운영자: 공급자 정산 실행·전체 원장)
-- gemma4 사용 준비: `ollama pull gemma4:26b-a4b-it-q4_K_M` (약 18GB)
-
-## 데모 시나리오
-
-- 시나리오 문서: [agent-market/docs/데모-시나리오.md](agent-market/docs/데모-시나리오.md)
-- 자동 리허설: `.venv/bin/python agent-market/scripts/demo_scenario.py` (가드 정책·킬 스위치, MandatePay MCP·OpenAI API 단계 포함. `--no-llm` 이면 gemma4 채팅 단계 생략)
-- 전 기능 동적 점검표: `.venv/bin/python agent-market/scripts/feature_check.py` (기반·인증·권한·카탈로그·x402 결제·가드·환불·정산·에이전트 등록·MCP·OpenAI API·대화형 에이전트 103개 항목을 실제로 호출해 통과/실패와 근거를 출력. `--no-llm`, `--json 파일`, `--md 파일`)
-- 데모를 처음 상태에서 다시 시작하려면 `bash scripts/stop-all.sh && bash scripts/reset-data.sh && bash scripts/dev-all.sh` 를 실행합니다.
-- 표준: [MandatePay v0.1](docs/standards/MandatePay-v0.1.md) (웹: http://localhost:4100/standards/mandatepay)
-- 기획서: [Agent Market](agent-market/docs/기획서.md), [지출 정책 가드](agent-market/docs/지출-가드.md)
-
-## 테스트 (정적 + 동적)
-
-```bash
-bash scripts/test-all.sh               # ruff, tsc, vite build, pytest (실제 gemma4 테스트 포함)
+bash scripts/dev-all.sh      # gateway (:4000) and AgentPort / Delego (:4100) in the background (logs/)
 ```
 
 ```bash
-SKIP_LLM=1 bash scripts/test-all.sh    # gemma4 테스트 제외
+bash scripts/stop-all.sh     # stop everything
 ```
 
-- 게이트웨이 테스트에는 온체인 모드 테스트가 들어 있습니다.
-  - 메모리 HashKey Chain 위에서 결제·환불·정산·faucet을 실행합니다.
-  - 실제 HSK 테스트넷 USDC 컨트랙트에 `eth_call` 만 보내 서명을 확인하는 테스트도 있습니다(`network` 표시, 오프라인이면 건너뜀).
-- live 브리지 테스트(`test_upstream.py`, `test_live_bridge.py`)는 HSP 역할 게이트웨이와 고정 IP 프록시 역할의 기록 프록시를 세워, Agent Market live 모드의 결제·환불·정산 전체를 검증합니다.
+- Demo accounts: `demo/demo1234` (user), `provider/provider1234` (provider), `admin/admin1234` (operator: runs provider settlement, sees the full ledger)
+- To use gemma4: `ollama pull gemma4:26b-a4b-it-q4_K_M` (about 18 GB)
 
-## 실제 HSP 연동 (live 브리지 · 고정 IP)
+## Demo scenario
 
-HashKey의 HSP(QA·운영)는 Cloudflare 앞단에서 **허용목록에 등록된 출발지 IP만** 받습니다. 그래서 HSP 호출을 게이트웨이 한 곳으로 모아 고정 IP 하나로 내보냅니다. 게이트웨이를 `HSP_UPSTREAM_URL` 과 함께 실행하면 이 **live 브리지**가 됩니다.
+- Scenario: [agent-market/docs/demo-scenario.md](agent-market/docs/demo-scenario.md)
+- Automated rehearsal: `.venv/bin/python agent-market/scripts/demo_scenario.py` (includes the guard policy and kill switch, and the MandatePay MCP and OpenAI API steps. `--no-llm` skips the gemma4 chat step)
+- Dynamic checklist of every feature: `.venv/bin/python agent-market/scripts/feature_check.py` (makes real calls for the basics, auth, permissions, catalog, x402 payments, guard, refunds, settlement, agent publishing, MCP, OpenAI API, Delego delegation chat and A2A (AgentPort gateway, Delego), and prints pass/fail with evidence. `--no-llm`, `--json FILE`, `--md FILE`)
+- To restart the demo from a clean state, run `bash scripts/stop-all.sh && bash scripts/reset-data.sh && bash scripts/dev-all.sh`.
+- Standard: [MandatePay v0.1](docs/standards/MandatePay-v0.1.md) (web: http://localhost:4100/standards/mandatepay)
+- Planning docs: [AgentPort · Delego](agent-market/docs/planning.md), [Spend Guard](agent-market/docs/spend-guard.md)
+
+## Tests (static + dynamic)
+
+```bash
+bash scripts/test-all.sh               # ruff, tsc, vite build, pytest (including real gemma4 tests)
+```
+
+```bash
+SKIP_LLM=1 bash scripts/test-all.sh    # without the gemma4 tests
+```
+
+- The gateway tests include on-chain mode tests.
+  - They run payments, refunds, settlement and the faucet on an in-memory HashKey Chain.
+  - Some tests send only `eth_call` to the real HSK testnet USDC contract to check our signatures (marked `network`, skipped when offline).
+- The live bridge tests (`test_upstream.py`, `test_live_bridge.py`) stand up a gateway playing HSP and a recording proxy playing the fixed-IP proxy, and verify payments, refunds and settlement end to end with AgentPort in live mode.
+
+## Real HSP integration (live bridge · fixed IP)
+
+HashKey's HSP (QA and production) sits behind Cloudflare and accepts **only allow-listed source IPs**. So all HSP calls go through one place, the gateway, and leave through a single fixed IP. Run the gateway with `HSP_UPSTREAM_URL` and it becomes this **live bridge**.
 
 ```
-Agent Market (HSP_MODE=live) ─ HMAC · Payment Mandate ─▶ 브리지(:4000) ─(HSP_PROXY_URL, 고정 IP)─▶ HSP QA
-        └ 환불·정산 (treasury EIP-3009 서명) ──────────▶ 브리지 relayer ─▶ HashKey Chain 테스트넷
+AgentPort (HSP_MODE=live)    ─ HMAC · Payment Mandate ─────────▶ bridge (:4000) ─(HSP_PROXY_URL, fixed IP)─▶ HSP QA
+        └ refunds · settlements (treasury EIP-3009 signature) ─▶ bridge relayer ─▶ HashKey Chain testnet
 ```
 
-- HSP API 요청은 경로·쿼리·본문·HMAC 헤더를 그대로 전달하므로, 가맹점 서명이 그대로 유효합니다.
-- 결제자용 flow 문서는 HSP의 비공개 응답 형식에 기대지 않습니다. 브리지가 보관한 Cart Mandate와 공식 결제 조회 API로 만듭니다.
-- HSP에는 환불·지급 API가 없어서, 환불·정산은 브리지의 relayer가 HashKey Chain에 직접 보냅니다.
-- 사용자 지갑 잔액은 브리지가 실체인에서 읽어 보여 줍니다.
-- 지출 가드는 브리지의 가맹점 목록(`/sandbox/merchants`)을 쓰지 않고, HashKey에 온보딩한 가맹점 키와 treasury만 신뢰합니다. 게이트웨이 데이터에 샌드박스 시절 "Agent Market" 항목이 남아 있어도 서명 검증이 바뀌지 않습니다. 충전(faucet) 버튼은 live 모드에서 꺼집니다.
-- Cloudflare 차단은 JSON 오류(code 10006)로 바꿔 무엇을 등록해야 하는지 알려 줍니다.
+- HSP API requests are forwarded with their path, query, body and HMAC headers unchanged, so the merchant signature stays valid.
+- The payer-facing flow document does not depend on HSP's unpublished response format. The bridge builds it from the Cart Mandate it kept and the official payment query API.
+- HSP has no refund or payout API, so the bridge's relayer sends refunds and settlements to HashKey Chain directly.
+- User wallet balances are read from the real chain by the bridge.
+- The Spend Guard does not use the bridge's merchant list (`/sandbox/merchants`); it trusts only the merchant key and treasury onboarded with HashKey. Even if the gateway data still holds a sandbox-era merchant entry with the same name, signature verification does not change. The top-up (faucet) button is off in live mode.
+- A Cloudflare block is turned into a JSON error (code 10006) that tells you what to register.
+- The HSP merchant name is **AgentPort** (in Cart Mandates, receipts and the spend policy's allowed merchants; payment ID prefixes `AP-`/`ap_`). If you onboarded with HashKey under a different name, set `HSP_MERCHANT_NAME` to match. Data stored under the old name (`Agent Market`) is migrated at startup: the sandbox gateway's merchant record is renamed under the same app_key, and the allowed merchant in wallet policies and the treasury wallet name are renamed too.
 
-**고정 IP 준비** — 가정·사무실 회선 IP는 대부분 유동이라 바뀔 수 있습니다. 셋 중 하나를 씁니다.
-1. 고정 공인 IP가 있는 서버(클라우드 VM 등)에서 게이트웨이(브리지)를 실행합니다.
-2. 고정 IP 서버에 HTTP 프록시(tinyproxy, squid 등)를 두고 `HSP_PROXY_URL=http://사용자:비밀번호@고정IP:3128` 로 지정합니다. HSP 호출만 프록시로 나갑니다.
-3. 고정 IP 서버로 SSH SOCKS5 터널(`ssh -D 127.0.0.1:1080`)을 열고 `HSP_PROXY_URL=socks5h://127.0.0.1:1080` 로 지정합니다. 서버에 프록시를 따로 설치하지 않아도 되고, 여러 사람이 각자의 SSH 키로 같은 IP를 씁니다. 현재 QA용 구성(Oracle Always Free VM, 예약 IP)과 실행·정리 절차는 [docs/HSP-QA-고정IP.md](docs/HSP-QA-고정IP.md)에 있습니다.
+**Getting a fixed IP** — home and office lines usually have dynamic IPs that can change. Use one of these:
+1. Run the gateway (bridge) on a server with a fixed public IP (a cloud VM, for example).
+2. Put an HTTP proxy (tinyproxy, squid, etc.) on a fixed-IP server and set `HSP_PROXY_URL=http://user:password@FIXED_IP:3128`. Only HSP calls go through the proxy.
+3. Open an SSH SOCKS5 tunnel to a fixed-IP server (`ssh -D 127.0.0.1:1080`) and set `HSP_PROXY_URL=socks5h://127.0.0.1:1080`. No proxy software is needed on the server, and several people can share the same IP with their own SSH keys. The current QA setup (Oracle Always Free VM, reserved IP) and how to run and tear it down are in [docs/HSP-QA-fixed-ip.md](docs/HSP-QA-fixed-ip.md).
 
-그 IP를 HashKey에 허용 요청합니다.
+Then ask HashKey to allow that IP.
 
-**실행 순서**
-1. 접근 점검(읽기 전용):
+**Steps**
+1. Check access (read-only):
 
    ```bash
    .venv/bin/python scripts/hsp-live-check.py
    ```
 
-   HSP가 보게 될 출구 IP, Cloudflare 차단 여부, (자격증명이 있으면) HMAC 인증 통과 여부, HSK 테스트넷 연결과 relayer 가스를 보여 줍니다. 프록시를 쓰면 `--proxy`, 실행 중인 브리지 기준이면 `--gateway http://브리지:4000` 을 붙입니다.
-2. HashKey 가맹점 온보딩: ES256K 키쌍 생성 → 조직 정보·공개키·지원 체인/토큰 제출 → 초대 메일로 가입 → 콘솔에서 앱 생성 → `app_key` / `app_secret`.
-3. 저장소 루트 `.env`:
+   It shows the egress IP HSP will see, whether Cloudflare blocks it, whether HMAC authentication passes (if you have credentials), the HSK testnet connection and the relayer's gas. Add `--proxy` to go through a proxy, or `--gateway http://BRIDGE:4000` to check from a running bridge.
+2. HashKey merchant onboarding: generate an ES256K key pair → submit organization details, the public key and supported chains/tokens → sign up from the invitation email → create an app in the console → `app_key` / `app_secret`.
+3. `.env` at the repository root:
 
    ```
    HSP_MODE=live
    HSP_APP_KEY=…
    HSP_APP_SECRET=…
-   HSP_MERCHANT_PRIVATE_KEY_PATH=/절대경로/merchant_private_key.pem
+   HSP_MERCHANT_PRIVATE_KEY_PATH=/absolute/path/merchant_private_key.pem
    HSP_UPSTREAM_URL=qa
    CHAIN_MODE=hashkey-testnet
-   # HSP_PROXY_URL=http://user:pass@203.0.113.10:3128   # HTTP 프록시
-   # HSP_PROXY_URL=socks5h://127.0.0.1:1080            # SSH SOCKS5 터널
+   # HSP_PROXY_URL=http://user:pass@203.0.113.10:3128   # HTTP proxy
+   # HSP_PROXY_URL=socks5h://127.0.0.1:1080            # SSH SOCKS5 tunnel
    ```
 
-   - `HSP_GATEWAY_URL` 은 기본값(브리지 `http://localhost:4000`)을 둡니다.
-   - 결제 수령 주소는 가드가 키를 가진 treasury가 기본입니다. `HSP_PAY_TO` 로 바꾸면 환불·정산을 할 수 없습니다.
-4. `hsp-live-check.py --create-order` 로 실제 주문을 만들고 결제자용 flow 형식까지 확인합니다(결제는 하지 않음).
-5. relayer 가스(HSK)를 받고 `bash scripts/dev-all.sh` 로 실행합니다. live 모드는 새 지갑을 자동 충전하지 않으므로, 사용자 에이전트 지갑에 테스트 USDC를 넣습니다.
+   - Leave `HSP_GATEWAY_URL` at its default (the bridge, `http://localhost:4000`).
+   - Payments go to the treasury whose key the guard holds by default. If you change it with `HSP_PAY_TO`, refunds and settlements stop working.
+4. Create a real order with `hsp-live-check.py --create-order` and check the payer-facing flow format too (it does not pay).
+5. Get relayer gas (HSK) and start with `bash scripts/dev-all.sh`. Live mode does not top up new wallets, so put test USDC in the user agent's wallet.
 
-**검증 상태 (2026-11-30)**
+**Verification status (2026-11-30)**
 
-| 항목 | 결과 |
+| Item | Result |
 |---|---|
-| 이 PC의 출구 IP `218.50.109.101` → HSP QA | Cloudflare 403 차단 (허용목록에 없음) |
-| 고정 IP `168.110.28.95` (Oracle VM, SSH SOCKS5 `127.0.0.1:1080`) | 프록시 경유 출발지 일치. 평소 연결은 그대로. `hsp-live-check.py --proxy socks5h://…` 도 같은 IP로 나감 |
-| 고정 IP → HSP QA | 허용됨: 인증 없는 요청이 HSP 앱까지 도달 (401 code 10002 `missing app_key`). 프록시 없이 보내면 여전히 차단 |
-| HSK 테스트넷 RPC (`testnet.hsk.xyz`) | 정상, chain id 133 |
-| 브리지 실서버 (upstream=qa, 실체인 RPC, 임시 포트) | 실체인 블록 조회 정상. HSP 요청은 차단을 감지해 code 10006 안내 반환 |
-| 전체 live 구성 (HSP 역할 게이트웨이 + 고정 IP 역할 프록시 + 브리지 + Agent Market live) | 결제는 HSP relayer, 환불·정산은 브리지 relayer가 실행. 모든 HSP 호출이 프록시를 거침 (`test_live_bridge.py`) |
-| 실제 HSP QA 인증·주문·결제 | 아직 검증 못 함: 가맹점 자격증명(`app_key`·`app_secret`) 필요 |
+| This PC's egress IP `218.50.109.101` → HSP QA | Cloudflare 403 block (not on the allow list) |
+| Fixed IP `168.110.28.95` (Oracle VM, SSH SOCKS5 `127.0.0.1:1080`) | Source IP through the proxy matches. Normal connections are unchanged. `hsp-live-check.py --proxy socks5h://…` leaves from the same IP |
+| Fixed IP → HSP QA | Allowed: an unauthenticated request reaches the HSP app (401 code 10002 `missing app_key`). Without the proxy it is still blocked |
+| HSK testnet RPC (`testnet.hsk.xyz`) | OK, chain id 133 |
+| Bridge on a real server (upstream=qa, real-chain RPC, temporary port) | Real-chain block queries OK. HSP requests detect the block and return the code 10006 guidance |
+| Full live setup (gateway as HSP + proxy as fixed IP + bridge + AgentPort live) | Payments run on the HSP relayer, refunds and settlements on the bridge relayer. Every HSP call goes through the proxy (`test_live_bridge.py`) |
+| Real HSP QA authentication, orders and payments | Not verified yet: needs merchant credentials (`app_key`, `app_secret`) |
 
-남은 위험: HSP 결제자 API(`pay-mandate`)의 요청 형식은 공식 문서에 없어 샌드박스 정의를 보냅니다. 자격증명을 받은 뒤 `--create-order` 와 첫 결제로 확인해야 합니다. USDT(Permit2)는 HSP가 spender 주소를 주지 않으면 브리지로 결제할 수 없습니다.
+Remaining risk: the request format of the HSP payer API (`pay-mandate`) is not in the official docs, so we send the sandbox's definition. Once credentials arrive, confirm it with `--create-order` and a first payment. USDT (Permit2) cannot be paid through the bridge unless HSP provides the spender address.
 
-이전 Node.js PoC는 `agent-market/legacy-node-poc/` 에 보존되어 있습니다.
+The earlier Node.js PoC is kept in `agent-market/legacy-node-poc/`.

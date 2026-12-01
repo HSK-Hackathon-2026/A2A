@@ -8,12 +8,13 @@ Models
                          * no credentials           → HTTP 402 + ``PAYMENT-REQUIRED`` (x402 v2 PaymentRequired);
                            retry with ``PAYMENT-SIGNATURE`` (base64 PaymentPayload) or ``X-HSP-Payment``
                          * ``Authorization: Bearer`` → delegated: paid from the caller's guard wallet
-  ``agent-market/auto``  the gemma4 user agent (requires Bearer). It buys skills over MCP + MandatePay within
-                         ``mandatepay.budget_usd`` (or the chat session budget) and streams its payment events.
+  ``delego/auto``       Delego, the user's AI agent (requires Bearer; ``agent-market/auto`` is an alias). It delegates
+                         to AgentPort agents over A2A and pays each task (x402 / MandatePay) within
+                         ``mandatepay.budget_usd`` (or the Delego conversation budget), streaming its events.
 
 Request extension: ``"mandatepay": {"input", "max_price_usd", "budget_usd", "session_id", "approval_wait_sec"}``.
 Response extension: ``"mandatepay": {"mode", "receipts", "totalUsd", "settlement", "decision", ...}`` and, for
-streams, ``chunk.mandatepay.event`` (agent/payment/MCP events) + ``chunk.mandatepay.summary`` on the last chunk.
+streams, ``chunk.mandatepay.event`` (agent/payment/A2A events) + ``chunk.mandatepay.summary`` on the last chunk.
 """
 from __future__ import annotations
 
@@ -33,7 +34,8 @@ from .chat import ChatService
 from .market import Market
 from .mcp_bridge import MarketBackend, render_text, tool_name
 
-AGENT_MODEL = "agent-market/auto"
+AGENT_MODEL = "delego/auto"
+AGENT_ALIASES = {AGENT_MODEL, "agent-market/auto"}
 SKILL_MODEL = "skill/"
 PRIMARY_KEYS = ("text", "query", "prompt", "question", "content")
 
@@ -84,9 +86,11 @@ def build_router(*, market: Market, backend: MarketBackend, chat: ChatService, a
                                   "category": v["category"], "pricing": backend.pricing(v), "mcpTool": tool_name(v["id"])}}
 
     def agent_entry() -> dict[str, Any]:
-        return {"id": AGENT_MODEL, "object": "model", "created": created, "owned_by": "agent-market",
+        return {"id": AGENT_MODEL, "object": "model", "created": created, "owned_by": "delego",
                 mp.OPENAI_FIELD: {"kind": "agent", "llm": llm.model, "llmApi": llm.info().get("api"),
-                                  "payment": "delegated (Bearer) — buys skills over MCP + MandatePay within a budget",
+                                  "aliases": sorted(AGENT_ALIASES - {AGENT_MODEL}),
+                                  "payment": "delegated (Bearer) — delegates to AgentPort agents over A2A, pays each task "
+                                             "(x402 / MandatePay) within a budget",
                                   "options": ["budget_usd", "session_id", "max_price_usd", "approval_wait_sec"]}}
 
     @r.get("/v1/models")
@@ -95,32 +99,32 @@ def build_router(*, market: Market, backend: MarketBackend, chat: ChatService, a
 
     @r.get("/v1/models/{model_id:path}")
     async def model(model_id: str) -> Any:
-        if model_id == AGENT_MODEL:
+        if model_id in AGENT_ALIASES:
             return agent_entry()
         v = next((x for x in market.list_agents() if SKILL_MODEL + x["id"] == model_id), None)
-        return model_entry(v) if v else _err("model_not_found", f"모델 '{model_id}' 이(가) 없습니다", status=404)
+        return model_entry(v) if v else _err("model_not_found", f"Model '{model_id}' not found", status=404)
 
     @r.post("/v1/chat/completions")
     async def completions(request: Request) -> Any:
         try:
             body = await request.json()
         except (json.JSONDecodeError, ValueError):
-            return _err("invalid_request_error", "요청 본문이 JSON 이 아닙니다", status=400)
+            return _err("invalid_request_error", "The request body is not JSON", status=400)
         model_id = str(body.get("model") or "")
         messages = body.get("messages") or []
         if not isinstance(messages, list) or not messages:
-            return _err("invalid_request_error", "messages 가 필요합니다", status=400)
+            return _err("invalid_request_error", "messages is required", status=400)
         opts = body.get(mp.OPENAI_FIELD) or {}
         ctx = auth.context(request)  # expired / revoked tokens resolve to nobody
         if ctx and not ctx.can("pay"):
-            return _err("insufficient_scope", "이 API 토큰에는 결제(pay) 권한이 없습니다. 결제 권한이 있는 토큰을 쓰거나 "
-                        "토큰 없이 x402 결제(PAYMENT-SIGNATURE)를 하세요.", status=403)
+            return _err("insufficient_scope", "This API token does not have payment (pay) permission. Use a token with "
+                        "payment permission, or pay with x402 (PAYMENT-SIGNATURE) without a token.", status=403)
         user = await ensure_wallet(ctx.user) if ctx else None
-        if model_id == AGENT_MODEL:
+        if model_id in AGENT_ALIASES:
             return await agent_completion(request, body, messages, opts, user)
         if model_id.startswith(SKILL_MODEL):
             return await skill_completion(request, body, model_id, messages, opts, user)
-        return _err("model_not_found", f"모델 '{model_id}' 이(가) 없습니다. GET /v1/models 를 확인하세요.", status=404)
+        return _err("model_not_found", f"Model '{model_id}' not found. See GET /v1/models.", status=404)
 
     # ------------------------------------------------------------------ skill models
     async def skill_completion(request: Request, body: dict[str, Any], model_id: str, messages: list[dict[str, Any]],
@@ -128,12 +132,12 @@ def build_router(*, market: Market, backend: MarketBackend, chat: ChatService, a
         agent_id = model_id[len(SKILL_MODEL):]
         a = market.agent_row(agent_id)
         if not a or a["status"] != "active":
-            return _err("model_not_found", f"스킬 '{agent_id}' 이(가) 없습니다", status=404)
+            return _err("model_not_found", f"Agent '{agent_id}' not found", status=404)
         view = market.view(a, detail=True)
         input_ = opts.get("input") if isinstance(opts.get("input"), dict) else input_from_messages(view, messages)
         payment = ob.read_payment_header(request.headers)
         if payment and payment.get("_invalid"):
-            return _err(mp.Codes.PAYMENT_INVALID, f"{mp.HEADER_SIGNATURE} 헤더를 해석할 수 없습니다 (base64 JSON PaymentPayload)")
+            return _err(mp.Codes.PAYMENT_INVALID, f"Could not parse the {mp.HEADER_SIGNATURE} header (base64 JSON PaymentPayload)")
         if not payment and request.headers.get(mp.HEADER_HSP_PAYMENT):
             payment = {"x402Version": mp.X402_VERSION, "payload": {"type": mp.PAYLOAD_HSP_PAYMENT,
                                                                    "paymentId": request.headers[mp.HEADER_HSP_PAYMENT]}}
@@ -152,8 +156,8 @@ def build_router(*, market: Market, backend: MarketBackend, chat: ChatService, a
     def render_skill(o: PaidOutcome, model_id: str, view: dict[str, Any], mode: str, stream: bool) -> Any:
         if o.kind == "payment_required":
             amount = mp.requirement_amount_usd(o.payment_required or {})
-            return _err(mp.Codes.PAYMENT_REQUIRED, f"{view['name']} 1회 호출에 ${amount} 결제가 필요합니다 "
-                        f"({mp.HEADER_SIGNATURE} 또는 {mp.HEADER_HSP_PAYMENT} 헤더로 재요청)",
+            return _err(mp.Codes.PAYMENT_REQUIRED, f"One call to {view['name']} requires a payment of ${amount} "
+                        f"(retry with the {mp.HEADER_SIGNATURE} or {mp.HEADER_HSP_PAYMENT} header)",
                         ext={"paymentRequired": o.payment_required, "quote": o.quote, "mode": mode})
         ext = {"mode": mode, "decision": o.decision, "refund": o.refund, "status": o.status}
         if o.kind == "error":
@@ -187,12 +191,12 @@ def build_router(*, market: Market, backend: MarketBackend, chat: ChatService, a
     async def agent_completion(request: Request, body: dict[str, Any], messages: list[dict[str, Any]],
                                opts: dict[str, Any], user: dict[str, Any] | None) -> Any:
         if not user:
-            return _err(mp.Codes.UNAUTHORIZED, "agent-market/auto 는 Authorization: Bearer <마켓 토큰> 이 필요합니다 "
-                        "(에이전트가 사용자 지갑에서 예산 안에서 결제합니다)")
+            return _err(mp.Codes.UNAUTHORIZED, "delego/auto requires Authorization: Bearer <AgentPort token> "
+                        "(Delego pays from the user's wallet, within the budget)")
         last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
         text = message_text(last or {}).strip()
         if not text:
-            return _err("invalid_request_error", "마지막 user 메시지가 비어 있습니다", status=400)
+            return _err("invalid_request_error", "The last user message is empty", status=400)
         approval_wait = float(opts.get("approval_wait_sec") or 180)
         session = None
         scope_id = None
@@ -200,17 +204,17 @@ def build_router(*, market: Market, backend: MarketBackend, chat: ChatService, a
         if opts.get("session_id"):
             session = chat.session(str(opts["session_id"]), user["id"])
             if not session:
-                return _err("not_found", "대화를 찾을 수 없습니다", status=404)
+                return _err("not_found", "Conversation not found", status=404)
         else:
             history = [{"role": m.get("role"), "content": message_text(m)} for m in messages[:-1]
                        if m.get("role") in ("user", "assistant")]
-            scope_id = await chat.ephemeral_scope(user, str(opts.get("budget_usd") or "1.00"), "OpenAI API 요청 예산")
+            scope_id = await chat.ephemeral_scope(user, str(opts.get("budget_usd") or "1.00"), "OpenAI API request budget")
         try:
             run = chat.start(user, text=text, session=session, scope_id=scope_id, history=history,
                              approval_wait=approval_wait, source="openai")
         except RuntimeError as e:
             return _err("conflict", str(e), status=409)
-        model_id = AGENT_MODEL
+        model_id = str(body.get("model") or AGENT_MODEL)   # echo the id the caller used (alias or not)
         if not body.get("stream"):
             await run["task"]
             res = run["result"] or {}
@@ -221,7 +225,7 @@ def build_router(*, market: Market, backend: MarketBackend, chat: ChatService, a
         async def gen():
             yield ob.sse(ob.chunk(cid, model_id, delta={"role": "assistant", "content": ""},
                                   ext={"event": {"type": "run", "run_id": run["id"], "session_id": run["session_id"],
-                                                 "protocol": "MCP + MandatePay", "llm_api": llm.info().get("api")}}))
+                                                 "protocol": "A2A + x402 (MandatePay)", "llm_api": llm.info().get("api")}}))
             async for ev in chat.follow(run):
                 if ev.get("type") == "keepalive":
                     yield ": keepalive\n\n"
@@ -256,6 +260,6 @@ def summary(run: dict[str, Any]) -> dict[str, Any]:
     calls = [{"callId": c.get("call_id"), "tool": c.get("tool"), "agentId": c.get("agent_id"), "status": c.get("status"),
               "amountUsd": (c.get("receipt") or {}).get("amountUsd"), "txHash": (c.get("receipt") or {}).get("txHash"),
               "decision": (c.get("decision") or {}).get("summary"), "refund": c.get("refund")} for c in res.get("calls") or []]
-    return {"runId": run["id"], "sessionId": run.get("session_id"), "mode": "mcp+mandatepay/native",
+    return {"runId": run["id"], "sessionId": run.get("session_id"), "mode": "a2a+x402/mandatepay",
             "llm": res.get("mode"), "receipts": res.get("receipts") or [], "totalUsd": res.get("total_usd") or "0.00",
             "calls": calls, "budget": budget}

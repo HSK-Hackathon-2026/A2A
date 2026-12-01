@@ -100,10 +100,10 @@ def main() -> int:
         except httpx.HTTPError as e:
             print(f"\n  {WARN} gateway not reachable: {e}")
 
-    print("\n다음 단계:")
-    print(f"  1. 위 relayer 주소에 테스트넷 {spec['native']}(가스)를 받습니다: {spec['faucet_url']}")
-    print("  2. 결제에 쓸 테스트 USDC를 HSP/HashKey 에서 받아 사용자 지갑(또는 relayer, 온체인 faucet 용)으로 보냅니다.")
-    print("  3. CHAIN_MODE=hashkey-testnet 으로 게이트웨이를 띄웁니다 (.env 에 넣거나 환경변수로).")
+    print("\nNext steps:")
+    print(f"  1. Get testnet {spec['native']} (gas) for the relayer address above: {spec['faucet_url']}")
+    print("  2. Get test USDC for payments from HSP/HashKey and send it to the user wallet (or to the relayer, for the on-chain faucet).")
+    print("  3. Start the gateway with CHAIN_MODE=hashkey-testnet (in .env or as an environment variable).")
     return 1 if failures else 0
 
 

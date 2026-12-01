@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -39,22 +39,22 @@ label.chk{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--mut
 </head>
 <body>
 <div class="wrap">
-  <div class="brand"><b>HSP Checkout</b><span class="badge">Sandbox · HashKey Merchant API v2.3.0 호환</span></div>
-  <div class="card" id="cart"><div class="mut">불러오는 중…</div></div>
+  <div class="brand"><b>HSP Checkout</b><span class="badge">Sandbox · HashKey Merchant API v2.3.0 compatible</span></div>
+  <div class="card" id="cart"><div class="mut">Loading…</div></div>
   <div class="card" id="pay" style="display:none">
-    <div style="font-weight:700;margin-bottom:6px">결제 수단</div>
+    <div style="font-weight:700;margin-bottom:6px">Payment method</div>
     <div id="opts"></div>
-    <button class="primary" id="btnMM">브라우저 지갑(MetaMask)으로 EIP-712 서명</button>
-    <button class="ghost" id="btnDev">샌드박스 테스트 지갑으로 서명·결제</button>
-    <label class="chk"><input type="checkbox" id="simFail"> 온체인 실패 시뮬레이션 (execution reverted)</label>
+    <button class="primary" id="btnMM">Sign EIP-712 with a browser wallet (MetaMask)</button>
+    <button class="ghost" id="btnDev">Sign and pay with the sandbox test wallet</button>
+    <label class="chk"><input type="checkbox" id="simFail"> Simulate an on-chain failure (execution reverted)</label>
     <div id="out"></div>
   </div>
   <div class="card">
-    <div style="font-weight:700">결제 상태</div>
+    <div style="font-weight:700">Payment status</div>
     <div class="steps" id="steps"></div>
     <div class="kv" id="detail" style="margin-top:12px"></div>
   </div>
-  <div class="mut" style="text-align:center;font-size:11px">로컬 샌드박스 게이트웨이입니다. 실제 자금은 이동하지 않습니다.</div>
+  <div class="mut" style="text-align:center;font-size:11px">This is a local sandbox gateway. No real funds move.</div>
 </div>
 <script>
 const FLOW = "__FLOW_ID__";
@@ -75,12 +75,12 @@ function render(){
   const exp = new Date(flow.cart_expiry); const left = Math.max(0, Math.round((exp - Date.now())/1000));
   $("cart").innerHTML = `
     <h1>${esc(flow.merchant_name)}</h1>
-    <div class="mut">주문 ${esc(c.id)} · 만료 ${left>0? Math.floor(left/60)+"분 "+(left%60)+"초 남음" : "만료됨"}</div>
+    <div class="mut">Order ${esc(c.id)} · ${left>0? "expires in "+Math.floor(left/60)+" min "+(left%60)+" s" : "expired"}</div>
     <div style="margin-top:12px">${(d.display_items||[]).map(i=>`<div class="row"><span>${esc(i.label)}</span><span>${fmt(i.amount.value)}</span></div>`).join("")}
     ${mods.map(i=>`<div class="row mut"><span>${esc(i.label)}</span><span>${fmt(i.amount.value)}</span></div>`).join("")}
-    <div class="row total"><span>결제 금액</span><span>${fmt(opt.amount_due)} ${esc(opt.coin)}</span></div></div>
+    <div class="row total"><span>Amount due</span><span>${fmt(opt.amount_due)} ${esc(opt.coin)}</span></div></div>
     <div class="kv" style="margin-top:10px"><div>cart_hash</div><div><code>${esc(flow.cart_hash)}</code></div>
-    <div>수신 주소</div><div><code>${esc(opt.pay_to)}</code></div><div>네트워크</div><div>${esc(opt.network)} (chain ${opt.chain_id}) · ${esc(opt.protocol)}</div></div>`;
+    <div>Pay-to address</div><div><code>${esc(opt.pay_to)}</code></div><div>Network</div><div>${esc(opt.network)} (chain ${opt.chain_id}) · ${esc(opt.protocol)}</div></div>`;
   const last = (flow.payments||[]).slice(-1)[0];
   const st = last ? last.status : flow.status;
   const payable = !flow.expired && (!last || last.status === "payment-failed");
@@ -89,33 +89,33 @@ function render(){
     <div><b>${esc(o.coin)}</b> <span class="mut">${esc(o.network)} · ${o.protocol==="eip3009"?"EIP-3009 TransferWithAuthorization":"Permit2 witness"}</span></div></label>`).join("");
   document.querySelectorAll("input[name=m]").forEach(el => el.onchange = () => { sel = Number(el.value); render(); });
   $("btnMM").disabled = !window.ethereum;
-  if (!window.ethereum) $("btnMM").textContent = "브라우저 지갑 없음 (MetaMask 미설치)";
+  if (!window.ethereum) $("btnMM").textContent = "No browser wallet (MetaMask not installed)";
   $("steps").innerHTML = FLOW_STEPS.map((s,i) => {
     const cur = FLOW_STEPS.indexOf(st);
     const cls = st === "payment-failed" ? (i===0?"done":"fail") : (i < cur ? "done" : i === cur ? "cur" : "");
     return `<span class="step ${cls}">${s.replace("payment-","")}</span>`;
   }).join("") + (st==="payment-failed" ? `<span class="step fail">failed</span>` : "");
   $("detail").innerHTML = last ? `
-    <div>상태</div><div>${esc(last.status)} ${last.status_reason? "— "+esc(last.status_reason):""}</div>
-    <div>지불자</div><div><code>${esc(last.payer_address)}</code></div>
+    <div>Status</div><div>${esc(last.status)} ${last.status_reason? "— "+esc(last.status_reason):""}</div>
+    <div>Payer</div><div><code>${esc(last.payer_address)}</code></div>
     <div>tx</div><div>${last.tx_explorer_url ? `<a href="${esc(last.tx_explorer_url)}" target="_blank" rel="noopener"><code>${esc(last.tx_signature)}</code></a>` : `<code>${esc(last.tx_signature||"-")}</code>`}</div>
-    <div>블록</div><div>${esc(last.block_number ?? "-")}</div>` : `<div>상태</div><div>${esc(flow.status)}</div>`;
+    <div>Block</div><div>${esc(last.block_number ?? "-")}</div>` : `<div>Status</div><div>${esc(flow.status)}</div>`;
   if (last && ["payment-included","payment-safe","payment-finalized"].includes(last.status) && flow.redirect_url && !$("back")) {
-    $("detail").insertAdjacentHTML("afterend", `<a id="back" href="${esc(flow.redirect_url)}"><button class="primary">가맹점으로 돌아가기</button></a>`);
+    $("detail").insertAdjacentHTML("afterend", `<a id="back" href="${esc(flow.redirect_url)}"><button class="primary">Back to merchant</button></a>`);
   }
 }
 function startPoll(){ if (polling) return; polling = setInterval(async () => { await load(); const last=(flow.payments||[]).slice(-1)[0]; if (last && ["payment-finalized","payment-failed"].includes(last.status)) { clearInterval(polling); polling=null; } }, 1000); }
 async function submit(pm){
   const r = await fetch("/api/v1/payment/pay-mandate", {method:"POST", headers:{"Content-Type":"application/json", ...( $("simFail").checked ? {"X-Sandbox-Simulate":"fail"} : {})}, body: JSON.stringify({flow_id: FLOW, payment_mandate: pm})});
   const j = await r.json();
-  $("out").innerHTML = j.code === 0 ? `<div class="msg ok">Payment Mandate 제출 완료 → ${esc(j.data.status)}</div>` : `<div class="msg bad">${esc(j.msg)}</div>`;
+  $("out").innerHTML = j.code === 0 ? `<div class="msg ok">Payment Mandate submitted → ${esc(j.data.status)}</div>` : `<div class="msg bad">${esc(j.msg)}</div>`;
   await load(); startPoll();
 }
 $("btnDev").onclick = async () => {
   $("btnDev").disabled = true;
   const r = await fetch("/sandbox/dev-wallet/pay", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({flow_id: FLOW, method_index: sel, simulate: $("simFail").checked ? "fail" : null})});
   const j = await r.json(); $("btnDev").disabled = false;
-  $("out").innerHTML = j.code === 0 ? `<div class="msg ok">테스트 지갑 서명 → ${esc(j.data.status)}</div>` : `<div class="msg bad">${esc(j.msg)}</div>`;
+  $("out").innerHTML = j.code === 0 ? `<div class="msg ok">Signed with the test wallet → ${esc(j.data.status)}</div>` : `<div class="msg bad">${esc(j.msg)}</div>`;
   await load(); startPoll();
 };
 $("btnMM").onclick = async () => {

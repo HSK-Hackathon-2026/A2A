@@ -1,11 +1,12 @@
-// 대화형 에이전트 데모: the gemma4 user agent talks to its LLM over the OpenAI-compatible Chat Completions API
-// and buys paid skills over MCP + MandatePay (tools/call → payment-required → spend-policy guard → EIP-712
-// signature → HSP settlement → retry with _meta payment → result + HSP receipt). This page sends each message
-// as `POST /v1/chat/completions` (stream) and renders the SSE chunks: answer deltas + `mandatepay.event`s.
-// The spend-policy guard is built into this agent: the "가드" inspector tab shows it live, and the full
-// console lives at /chat/guard. The agent can only read the guard; policy changes and approvals are human-only.
+// Delego chat: Delego thinks with its LLM over the OpenAI-compatible Chat Completions API and delegates the
+// work it cannot do itself to AgentPort agents over A2A (agent cards from the registry → message/send →
+// input-required + x402 payment-required → spend-policy guard → EIP-712 signature → HSP settlement →
+// payment-submitted → completed task + receipt). This page sends each message as `POST /v1/chat/completions`
+// (model `delego/auto`, stream) and renders the SSE chunks: answer deltas + `mandatepay.event`s.
+// The spend-policy guard is built into Delego: the "Guard" inspector tab shows it live, the full console lives at
+// /delego/guard. Delego can only read the guard; policy changes and approvals are human-only.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ApiError, api, errorMessage, streamChatCompletion } from "../api";
 import { BudgetGauge, Composer, ProtocolBadges, SpendCard } from "../components/chat/ChatParts";
 import { DecisionModal } from "../components/guard/DecisionDetail";
@@ -25,19 +26,21 @@ import {
   type ChatState,
   type SkillItem,
 } from "../components/chat/thread";
-import { BrandMark } from "../components/Layout";
+import { DelegoMark } from "../components/Brand";
 import { Markdown } from "../components/Markdown";
 import { Money } from "../components/Money";
 import { Alert, Button, cx, Field, Modal, Spinner } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { formatAmount, formatUsd, timeAgo } from "../lib/format";
+import { DELEGO, delegoChat } from "../lib/service";
+import { QUICK_PROMPTS } from "../components/chat/prompts";
 import { useDocumentTitle, useNow, usePolling } from "../lib/hooks";
 import { toMicro } from "../lib/pricing";
 import { useSystem } from "../lib/system";
 import { useToast } from "../lib/toast";
 import type { Budget, ChatCompletionRequest, ChatEvent, ChatSession, Wallet } from "../types";
 
-const AGENT_MODEL = "agent-market/auto";
+const AGENT_MODEL = "delego/auto";
 const APPROVAL_WAIT_SEC = 180;
 const POLL_MS = 600;
 const WIDE_QUERY = "(min-width: 1280px)";
@@ -47,18 +50,7 @@ const GUARD_POLL_HIDDEN_MS = 15000;
 /** chat events that change guard state (decisions, approvals, budgets) */
 const GUARD_EVENTS = new Set<ChatEvent["type"]>(["payment", "approval_required", "tool_result", "budget", "spend"]);
 
-const QUICK_PROMPTS: { text: string; tag: string; tone: "plain" | "approval" | "block" }[] = [
-  {
-    text: "'에이전트끼리 결제하는 시대가 왔습니다'를 영어로 번역하고, 그 문장을 주제로 그림도 그려줘",
-    tag: "번역 + 이미지 · 2회 결제",
-    tone: "plain",
-  },
-  { text: "포스터 등급(ultra)으로 도시 야경 그려줘", tag: "가드 차단 데모 · $1.32", tone: "block" },
-  { text: "HD 고화질로 고양이 그림 그려줘", tag: "사람 승인 데모 · $0.088", tone: "approval" },
-  { text: "HSP 스테이블코인 결제 최신 소식 검색해줘", tag: "웹 검색", tone: "plain" },
-];
-
-const FLOW_STEPS = ["MCP tools/call", "payment-required", "지출 정책 가드", "EIP-712 서명", "HSP 정산", "재호출 · 영수증"];
+const FLOW_STEPS = ["Find Agent Cards", "A2A message/send", "payment-required", "Spend Guard", "Signature · HSP settlement", "payment-submitted · result"];
 
 interface RunCtl {
   key: string;
@@ -148,14 +140,14 @@ function NewSessionModal({ open, onClose, onCreated }: { open: boolean; onClose:
     <Modal
       open={open}
       onClose={onClose}
-      title="새 대화"
+      title="New conversation"
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
-            취소
+            Cancel
           </Button>
           <Button onClick={create} loading={busy} disabled={invalid}>
-            대화 시작
+            Start conversation
           </Button>
         </>
       }
@@ -168,17 +160,17 @@ function NewSessionModal({ open, onClose, onCreated }: { open: boolean; onClose:
         }}
       >
         <Field
-          label="세션 예산 (USD)"
+          label="Conversation budget (USD)"
           htmlFor="new-budget"
-          hint="지출 정책 가드에 이 대화 전용 예산 범위(scope)가 만들어집니다. 누적 결제가 예산을 넘으면 서명 전에 SCOPE_BUDGET 으로 차단됩니다."
-          error={invalid ? "0보다 큰 금액을 입력하세요" : undefined}
+          hint="Delego's Spend Guard creates a budget scope just for this conversation. Once the payments for tasks delegated here add up to more than the budget, the next one is blocked with SCOPE_BUDGET before signing."
+          error={invalid ? "Enter an amount greater than 0" : undefined}
         >
           <div className="input-affix">
             <span aria-hidden="true">$</span>
             <input id="new-budget" inputMode="decimal" value={budget} onChange={(e) => setBudget(e.target.value)} />
           </div>
         </Field>
-        <div className="preset-row" role="group" aria-label="예산 프리셋">
+        <div className="preset-row" role="group" aria-label="Budget presets">
           {["0.10", "0.50", "1.00", "2.00", "5.00"].map((p) => (
             <button key={p} type="button" className={budget === p ? "chip chip-sm active" : "chip chip-sm"} onClick={() => setBudget(p)}>
               ${p}
@@ -186,11 +178,11 @@ function NewSessionModal({ open, onClose, onCreated }: { open: boolean; onClose:
           ))}
         </div>
         <p className="small muted">
-          포스터 등급($1.32)은 예산과 상관없이 건당 한도(PER_TX_LIMIT $1.00)에서 서명이 차단되고, $0.08 을 넘는 결제는 사람 승인을 거칩니다.
-          예산을 $0.10 처럼 작게 잡으면 세션 예산(SCOPE_BUDGET) 차단도 볼 수 있습니다.
+          The poster tier ($1.32) is blocked at signing by the per-transaction limit (PER_TX_LIMIT $1.00) whatever the budget, and payments
+          over $0.08 go through human approval. Set a small budget such as $0.10 to see a conversation budget (SCOPE_BUDGET) block too.
         </p>
-        <Field label="제목 (선택)" htmlFor="new-title" hint="비우면 첫 메시지로 자동 지정됩니다.">
-          <input id="new-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="예: 결제 데모" maxLength={60} />
+        <Field label="Title (optional)" htmlFor="new-title" hint="Leave it empty to use the first message.">
+          <input id="new-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Press release translation" maxLength={60} />
         </Field>
         <button type="submit" hidden aria-hidden="true" tabIndex={-1} />
       </form>
@@ -202,27 +194,27 @@ function AssistantMessage({ item, paid }: { item: AssistantItem; paid: string | 
   const usage = item.usage;
   return (
     <div className="msg msg-assistant">
-      <span className="msg-avatar" aria-hidden="true">
-        🤖
+      <span className="msg-avatar msg-avatar-delego" aria-hidden="true">
+        <DelegoMark size={28} />
       </span>
       <div className={cx("msg-body", item.streaming && "is-streaming")}>
         <Markdown content={item.content} />
         {item.streaming && <span className="stream-caret" aria-hidden="true" />}
         {!item.streaming && (
           <div className="msg-meta">
-            {item.model && <span title="사용자 에이전트 LLM (OpenAI 호환 API)">{item.model}</span>}
+            {item.model && <span title="Delego LLM (OpenAI-compatible API)">{item.model}</span>}
             {usage && (
-              <span title="prompt + completion 토큰">
+              <span title="prompt + completion tokens">
                 {usage.prompt_tokens}+{usage.completion_tokens} tok
               </span>
             )}
             {paid && toMicro(paid) ? (
-              <span className="msg-paid" title="이 답변을 위해 실제로 결제한 금액 (HSP 영수증 기준)">
-                💳 결제 ${paid}
+              <span className="msg-paid" title="Amount actually paid for the tasks delegated for this answer (based on HSP receipts)">
+                💳 Paid ${paid}
               </span>
             ) : (
-              <span className="msg-unpaid" title="이 답변에서는 유료 스킬 결제가 없었습니다">
-                결제 없음
+              <span className="msg-unpaid" title="No paid delegation for this answer">
+                No payment
               </span>
             )}
           </div>
@@ -233,9 +225,10 @@ function AssistantMessage({ item, paid }: { item: AssistantItem; paid: string | 
 }
 
 export default function ChatPage() {
-  useDocumentTitle("대화형 에이전트");
+  useDocumentTitle("Chat");
   const { sessionId } = useParams<{ sessionId?: string }>();
   const navigate = useNavigate();
+  const location = useLocation();
   const toast = useToast();
   const { wallet, balance, refreshWallet } = useAuth();
   const { publicUrl } = useSystem();
@@ -330,7 +323,7 @@ export default function ChatPage() {
       setSessions(await api.chatSessions());
     } catch (e) {
       setSessions((prev) => prev ?? []);
-      toast.error(`대화 목록을 불러오지 못했습니다: ${errorMessage(e)}`);
+      toast.error(`Could not load conversations: ${errorMessage(e)}`);
     }
   }, [toast]);
 
@@ -387,13 +380,13 @@ export default function ChatPage() {
         } catch (e) {
           if (ctl.abort.signal.aborted || activeRef.current !== ctl) return;
           if (e instanceof ApiError && e.status === 404) {
-            dispatch({ type: "fail", runKey: ctl.key, text: "실행 정보를 찾을 수 없습니다. 서버가 재시작되었을 수 있습니다." });
+            dispatch({ type: "fail", runKey: ctl.key, text: "Run not found. The server may have restarted." });
             endRun(ctl);
             return;
           }
           failures += 1;
           if (failures > 20) {
-            dispatch({ type: "fail", runKey: ctl.key, text: `에이전트 상태를 가져오지 못했습니다: ${errorMessage(e)}` });
+            dispatch({ type: "fail", runKey: ctl.key, text: `Could not get the agent status: ${errorMessage(e)}` });
             endRun(ctl);
             return;
           }
@@ -443,7 +436,7 @@ export default function ChatPage() {
           await followByPolling(ctl); // stream closed early: the run keeps going on the server
           return;
         }
-        dispatch({ type: "fail", runKey: ctl.key, text: "응답 스트림이 예기치 않게 종료되었습니다." });
+        dispatch({ type: "fail", runKey: ctl.key, text: "The response stream ended unexpectedly." });
         endRun(ctl);
       } catch (e) {
         if (ctl.abort.signal.aborted || activeRef.current !== ctl) return;
@@ -451,7 +444,7 @@ export default function ChatPage() {
           await followByPolling(ctl); // network drop mid-stream
           return;
         }
-        const text = e instanceof TypeError ? `서버에 연결하지 못했습니다 (${e.message})` : errorMessage(e);
+        const text = e instanceof TypeError ? `Could not connect to the server (${e.message})` : errorMessage(e);
         dispatch({ type: "fail", runKey: ctl.key, text });
         endRun(ctl);
       }
@@ -543,6 +536,9 @@ export default function ChatPage() {
   }, []);
 
   // ------------------------------------------------------------ actions
+  // budget of the conversation a home-page request opens (null → the default $1.00)
+  const handoverBudget = useRef<string | null>(null);
+
   const send = async (preset?: string) => {
     const text = (preset ?? draft).trim();
     if (!text || busy) return;
@@ -552,15 +548,16 @@ export default function ChatPage() {
     let base: ChatState = state;
     if (!sid) {
       try {
-        const fresh = await api.createChatSession(null, "1.00");
+        const fresh = await api.createChatSession(null, handoverBudget.current ?? "1.00");
+        handoverBudget.current = null;
         sid = fresh.id;
         setSessions((prev) => [fresh, ...(prev ?? []).filter((x) => x.id !== fresh.id)]);
         base = { ...EMPTY_STATE, budget: budgetOf(fresh) };
         dispatch({ type: "reset", state: base });
         skipLoadFor.current = sid;
-        navigate(`/chat/${sid}`, { replace: true });
+        navigate(delegoChat(sid), { replace: true });
       } catch (e) {
-        toast.error(`대화를 만들지 못했습니다: ${errorMessage(e)}`);
+        toast.error(`Could not create the conversation: ${errorMessage(e)}`);
         setSending(false);
         return;
       }
@@ -575,8 +572,13 @@ export default function ChatPage() {
     const ctl: RunCtl = { key: `local-${Date.now().toString(36)}`, sessionId: sid, runId: null, lastSeq: -1, abort: new AbortController() };
     dispatch({ type: "begin", runKey: ctl.key, prompt: text, request, at: new Date().toISOString() });
     // the server titles an untitled session with its first message; mirror that right away
+    // (also matches the old Korean default title that sessions created before the English UI may still carry)
     setSessions((prev) =>
-      prev ? prev.map((x) => (x.id === sid && (!x.title || x.title === "새 대화") ? { ...x, title: text.slice(0, 30) } : x)) : prev,
+      prev
+        ? prev.map((x) =>
+            x.id === sid && (!x.title || x.title === "New conversation" || x.title === "\uC0C8 \uB300\uD654") ? { ...x, title: text.slice(0, 30) } : x,
+          )
+        : prev,
     );
     activeRef.current = ctl;
     setActive({ key: ctl.key, sessionId: sid, startedAt: Date.now() });
@@ -584,11 +586,25 @@ export default function ChatPage() {
     await runStream(ctl, request);
   };
 
+  // a request typed on the Delego home page opens a new conversation (with the budget chosen there) and is sent right
+  // away (once)
+  const handedOver = useRef(false);
+  useEffect(() => {
+    const handover = location.state as { prompt?: unknown; budget?: unknown } | null;
+    const prompt = handover?.prompt;
+    if (handedOver.current || sessionId || typeof prompt !== "string" || !prompt.trim()) return;
+    handedOver.current = true;
+    if (typeof handover?.budget === "string" && /^\d+(\.\d+)?$/.test(handover.budget)) handoverBudget.current = handover.budget;
+    navigate(location.pathname, { replace: true, state: null });
+    void send(prompt);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const decide = useCallback(
     async (approvalId: string, approve: boolean) => {
       try {
-        if (approve) await api.approve(approvalId, "대화 중 승인 (MandatePay)");
-        else await api.reject(approvalId, "대화 중 거절 (MandatePay)");
+        if (approve) await api.approve(approvalId, "Approved in chat (MandatePay)");
+        else await api.reject(approvalId, "Rejected in chat (MandatePay)");
       } finally {
         bumpGuard();
       }
@@ -618,8 +634,8 @@ export default function ChatPage() {
       await api.deleteChatSession(s.id);
       setSessions((prev) => (prev ?? []).filter((x) => x.id !== s.id));
       setConfirmDelete(null);
-      toast.info("대화를 삭제했습니다");
-      if (s.id === sessionId) navigate("/chat");
+      toast.info("Conversation deleted");
+      if (s.id === sessionId) navigate(delegoChat());
     } catch (e) {
       toast.error(errorMessage(e));
     }
@@ -642,11 +658,11 @@ export default function ChatPage() {
   const indicator = useMemo(() => {
     if (liveSkill) {
       const last = liveSkill.payments[liveSkill.payments.length - 1];
-      if (last?.step === "guard" && last.status === "approval") return "사람 승인을 기다리는 중… (카드 또는 🛡 가드 탭에서 승인/거절)";
+      if (last?.step === "guard" && last.status === "approval") return "Waiting for human approval… (approve or reject in the card or the 🛡 Guard tab)";
       if (last) return `${liveSkill.title ?? liveSkill.tool} · ${STEP_NAMES[last.step] ?? last.step} — ${last.title}`;
-      return `${liveSkill.title ?? liveSkill.tool} · MCP tools/call 보내는 중…`;
+      return `${liveSkill.title ?? liveSkill.tool} · sending A2A message/send…`;
     }
-    return state.status || "생각하는 중…";
+    return state.status || "Thinking…";
   }, [liveSkill, state.status]);
 
   const lastRequest = useMemo(() => [...state.runs].reverse().find((r) => r.request)?.request ?? null, [state.runs]);
@@ -655,7 +671,7 @@ export default function ChatPage() {
       model: AGENT_MODEL,
       stream: true,
       messages: [...conversationMessages(state.items), { role: "user", content: draft.trim() || QUICK_PROMPTS[0].text }],
-      mandatepay: { session_id: sessionId ?? "<새 대화 id>", approval_wait_sec: APPROVAL_WAIT_SEC },
+      mandatepay: { session_id: sessionId ?? "<new conversation id>", approval_wait_sec: APPROVAL_WAIT_SEC },
     }),
     [state.items, draft, sessionId],
   );
@@ -672,19 +688,19 @@ export default function ChatPage() {
 
   return (
     <div className={cx("chat-layout", showInspector && isWide && "with-inspector")}>
-      <aside className={sidebarOpen ? "chat-sidebar open" : "chat-sidebar"} aria-label="대화 목록">
+      <aside className={sidebarOpen ? "chat-sidebar open" : "chat-sidebar"} aria-label="Conversation list">
         <div className="sidebar-head">
           <Button block icon="＋" onClick={() => setNewOpen(true)}>
-            새 대화 · 예산 설정
+            New conversation · set budget
           </Button>
         </div>
-        <nav className="session-list" aria-label="대화 세션">
+        <nav className="session-list" aria-label="Conversations">
           {sessions === null ? (
             <div className="session-empty">
-              <Spinner size={14} label="불러오는 중…" />
+              <Spinner size={14} label="Loading…" />
             </div>
           ) : sessions.length === 0 ? (
-            <p className="session-empty">아직 대화가 없습니다. 오른쪽 예시로 시작해 보세요.</p>
+            <p className="session-empty">No conversations yet. Type a task to delegate to get started.</p>
           ) : (
             sessions.map((s) => {
               const current = s.id === sessionId;
@@ -693,30 +709,30 @@ export default function ChatPage() {
               return (
                 <div key={s.id} className={cx("session-item", current && "active", confirming && "confirming")}>
                   {confirming ? (
-                    <div className="session-confirm" role="group" aria-label="대화 삭제 확인">
-                      <span>삭제할까요?</span>
+                    <div className="session-confirm" role="group" aria-label="Confirm deleting the conversation">
+                      <span>Delete?</span>
                       <Button size="sm" variant="danger" onClick={() => void deleteSession(s)}>
-                        삭제
+                        Delete
                       </Button>
                       <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(null)}>
-                        취소
+                        Cancel
                       </Button>
                     </div>
                   ) : (
                     <>
-                      <Link to={`/chat/${s.id}`} className="session-link" aria-current={current ? "page" : undefined}>
+                      <Link to={delegoChat(s.id)} className="session-link" aria-current={current ? "page" : undefined}>
                         <span className="session-title">
-                          {running && <span className="session-live" aria-label="진행 중" />}
-                          {s.title || "새 대화"}
+                          {running && <span className="session-live" aria-label="In progress" />}
+                          {s.title || "New conversation"}
                         </span>
                         <span className="session-meta">
-                          {timeAgo(s.updated_at)} · 예산 {formatUsd(s.budget_usd)}
+                          {timeAgo(s.updated_at)} · budget {formatUsd(s.budget_usd)}
                         </span>
                       </Link>
                       <button
                         type="button"
                         className="icon-btn session-del"
-                        aria-label={`'${s.title || "새 대화"}' 삭제`}
+                        aria-label={`Delete '${s.title || "New conversation"}'`}
                         onClick={() => setConfirmDelete(s.id)}
                         disabled={running}
                       >
@@ -731,47 +747,55 @@ export default function ChatPage() {
         </nav>
         <div className="sidebar-foot">
           <div className="sidebar-wallet">
-            <span className="muted small">내 지갑</span>
+            <span className="muted small">Delego wallet</span>
             <strong>{balance !== null ? `${formatAmount(balance, 4)} USDC` : "—"}</strong>
           </div>
           {frozen && (
             <p className="g-sidebar-frozen" role="status">
-              <span aria-hidden="true">🧊</span> 지갑 동결 중 — 모든 결제 차단
+              <span aria-hidden="true">🧊</span> Wallet frozen — all payments blocked
             </p>
           )}
           {policy && (
-            <ul className="policy-mini" aria-label="지출 정책 요약">
+            <ul className="policy-mini" aria-label="Spend policy summary">
               <li>
-                건당 한도 <strong>{formatUsd(policy.max_per_tx_usd)}</strong>
+                Per-transaction limit <strong>{formatUsd(policy.max_per_tx_usd)}</strong>
               </li>
               <li>
-                승인 기준 <strong>{policy.require_approval_over_usd ? formatUsd(policy.require_approval_over_usd) : "없음"}</strong>
+                Approval threshold <strong>{policy.require_approval_over_usd ? formatUsd(policy.require_approval_over_usd) : "None"}</strong>
               </li>
               <li>
-                일일 한도 <strong>{formatUsd(policy.daily_limit_usd)}</strong>
+                Daily limit <strong>{formatUsd(policy.daily_limit_usd)}</strong>
               </li>
             </ul>
           )}
-          <Link to={guardLink({ from: sessionId })} className="ext-link small">
-            정책·결제 내역 관리 →
-          </Link>
+          <div className="sidebar-links">
+            <Link to={DELEGO.policy} className="ext-link small">
+              Spend policy →
+            </Link>
+            <Link to={DELEGO.wallet} className="ext-link small">
+              Wallet &amp; approvals →
+            </Link>
+            <Link to={DELEGO.history} className="ext-link small">
+              Delegation history →
+            </Link>
+          </div>
         </div>
       </aside>
       {sidebarOpen && <div className="sidebar-scrim" onClick={() => setSidebarOpen(false)} aria-hidden="true" />}
 
-      <section className="chat-main" aria-label="대화">
+      <section className="chat-main" aria-label="Conversation">
         <div className="chat-topbar">
           <button
             type="button"
             className="icon-btn sidebar-toggle"
-            aria-label="대화 목록 열기"
+            aria-label="Open conversation list"
             aria-expanded={sidebarOpen}
             onClick={() => setSidebarOpen((v) => !v)}
           >
             ☰
           </button>
           <div className="chat-heading">
-            <h1>{activeSession?.title || "새 대화"}</h1>
+            <h1>{activeSession?.title || "New conversation"}</h1>
             <ProtocolBadges llmModel={lastModel} />
           </div>
           <div className="chat-topbar-right">
@@ -782,10 +806,10 @@ export default function ChatPage() {
                 className={cx("topbar-btn", "topbar-guard", showInspector && inspectorTab === "guard" && "active", frozen && "is-frozen")}
                 aria-pressed={showInspector && inspectorTab === "guard"}
                 onClick={() => toggleInspectorTab("guard")}
-                title="지출 가드 — 이 대화의 예산 · 승인 대기 · 가드 결정"
-                aria-label={`지출 가드${pendingApprovals ? ` (승인 대기 ${pendingApprovals}건)` : ""}${frozen ? " — 지갑 동결됨" : ""}`}
+                title="Spend Guard — this conversation's budget · awaiting approvals · guard decisions"
+                aria-label={`Spend Guard${pendingApprovals ? ` (${pendingApprovals} awaiting approval)` : ""}${frozen ? " — wallet frozen" : ""}`}
               >
-                <span aria-hidden="true">🛡</span> <span className="topbar-btn-label">가드</span>
+                <span aria-hidden="true">🛡</span> <span className="topbar-btn-label">Guard</span>
                 {pendingApprovals > 0 && (
                   <span className="topbar-count is-warn" aria-hidden="true">
                     {pendingApprovals}
@@ -797,20 +821,20 @@ export default function ChatPage() {
                 className={cx("topbar-btn", showInspector && inspectorTab === "api" && "active")}
                 aria-pressed={showInspector && inspectorTab === "api"}
                 onClick={() => toggleInspectorTab("api")}
-                title="이 채팅이 보내는 OpenAI 호환 요청 (JSON · curl · Python)"
-                aria-label="API 요청 보기"
+                title="The OpenAI-compatible request this chat sends (JSON · curl · Python)"
+                aria-label="View API request"
               >
-                {"{ }"} <span className="topbar-btn-label">API 요청 보기</span>
+                {"{ }"} <span className="topbar-btn-label">View API request</span>
               </button>
               <button
                 type="button"
                 className={cx("topbar-btn", showInspector && inspectorTab === "log" && "active")}
                 aria-pressed={showInspector && inspectorTab === "log"}
                 onClick={() => toggleInspectorTab("log")}
-                title="MCP · MandatePay · LLM 프로토콜 로그"
-                aria-label={`프로토콜 인스펙터${state.entries.length ? ` (이벤트 ${state.entries.length}개)` : ""}`}
+                title="A2A · x402 payment · LLM protocol log"
+                aria-label={`Protocol inspector${state.entries.length ? ` (${state.entries.length} events)` : ""}`}
               >
-                ⇄ <span className="topbar-btn-label">인스펙터</span>
+                ⇄ <span className="topbar-btn-label">Inspector</span>
                 {state.entries.length > 0 && <span className="topbar-count">{state.entries.length}</span>}
               </button>
             </div>
@@ -821,31 +845,33 @@ export default function ChatPage() {
           <div className="chat-thread" ref={innerRef}>
             {threadLoading && (
               <div className="thread-loading">
-                <Spinner label="대화를 불러오는 중…" />
+                <Spinner label="Loading the conversation…" />
               </div>
             )}
             {threadError && (
-              <Alert tone="danger" title="대화를 불러오지 못했습니다">
+              <Alert tone="danger" title="Could not load the conversation">
                 {threadError}
               </Alert>
             )}
 
             {showWelcome && (
               <div className="chat-welcome">
-                <BrandMark size={48} />
-                <h2>무엇을 도와드릴까요?</h2>
+                <DelegoMark size={48} />
+                <h2>What should Delego take care of?</h2>
                 <p>
-                  이 에이전트(gemma4)는 OpenAI 호환 API 로 생각하고, 직접 못 하는 일(번역·이미지·검색·요약)은 Agent Market 의 유료 스킬을{" "}
-                  <strong>MCP 로 호출 단위 구매</strong>합니다. 결제는 <strong>MandatePay</strong> 표준으로 진행되고, 이 에이전트에{" "}
-                  <strong>내장된 지출 가드</strong>가 지갑 서명 직전에 한도·세션 예산·가맹점·만료를 검사합니다.
+                  Delego understands your request, and for work it cannot do itself (translation, images, search, summaries) it{" "}
+                  <strong>finds specialist AgentPort agents over A2A and delegates to them</strong>. For each delegation the agent sends an{" "}
+                  <strong>x402 payment request (HSP Cart Mandate)</strong>, and Delego pays only after its <strong>built-in Spend Guard</strong>{" "}
+                  checks the limits, conversation budget, merchant and expiry right before the wallet signs.
                 </p>
                 <p className="chat-welcome-guard">
-                  <span aria-hidden="true">🔒</span> 에이전트는 가드 상태를 읽기만 하고, 정책 변경·결제 승인·지갑 동결은 사람만 할 수 있습니다 ·{" "}
+                  <span aria-hidden="true">🔒</span> Delego can only read the guard; only people can change the policy, approve payments or freeze
+                  the wallet ·{" "}
                   <button type="button" className="link-btn" onClick={() => toggleInspectorTab("guard")}>
-                    🛡 가드 열기
+                    🛡 Open guard
                   </button>
                 </p>
-                <ol className="flow-strip" aria-label="스킬 1회 구매 흐름">
+                <ol className="flow-strip" aria-label="Flow of one A2A delegation">
                   {FLOW_STEPS.map((s, i) => (
                     <li key={s}>
                       <span className="flow-strip-num">{i + 1}</span>
@@ -863,10 +889,10 @@ export default function ChatPage() {
                 </div>
                 {policy && (
                   <p className="muted small">
-                    현재 지갑 정책 · 건당 한도 {formatUsd(policy.max_per_tx_usd)} · 승인 기준{" "}
-                    {policy.require_approval_over_usd ? formatUsd(policy.require_approval_over_usd) : "없음"} · 세션 예산은 새 대화마다 설정 ·{" "}
-                    <Link to={guardLink({ tab: "policy", from: sessionId })}>정책 편집</Link> ·{" "}
-                    <Link to="/standards/mandatepay">MandatePay 표준 보기</Link>
+                    Current spend policy · per-transaction limit {formatUsd(policy.max_per_tx_usd)} · approval threshold{" "}
+                    {policy.require_approval_over_usd ? formatUsd(policy.require_approval_over_usd) : "none"} · budget set per conversation ·{" "}
+                    <Link to={DELEGO.policy}>Spend policy</Link> · <Link to={guardLink({ tab: "policy", from: sessionId })}>Edit limits</Link> ·{" "}
+                    <Link to="/standards/mandatepay">MandatePay · A2A payment standard</Link>
                   </p>
                 )}
               </div>
@@ -920,16 +946,16 @@ export default function ChatPage() {
                 </span>
                 <div className="thinking-body">
                   <div className="thinking-line">
-                    <span className="thinking-text">{sending ? "대화를 준비하는 중…" : indicator}</span>
+                    <span className="thinking-text">{sending ? "Preparing the conversation…" : indicator}</span>
                     <span className="thinking-dots" aria-hidden="true">
                       <i />
                       <i />
                       <i />
                     </span>
-                    {active && <span className="thinking-time">{elapsed}초</span>}
+                    {active && <span className="thinking-time">{elapsed}s</span>}
                   </div>
                   {elapsed >= 8 && !liveSkill && (
-                    <p className="thinking-hint">로컬 gemma4 는 한 단계에 5~30초 걸릴 수 있어요. 진행 상황은 인스펙터(⇄)에서 실시간으로 볼 수 있습니다.</p>
+                    <p className="thinking-hint">Local gemma4 can take 5–30 s per step. Follow the progress live in the inspector (⇄).</p>
                   )}
                 </div>
               </div>
@@ -939,7 +965,7 @@ export default function ChatPage() {
 
         <div className="chat-bottom">
           {!showWelcome && (
-            <div className="example-chips" role="group" aria-label="데모 프롬프트">
+            <div className="example-chips" role="group" aria-label="Example requests">
               {QUICK_PROMPTS.map((ex) => (
                 <button
                   key={ex.text}
@@ -956,9 +982,9 @@ export default function ChatPage() {
           )}
           {frozen && (
             <p className="g-chat-frozen" role="status">
-              <span aria-hidden="true">🧊</span> 킬 스위치 작동 중 — 모든 결제 서명이 <code>WALLET_FROZEN</code> 으로 차단됩니다.{" "}
+              <span aria-hidden="true">🧊</span> Kill switch on — every payment signature is blocked with <code>WALLET_FROZEN</code>.{" "}
               <button type="button" className="link-btn" onClick={() => toggleInspectorTab("guard")}>
-                가드에서 해제
+                Unfreeze in the guard
               </button>
             </p>
           )}
@@ -969,21 +995,22 @@ export default function ChatPage() {
             busy={busy}
             placeholder={
               threadLoading
-                ? "대화를 불러오는 중…"
+                ? "Loading the conversation…"
                 : running
-                  ? "에이전트가 작업 중입니다…"
-                  : "메시지를 입력하세요 (Enter 전송 · Shift+Enter 줄바꿈)"
+                  ? "The agent is working…"
+                  : "Type a task to delegate (Enter to send · Shift+Enter for a new line)"
             }
           />
           <p className="composer-note">
             {state.budget ? (
               <>
-                남은 세션 예산 <Money value={state.budget.remaining_usd} /> · 스킬 결제는 MCP + MandatePay 로, 예산과 지갑 정책 안에서만 서명됩니다.
+                Conversation budget left <Money value={state.budget.remaining_usd} /> · delegation payments use A2A x402 (MandatePay) and are signed
+                only within the budget and spend policy.
               </>
             ) : sessionId ? (
-              "세션 예산을 불러오는 중…"
+              "Loading the conversation budget…"
             ) : (
-              "첫 메시지를 보내면 세션 예산 $1.00 의 새 대화가 만들어집니다. 예산을 정하려면 ‘새 대화 · 예산 설정’을 누르세요."
+              "Your first message starts a new conversation with a $1.00 budget. To choose the budget, click ‘New conversation · set budget’."
             )}
           </p>
         </div>
@@ -1036,8 +1063,8 @@ export default function ChatPage() {
         onCreated={(s) => {
           setNewOpen(false);
           setSessions((prev) => [s, ...(prev ?? []).filter((x) => x.id !== s.id)]);
-          navigate(`/chat/${s.id}`);
-          toast.success(`새 대화를 만들었습니다 · 예산 ${formatUsd(s.budget_usd)}`);
+          navigate(delegoChat(s.id));
+          toast.success(`New conversation created · budget ${formatUsd(s.budget_usd)}`);
         }}
       />
     </div>

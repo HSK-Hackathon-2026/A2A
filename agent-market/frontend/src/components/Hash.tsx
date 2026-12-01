@@ -8,7 +8,7 @@ import { useToast } from "../lib/toast";
 export function Hash({
   value,
   href,
-  label = "값",
+  label = "Value",
   head = 6,
   tail = 4,
   full,
@@ -25,12 +25,12 @@ export function Hash({
   const toast = useToast();
   if (!value) return <span className="muted">—</span>;
   const copy = async () => {
-    if (await copyText(value)) toast.success(`${label} 복사됨`);
-    else toast.error("복사하지 못했습니다");
+    if (await copyText(value)) toast.success(`${label} copied`);
+    else toast.error("Couldn't copy");
   };
   return (
     <span className={["hash", className].filter(Boolean).join(" ")}>
-      <button type="button" className="hash-btn" onClick={copy} title={`${value}\n클릭하여 복사`} aria-label={`${label} 복사: ${value}`}>
+      <button type="button" className="hash-btn" onClick={copy} title={`${value}\nClick to copy`} aria-label={`Copy ${label}: ${value}`}>
         {full ? value : truncateMiddle(value, head, tail)}
       </button>
       {href && (
@@ -39,8 +39,8 @@ export function Hash({
           href={href}
           target="_blank"
           rel="noopener noreferrer"
-          title="HSP Gateway 탐색기에서 보기"
-          aria-label={`${label} — Gateway 탐색기에서 보기`}
+          title="View in the HSP Gateway explorer"
+          aria-label={`${label} — view in the Gateway explorer`}
         >
           ↗
         </a>
@@ -53,7 +53,7 @@ export function Hash({
 export function TxHash({
   hash,
   flowId,
-  label = "트랜잭션",
+  label = "Transaction",
 }: {
   hash: string | null | undefined;
   flowId?: string | null;
@@ -68,7 +68,7 @@ export function FlowLink({ flowId, children }: { flowId: string | null | undefin
   if (!flowId) return null;
   return (
     <a className="ext-link" href={flowUrl(flowId)} target="_blank" rel="noopener noreferrer">
-      {children ?? "Gateway 탐색기에서 보기"} <span aria-hidden="true">↗</span>
+      {children ?? "View in the Gateway explorer"} <span aria-hidden="true">↗</span>
     </a>
   );
 }

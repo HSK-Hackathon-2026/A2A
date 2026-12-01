@@ -1,7 +1,7 @@
 import type { PriceRow } from "../types";
 import { Money } from "./Money";
 
-/** 가격표: base price + 10% platform fee = total charged through HSP. */
+/** Price list: base price + 10% platform fee = total charged through HSP. */
 export function PriceTable({
   rows,
   highlight,
@@ -11,24 +11,24 @@ export function PriceTable({
   highlight?: string | null;
   caption?: string;
 }) {
-  if (!rows.length) return <p className="muted">가격표가 없습니다</p>;
+  if (!rows.length) return <p className="muted">No price list</p>;
   return (
     <div className="table-wrap">
       <table className="table price-table">
         {caption && <caption className="sr-only">{caption}</caption>}
         <thead>
           <tr>
-            <th scope="col">항목</th>
+            <th scope="col">Item</th>
             <th scope="col" className="num">
-              단가
+              Price
             </th>
             <th scope="col" className="num">
-              수수료
+              Fee
             </th>
             <th scope="col" className="num">
-              합계
+              Total
             </th>
-            <th scope="col">비고</th>
+            <th scope="col">Note</th>
           </tr>
         </thead>
         <tbody>

@@ -46,16 +46,16 @@ export function KillSwitch({
       const updated = await api.setFrozen(target);
       onChanged(updated && typeof updated === "object" && "frozen" in updated ? updated : { ...wallet, frozen: target });
       close();
-      if (target) toast.info("지갑을 동결했습니다 — 이후 모든 결제 서명을 WALLET_FROZEN 으로 차단합니다");
-      else toast.success("동결을 해제했습니다 — 정책에 따라 다시 서명합니다");
+      if (target) toast.info("Wallet frozen — every payment signature is now blocked with WALLET_FROZEN");
+      else toast.success("Wallet unfrozen — signing resumes under the policy");
     } catch (e) {
-      toast.error(`동결 상태를 바꾸지 못했습니다: ${errorMessage(e)}`);
+      toast.error(`Couldn't change the freeze state: ${errorMessage(e)}`);
     } finally {
       setBusy(false);
     }
   };
 
-  const title = frozen ? "킬 스위치 작동 중 — 모든 서명 차단" : policyOff ? "정책 비활성 — 모든 결제 거부" : "가드 작동 중 — 정책을 통과한 결제만 서명";
+  const title = frozen ? "Kill switch on — all signatures blocked" : policyOff ? "Policy disabled — all payments refused" : "Guard active — signs only payments that pass the policy";
 
   return (
     <section className={cx("g-ks", frozen && "is-frozen", policyOff && !frozen && "is-off", compact && "is-compact")} aria-labelledby={titleId}>
@@ -68,8 +68,8 @@ export function KillSwitch({
         </p>
         {!compact && (
           <p className="g-ks-sub">
-            동결하면 한도·가맹점 정책과 무관하게 이 지갑의 모든 결제 서명을 즉시 거부합니다 (<code>WALLET_FROZEN</code>). 키는 가드 안에 그대로
-            보관되고, 해제하면 바로 다시 서명합니다.
+            Freezing immediately refuses every payment signature from this wallet, whatever the limits or merchant rules say
+            (<code>WALLET_FROZEN</code>). The key stays in the guard, and signing resumes as soon as you unfreeze.
           </p>
         )}
       </div>
@@ -77,14 +77,14 @@ export function KillSwitch({
         {confirming ? (
           <div className="g-confirm" role="group" aria-labelledby={promptId}>
             <p id={promptId}>
-              {frozen ? "동결을 해제할까요? 정책을 통과한 결제는 다시 서명됩니다." : "지갑을 동결할까요? 진행 중인 대화의 결제도 즉시 차단됩니다."}
+              {frozen ? "Unfreeze the wallet? Payments that pass the policy will be signed again." : "Freeze the wallet? Payments in ongoing conversations are blocked right away too."}
             </p>
             <div className="g-confirm-actions">
               <Button size="sm" variant={frozen ? "success" : "danger"} loading={busy} onClick={() => void apply()}>
-                {frozen ? "해제 확인" : "동결 확인"}
+                {frozen ? "Confirm unfreeze" : "Confirm freeze"}
               </Button>
               <button ref={cancelRef} type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={close}>
-                <span>취소</span>
+                <span>Cancel</span>
               </button>
             </div>
           </div>
@@ -96,14 +96,14 @@ export function KillSwitch({
             aria-pressed={frozen}
             disabled={!wallet}
             onClick={() => setConfirming(true)}
-            title={frozen ? "눌러서 동결 해제" : "눌러서 지갑 동결 (모든 서명 차단)"}
+            title={frozen ? "Click to unfreeze" : "Click to freeze the wallet (blocks all signatures)"}
           >
             <span className="g-ks-switch" aria-hidden="true">
               <span />
             </span>
-            <span className="g-ks-btn-label">지갑 동결</span>
+            <span className="g-ks-btn-label">Freeze wallet</span>
             <span className="g-ks-state" aria-hidden="true">
-              {frozen ? "켜짐" : "꺼짐"}
+              {frozen ? "On" : "Off"}
             </span>
           </button>
         )}

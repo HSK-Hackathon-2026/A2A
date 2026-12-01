@@ -44,7 +44,7 @@ class CallJobs:
                     await r
 
         if not user.get("wallet_id"):
-            return {"status": "error", "error": "사용자 지갑이 없습니다", "events": events}
+            return {"status": "error", "error": "The user has no wallet", "events": events}
         pc = self.rt.paying_client(user["wallet_id"], agent=f"{client}:{user['username']}", scope_id=scope_id,
                                    on_event=cb, purpose="agent-call")
         out: dict[str, Any] = {"agent": {"id": a["id"], "name": a["name"], "icon": a["icon"]}, "input": input_,
@@ -60,13 +60,13 @@ class CallJobs:
         except ApprovalPending as e:
             d = e.decision
             if d.get("execution_status") == "rejected":      # waited, then withdrew the approval request
-                out.update({"status": "approval_timeout", "error": "승인 대기 시간 초과 — 승인 요청을 취소했습니다",
+                out.update({"status": "approval_timeout", "error": "Approval timed out — request withdrawn",
                             "decision": _decision_brief(d)})
             else:
-                out.update({"status": "approval_pending", "error": "사람 승인 대기 중", "decision": _decision_brief(d)})
+                out.update({"status": "approval_pending", "error": "Waiting for human approval", "decision": _decision_brief(d)})
             return out
         except PriceExceeded as e:
-            out.update({"status": "price_exceeded", "error": f"가격 ${e.amount} 이(가) 상한 ${e.limit} 을 넘습니다"})
+            out.update({"status": "price_exceeded", "error": f"Price ${e.amount} exceeds the price cap ${e.limit}"})
             return out
         except PaymentFailed as e:
             out.update({"status": "payment_failed", "error": str(e)})

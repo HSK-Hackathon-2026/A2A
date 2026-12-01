@@ -76,7 +76,7 @@ export function ChipInput({
   return (
     <div className={cx("g-chipinput", error && "has-error")}>
       <div className="g-chipbox" onClick={() => inputRef.current?.focus()}>
-        <ul className="g-chiplist" aria-label={`${label} 목록`}>
+        <ul className="g-chiplist" aria-label={`${label} list`}>
           {values.map((v) => (
             <li key={v} className="g-chip">
               <span className="g-chip-text" title={v}>
@@ -89,7 +89,7 @@ export function ChipInput({
                   e.stopPropagation();
                   onChange(values.filter((x) => x !== v));
                 }}
-                aria-label={`${v} 삭제`}
+                aria-label={`Remove ${v}`}
               >
                 ×
               </button>
@@ -100,7 +100,7 @@ export function ChipInput({
           ref={inputRef}
           id={id}
           value={text}
-          placeholder={values.length ? "추가…" : placeholder}
+          placeholder={values.length ? "Add…" : placeholder}
           aria-describedby={describedBy}
           aria-invalid={error ? true : undefined}
           onChange={(e) => {
@@ -117,7 +117,7 @@ export function ChipInput({
         />
       </div>
       {remaining.length > 0 && (
-        <div className="g-chip-suggest" role="group" aria-label={`${label} 추천`}>
+        <div className="g-chip-suggest" role="group" aria-label={`${label} suggestions`}>
           {remaining.slice(0, 8).map((s) => (
             <button type="button" key={s} onClick={() => add(s)}>
               + {s}

@@ -1,32 +1,42 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Navigate, useNavigate, useSearchParams } from "react-router-dom";
+import { Navigate, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { errorMessage } from "../api";
-import { BrandMark } from "../components/Layout";
+import { ServiceMark } from "../components/Brand";
 import { Alert, Button, Field, Tabs } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { useDocumentTitle } from "../lib/hooks";
+import { DELEGO, SERVICE, serviceOf, type ServiceId } from "../lib/service";
 import { useToast } from "../lib/toast";
 
 type Mode = "login" | "signup";
 
 // Demo accounts seeded by the backend (agent_market/app.py seed_demo).
 const DEMO_ACCOUNTS = [
-  { username: "demo", password: "demo1234", label: "데모 사용자", desc: "충전된 지갑으로 스킬 구매" },
-  { username: "provider", password: "provider1234", label: "데모 공급자", desc: "업로드한 에이전트·정산 확인" },
-  { username: "admin", password: "admin1234", label: "운영자", desc: "공급자 정산 실행 · 전체 원장" },
+  { username: "demo", password: "demo1234", label: "Demo user", desc: "Call agents · delegate with Delego" },
+  { username: "provider", password: "provider1234", label: "Demo provider", desc: "Uploaded agents · settlements" },
+  { username: "admin", password: "admin1234", label: "Operator", desc: "Run provider settlement · full ledger" },
 ];
 
-function safeNext(next: string | null): string {
-  return next && next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/login") ? next : "/";
+const LOGIN_COPY: Record<ServiceId, string> = {
+  agentport: "Use your AgentPort account to call and publish agents and receive settlements. The same account and wallet work in Delego.",
+  delego: "Sign in to Delego with your AgentPort account. Delego's Spend Guard holds the wallet key and signs only payments that pass your policy.",
+};
+
+function safeNext(next: string | null, fallback: string): string {
+  const ok = next && next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/login") && !next.startsWith(DELEGO.login);
+  return ok ? next : fallback;
 }
 
 export default function LoginPage() {
-  useDocumentTitle("로그인");
+  useDocumentTitle("Sign in");
   const { user, loading, login, signup } = useAuth();
   const toast = useToast();
   const navigate = useNavigate();
   const [params] = useSearchParams();
-  const next = safeNext(params.get("next"));
+  const location = useLocation();
+  const service = serviceOf(location.pathname);
+  const meta = SERVICE[service];
+  const next = safeNext(params.get("next"), service === "delego" ? DELEGO.chat : "/");
   const [mode, setMode] = useState<Mode>("login");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -43,7 +53,7 @@ export default function LoginPage() {
     setError(null);
     try {
       const me = await login(u, p);
-      toast.success(`${me.display_name || me.username}님, 환영합니다`);
+      toast.success(`Welcome, ${me.display_name || me.username}`);
       navigate(next, { replace: true });
     } catch (e) {
       setError(errorMessage(e));
@@ -62,8 +72,8 @@ export default function LoginPage() {
     setError(null);
     try {
       await signup(username.trim(), password, displayName.trim() || undefined);
-      toast.success("가입 완료 — 지갑에 테스트 USDC 20 이 충전되었습니다");
-      navigate(next === "/" ? "/chat" : next, { replace: true });
+      toast.success("Signed up — your account wallet is ready");
+      navigate(next, { replace: true });
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -75,25 +85,25 @@ export default function LoginPage() {
     <div className="container page auth-page">
       <div className="auth-card">
         <div className="auth-brand">
-          <BrandMark size={40} />
+          <ServiceMark service={service} size={40} />
           <div>
-            <h1>Agent Market</h1>
-            <p className="muted small">로그인하면 내장 지출 가드가 지키는 보관 지갑이 함께 연결됩니다.</p>
+            <h1>{meta.name}</h1>
+            <p className="muted small">{LOGIN_COPY[service]}</p>
           </div>
         </div>
 
         <Tabs<Mode>
-          label="로그인 방식"
+          label="Sign in or sign up"
           value={mode}
           onChange={setMode}
           tabs={[
-            { id: "login", label: "로그인" },
-            { id: "signup", label: "회원가입" },
+            { id: "login", label: "Sign in" },
+            { id: "signup", label: "Sign up" },
           ]}
         />
 
         <form className="stack" onSubmit={onSubmit}>
-          <Field label="아이디" htmlFor="auth-user" hint={mode === "signup" ? "3~32자 영문·숫자·-·_" : undefined}>
+          <Field label="Username" htmlFor="auth-user" hint={mode === "signup" ? "3–32 characters: letters, digits, - or _" : undefined}>
             <input
               id="auth-user"
               autoComplete="username"
@@ -104,7 +114,7 @@ export default function LoginPage() {
               maxLength={32}
             />
           </Field>
-          <Field label="비밀번호" htmlFor="auth-pass" hint={mode === "signup" ? "6자 이상" : undefined}>
+          <Field label="Password" htmlFor="auth-pass" hint={mode === "signup" ? "At least 6 characters" : undefined}>
             <input
               id="auth-pass"
               type="password"
@@ -116,21 +126,24 @@ export default function LoginPage() {
             />
           </Field>
           {mode === "signup" && (
-            <Field label="표시 이름 (선택)" htmlFor="auth-name">
+            <Field label="Display name (optional)" htmlFor="auth-name">
               <input id="auth-name" value={displayName} onChange={(e) => setDisplayName(e.target.value)} maxLength={40} />
             </Field>
           )}
           {error && <Alert tone="danger">{error}</Alert>}
           <Button type="submit" size="lg" block loading={busy}>
-            {mode === "login" ? "로그인" : "가입하고 지갑 만들기"}
+            {mode === "login" ? "Sign in" : "Sign up and create wallet"}
           </Button>
           {mode === "signup" && (
-            <p className="muted small">가입하면 사용자 에이전트 지갑이 만들어지고 테스트 USDC 20 이 지급됩니다. 기본 정책: 건당 $1.00, 일일 $10.00, $0.08 초과 시 승인.</p>
+            <p className="muted small">
+              Signing up creates an account wallet (20 test USDC on the sandbox chain). Default spend policy: $1.00 per transaction, $10.00 per day,
+              human approval above $0.08 — change it on Delego's Spend policy page.
+            </p>
           )}
         </form>
 
         <div className="demo-accounts">
-          <p className="subhead">데모 계정으로 바로 시작</p>
+          <p className="subhead">Start with a demo account</p>
           <div className="demo-grid">
             {DEMO_ACCOUNTS.map((a) => (
               <button key={a.username} type="button" className="demo-account" onClick={() => void doLogin(a.username, a.password)} disabled={busy}>

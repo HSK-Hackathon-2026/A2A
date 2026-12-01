@@ -45,11 +45,11 @@ def test_auto_settlement_by_amount_and_by_age(stack):
         r = demo.post("/api/v1/me/calls", json={"agent_id": "web-search", "input": {"query": q}, "wait": True}).json()
         assert r["status"] == "succeeded", r
 
-    search("자동 정산 1")  # Market Labs is owed $0.01 < $0.025 → not yet
+    search("auto settlement 1")  # Market Labs is owed $0.01 < $0.025 → not yet
     time.sleep(2.5)
     assert _ledger(admin, "Market Labs")["unsettled"] == "0.01"
-    search("자동 정산 2")
-    search("자동 정산 3")  # $0.02 after two calls is still below; $0.03 ≥ $0.025 → the loop pays it
+    search("auto settlement 2")
+    search("auto settlement 3")  # $0.02 after two calls is still below; $0.03 ≥ $0.025 → the loop pays it
     assert _wait(lambda: _ledger(admin, "Market Labs").get("unsettled") == "0.00"), _ledger(admin, "Market Labs")
     auto = [s for s in admin.get("/api/v1/ledger").json()["settlements"] if s.get("mode") == "auto"]
     assert auto and auto[0]["status"] == "executed" and auto[0]["tx_hash"] and auto[0]["amount"] == "0.03"
@@ -57,7 +57,7 @@ def test_auto_settlement_by_amount_and_by_age(stack):
     # by age: a balance under the threshold (but above the $0.01 dust floor) is paid once it is old enough
     for i in range(3):  # TransLite nets $0.004 per call → $0.012
         r = demo.post("/api/v1/me/calls", json={"agent_id": "translator-lite", "wait": True,
-                                                "input": {"text": f"오래된 미정산 {i}", "target_lang": "en"}}).json()
+                                                "input": {"text": f"Old unsettled {i}", "target_lang": "ko"}}).json()
         assert r["status"] == "succeeded", r
     time.sleep(2.5)
     assert _ledger(admin, "TransLite")["unsettled"] == "0.012"  # young and < $0.025 → untouched

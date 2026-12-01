@@ -2,15 +2,15 @@ import type { AgentKind, CallStatus } from "../types";
 import { Badge, type Tone } from "./ui";
 
 const CALL_STATUS: Record<CallStatus, { label: string; tone: Tone }> = {
-  running: { label: "진행 중", tone: "info" },
-  succeeded: { label: "성공", tone: "success" },
-  blocked: { label: "가드 차단", tone: "danger" },
-  approval_pending: { label: "승인 대기", tone: "warning" },
-  agent_failed: { label: "실행 실패·환불", tone: "danger" },
-  price_exceeded: { label: "가격 상한 초과", tone: "danger" },
-  payment_failed: { label: "결제 실패", tone: "danger" },
-  error: { label: "오류", tone: "danger" },
-  free: { label: "무료", tone: "neutral" },
+  running: { label: "In progress", tone: "info" },
+  succeeded: { label: "Succeeded", tone: "success" },
+  blocked: { label: "Blocked by guard", tone: "danger" },
+  approval_pending: { label: "Awaiting approval", tone: "warning" },
+  agent_failed: { label: "Failed · refunded", tone: "danger" },
+  price_exceeded: { label: "Price cap exceeded", tone: "danger" },
+  payment_failed: { label: "Payment failed", tone: "danger" },
+  error: { label: "Error", tone: "danger" },
+  free: { label: "Free", tone: "neutral" },
 };
 
 export function callStatusInfo(status: string): { label: string; tone: Tone } {
@@ -27,12 +27,12 @@ export function CallStatusBadge({ status }: { status: string }) {
 }
 
 const INVOCATION_STATUS: Record<string, { label: string; tone: Tone }> = {
-  succeeded: { label: "성공", tone: "success" },
-  running: { label: "실행 중", tone: "info" },
-  failed: { label: "실패", tone: "danger" },
-  refunded: { label: "환불 완료", tone: "warning" },
-  refund_failed: { label: "환불 실패", tone: "danger" },
-  payment_required: { label: "결제 대기", tone: "neutral" },
+  succeeded: { label: "Succeeded", tone: "success" },
+  running: { label: "Running", tone: "info" },
+  failed: { label: "Failed", tone: "danger" },
+  refunded: { label: "Refunded", tone: "warning" },
+  refund_failed: { label: "Refund failed", tone: "danger" },
+  payment_required: { label: "Awaiting payment", tone: "neutral" },
 };
 
 export function InvocationStatusBadge({ status }: { status: string }) {
@@ -45,9 +45,9 @@ export function InvocationStatusBadge({ status }: { status: string }) {
 }
 
 const DECISION: Record<string, { label: string; tone: Tone }> = {
-  allow: { label: "허용", tone: "success" },
-  deny: { label: "차단", tone: "danger" },
-  approval_required: { label: "승인 필요", tone: "warning" },
+  allow: { label: "Allowed", tone: "success" },
+  deny: { label: "Blocked", tone: "danger" },
+  approval_required: { label: "Approval required", tone: "warning" },
 };
 
 export function DecisionBadge({ result }: { result: string | null | undefined }) {
@@ -60,14 +60,14 @@ export function DecisionBadge({ result }: { result: string | null | undefined })
 }
 
 const HSP_STATUS: Record<string, { label: string; tone: Tone }> = {
-  "payment-required": { label: "결제 대기", tone: "neutral" },
-  "payment-submitted": { label: "제출됨", tone: "info" },
-  "payment-verified": { label: "서명 검증", tone: "info" },
-  "payment-processing": { label: "처리 중", tone: "info" },
-  "payment-included": { label: "블록 포함", tone: "success" },
-  "payment-safe": { label: "안전 확정", tone: "success" },
-  "payment-finalized": { label: "최종 확정", tone: "success" },
-  "payment-failed": { label: "실패", tone: "danger" },
+  "payment-required": { label: "Awaiting payment", tone: "neutral" },
+  "payment-submitted": { label: "Submitted", tone: "info" },
+  "payment-verified": { label: "Signature verified", tone: "info" },
+  "payment-processing": { label: "Processing", tone: "info" },
+  "payment-included": { label: "In block", tone: "success" },
+  "payment-safe": { label: "Safe", tone: "success" },
+  "payment-finalized": { label: "Finalized", tone: "success" },
+  "payment-failed": { label: "Failed", tone: "danger" },
 };
 
 export function HspStatusBadge({ status }: { status: string | null | undefined }) {
@@ -82,13 +82,13 @@ export function HspStatusBadge({ status }: { status: string | null | undefined }
 }
 
 const EXECUTION: Record<string, { label: string; tone: Tone }> = {
-  executed: { label: "실행됨", tone: "success" },
-  blocked: { label: "서명 차단", tone: "danger" },
-  pending: { label: "대기", tone: "warning" },
-  pending_approval: { label: "승인 대기", tone: "warning" },
-  rejected: { label: "거절됨", tone: "danger" },
-  failed: { label: "실패", tone: "danger" },
-  not_executed: { label: "미실행", tone: "neutral" },
+  executed: { label: "Executed", tone: "success" },
+  blocked: { label: "Signing blocked", tone: "danger" },
+  pending: { label: "Pending", tone: "warning" },
+  pending_approval: { label: "Awaiting approval", tone: "warning" },
+  rejected: { label: "Rejected", tone: "danger" },
+  failed: { label: "Failed", tone: "danger" },
+  not_executed: { label: "Not executed", tone: "neutral" },
 };
 
 export function ExecutionBadge({ status }: { status: string | null | undefined }) {
@@ -98,9 +98,9 @@ export function ExecutionBadge({ status }: { status: string | null | undefined }
 }
 
 const KIND: Record<AgentKind, { label: string; tone: Tone; title: string }> = {
-  builtin: { label: "기본", tone: "accent", title: "마켓 기본 제공 에이전트" },
-  python: { label: "Python", tone: "info", title: "업로드된 Python 코드 · 격리 샌드박스 실행" },
-  http: { label: "API", tone: "warning", title: "공급자 HTTP 엔드포인트 (HMAC 서명 호출)" },
+  builtin: { label: "Built-in", tone: "accent", title: "Built-in market agent" },
+  python: { label: "Python", tone: "info", title: "Uploaded Python code · runs in an isolated sandbox" },
+  http: { label: "API", tone: "warning", title: "Provider HTTP endpoint (HMAC-signed calls)" },
 };
 
 export function KindBadge({ kind }: { kind: string }) {
@@ -114,7 +114,7 @@ export function KindBadge({ kind }: { kind: string }) {
 
 export function SettlementBadge({ status }: { status: string }) {
   const tone: Tone = status === "executed" ? "success" : status === "blocked" || status === "failed" ? "danger" : "warning";
-  const label = status === "executed" ? "지급 완료" : status === "blocked" ? "가드 차단" : status === "failed" ? "실패" : status;
+  const label = status === "executed" ? "Paid out" : status === "blocked" ? "Blocked by guard" : status === "failed" ? "Failed" : status;
   return (
     <Badge tone={tone} dot>
       {label}

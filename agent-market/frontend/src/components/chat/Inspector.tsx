@@ -1,6 +1,6 @@
-// Protocol inspector: the OpenAI-compatible request, SSE chunks, MCP JSON-RPC messages, gemma4
-// chat.completions steps and every MandatePay payment step of the conversation, grouped per run —
-// plus the live view of the built-in spend guard ("가드" tab).
+// Protocol inspector: the OpenAI-compatible request, SSE chunks, A2A JSON-RPC messages (agent cards, message/send
+// with the x402 payment states), LLM chat.completions steps and every payment step of the conversation, grouped per
+// run — plus the live view of Delego's built-in spend guard ("Guard" tab). Older conversations may show MCP messages.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { formatClock, prettyJson, timeAgo } from "../../lib/format";
@@ -9,29 +9,30 @@ import { Badge, CopyButton, cx, Segmented, Tabs } from "../ui";
 import type { EntryKind, InspectorEntry, RunInfo } from "./thread";
 
 export type InspectorTab = "log" | "api" | "guard";
-type Filter = "all" | "mcp" | "llm" | "pay" | "result";
+type Filter = "all" | "a2a" | "llm" | "pay" | "result";
 
 const FILTERS: { id: Filter; label: string; kinds: EntryKind[] | null }[] = [
-  { id: "all", label: "전체", kinds: null },
-  { id: "mcp", label: "MCP·HTTP", kinds: ["request", "stream", "mcp", "summary"] },
+  { id: "all", label: "All", kinds: null },
+  { id: "a2a", label: "A2A·HTTP", kinds: ["request", "stream", "a2a", "mcp", "summary"] },
   { id: "llm", label: "LLM", kinds: ["llm"] },
-  { id: "pay", label: "결제", kinds: ["skill", "payment", "approval"] },
-  { id: "result", label: "결과·예산", kinds: ["result", "spend", "error"] },
+  { id: "pay", label: "Payments", kinds: ["skill", "payment", "approval"] },
+  { id: "result", label: "Results & budget", kinds: ["result", "spend", "error"] },
 ];
 
 const TAG: Record<EntryKind, string> = {
   request: "HTTP",
   stream: "SSE",
-  status: "상태",
+  status: "Status",
+  a2a: "A2A",
   mcp: "MCP",
   llm: "LLM",
-  skill: "스킬",
-  payment: "결제",
-  approval: "승인",
-  result: "결과",
-  spend: "예산",
+  skill: "Delegate",
+  payment: "Payment",
+  approval: "Approval",
+  result: "Result",
+  spend: "Budget",
   summary: "SSE",
-  error: "오류",
+  error: "Error",
 };
 
 function EntryRow({ e, highlighted }: { e: InspectorEntry; highlighted: boolean }) {
@@ -49,7 +50,7 @@ function EntryRow({ e, highlighted }: { e: InspectorEntry; highlighted: boolean 
         onClick={() => hasPayload && setOpen((v) => !v)}
         aria-expanded={hasPayload ? open : undefined}
         disabled={!hasPayload}
-        title={hasPayload ? (open ? "JSON 접기" : "JSON 펼치기") : undefined}
+        title={hasPayload ? (open ? "Collapse JSON" : "Expand JSON") : undefined}
       >
         <span className={cx("insp-dir", e.direction && `dir-${e.direction}`)} aria-hidden="true">
           {e.direction === "out" ? "→" : e.direction === "in" ? "←" : "·"}
@@ -67,13 +68,13 @@ function EntryRow({ e, highlighted }: { e: InspectorEntry; highlighted: boolean 
             </span>
           )}
         </span>
-        {e.direction && <span className="sr-only">{e.direction === "out" ? "송신" : "수신"}</span>}
+        {e.direction && <span className="sr-only">{e.direction === "out" ? "Outgoing" : "Incoming"}</span>}
       </button>
       {open && (
         <div className="insp-payload">
           <pre className="json-block">{json}</pre>
           <div className="insp-payload-copy">
-            <CopyButton text={json} label="JSON 복사" />
+            <CopyButton text={json} label="Copy JSON" />
           </div>
         </div>
       )}
@@ -82,12 +83,12 @@ function EntryRow({ e, highlighted }: { e: InspectorEntry; highlighted: boolean 
 }
 
 const RUN_STATUS: Record<string, { label: string; tone: "info" | "success" | "danger" }> = {
-  running: { label: "진행 중", tone: "info" },
-  done: { label: "완료", tone: "success" },
-  error: { label: "오류", tone: "danger" },
+  running: { label: "In progress", tone: "info" },
+  done: { label: "Done", tone: "success" },
+  error: { label: "Error", tone: "danger" },
 };
 
-const TRANSPORT: Record<string, string> = { sse: "SSE 스트림", poll: "폴링 재연결", history: "저장된 기록" };
+const TRANSPORT: Record<string, string> = { sse: "SSE stream", poll: "Re-attached by polling", history: "Saved history" };
 
 function RunGroup({
   run,
@@ -113,7 +114,7 @@ function RunGroup({
           {open ? "▾" : "▸"}
         </span>
         <span className="insp-run-prompt" title={run.prompt}>
-          {run.prompt || "(이전 요청)"}
+          {run.prompt || "(earlier request)"}
         </span>
         <Badge tone={st.tone} dot>
           {st.label}
@@ -123,15 +124,17 @@ function RunGroup({
         <span title={run.startedAt}>{timeAgo(run.startedAt)}</span>
         <span>{TRANSPORT[run.transport] ?? run.transport}</span>
         {run.runId && <code className="mono-sm">{run.runId}</code>}
-        <span>{entries.length}개 이벤트</span>
+        <span>
+          {entries.length} {entries.length === 1 ? "event" : "events"}
+        </span>
       </p>
       {open && (
         <>
           {run.transport === "history" &&
-            (entries.some((e) => e.kind === "mcp") ? (
-              <p className="insp-note">저장된 기록입니다. MCP·LLM 메시지와 결과가 그대로 남고, 결제 단계는 카드의 스테퍼에서 볼 수 있습니다.</p>
+            (entries.some((e) => e.kind === "a2a" || e.kind === "mcp") ? (
+              <p className="insp-note">Saved history. A2A and LLM messages and results are kept as they were; the payment steps are shown in each card's stepper.</p>
             ) : (
-              <p className="insp-note">이전 형식의 기록이라 결과·영수증·지출만 남아 있습니다.</p>
+              <p className="insp-note">Older-format history: only results, receipts and spend were kept.</p>
             ))}
           {entries.length > 0 ? (
             <ol className="insp-rows">
@@ -140,7 +143,7 @@ function RunGroup({
               ))}
             </ol>
           ) : (
-            <p className="insp-note">표시할 이벤트가 없습니다.</p>
+            <p className="insp-note">No events to show.</p>
           )}
         </>
       )}
@@ -173,7 +176,7 @@ export function buildApiSnippets(req: ChatCompletionRequest, baseUrl: string): R
   const python = [
     "from openai import OpenAI",
     "",
-    `client = OpenAI(base_url="${baseUrl}/v1", api_key="<발급한 토큰>")`,
+    `client = OpenAI(base_url="${baseUrl}/v1", api_key="<your token>")`,
     "stream = client.chat.completions.create(",
     `    model=${JSON.stringify(req.model)},`,
     `    messages=${indentBlock(JSON.stringify(req.messages, null, 4), "    ")},`,
@@ -187,7 +190,7 @@ export function buildApiSnippets(req: ChatCompletionRequest, baseUrl: string): R
     "    if chunk.choices and chunk.choices[0].delta.content:",
     '        print(chunk.choices[0].delta.content, end="", flush=True)',
     '    if ext.get("summary"):',
-    '        print("\\n결제 합계 $" + ext["summary"]["totalUsd"])',
+    '        print("\\nPayment total $" + ext["summary"]["totalUsd"])',
   ].join("\n");
   return { json, curl, python };
 }
@@ -199,12 +202,12 @@ function ApiRequestView({ request, isPreview, baseUrl }: { request: ChatCompleti
   return (
     <div className="insp-api">
       <p className="insp-note">
-        {isPreview ? "입력 중인 메시지로 만든 요청 미리보기입니다." : "마지막으로 보낸 메시지의 요청입니다."} 이 채팅은 아래와 같은 OpenAI 호환{" "}
-        <code className="mono-sm">POST /v1/chat/completions</code> (stream) 요청을 보내고, 응답 SSE 의{" "}
-        <code className="mono-sm">mandatepay.event</code> 로 결제 과정을 받습니다.
+        {isPreview ? "Preview of the request built from the message you are typing." : "The request for the last message you sent."} This chat sends an
+        OpenAI-compatible <code className="mono-sm">POST /v1/chat/completions</code> (stream) request like the one below and receives the
+        payment process as <code className="mono-sm">mandatepay.event</code> in the SSE response.
       </p>
       <Segmented<ApiFormat>
-        label="요청 형식"
+        label="Request format"
         value={fmt}
         onChange={setFmt}
         options={[
@@ -221,17 +224,18 @@ function ApiRequestView({ request, isPreview, baseUrl }: { request: ChatCompleti
       </div>
       <ul className="insp-api-notes">
         <li>
-          <code className="mono-sm">choices[0].delta.content</code> — 답변 텍스트 (조각 단위 스트리밍)
+          <code className="mono-sm">choices[0].delta.content</code> — answer text (streamed in chunks)
         </li>
         <li>
-          <code className="mono-sm">mandatepay.event</code> — MCP 메시지·LLM 단계·결제 단계·영수증 이벤트
+          <code className="mono-sm">mandatepay.event</code> — A2A messages, LLM steps, payment steps and receipt events
         </li>
         <li>
-          마지막 청크 <code className="mono-sm">mandatepay.summary</code> — receipts, totalUsd, calls, budget · 이어서{" "}
+          Last chunk: <code className="mono-sm">mandatepay.summary</code> — receipts, totalUsd, calls, budget · then{" "}
           <code className="mono-sm">data: [DONE]</code>
         </li>
         <li>
-          토큰은 <Link to="/integrations">MCP·API 연동</Link> 에서 발급합니다 (<code className="mono-sm">$AGENT_MARKET_TOKEN</code>).
+          Issue the token in AgentPort <Link to="/integrations">Integrations</Link> (<code className="mono-sm">$AGENT_MARKET_TOKEN</code>). The same
+          token can also <Link to="/delego/connect">call Delego over A2A</Link>.
         </li>
       </ul>
     </div>
@@ -263,7 +267,7 @@ export function Inspector({
   apiRequest: ChatCompletionRequest;
   apiIsPreview: boolean;
   baseUrl: string;
-  /** live spend-guard view rendered in the "가드" tab */
+  /** live spend-guard view rendered in the "Guard" tab */
   guardPanel?: ReactNode;
   /** pending human approvals (tab badge) */
   guardCount?: number;
@@ -307,33 +311,37 @@ export function Inspector({
   const lastKeys = new Set(runs.slice(-2).map((r) => r.key));
 
   return (
-    <aside className="inspector" aria-label={tab === "guard" ? "지출 가드" : "프로토콜 인스펙터"}>
+    <aside className="inspector" aria-label={tab === "guard" ? "Spend Guard" : "Protocol inspector"}>
       <header className="insp-head">
         <div className="insp-head-text">
-          <h2>{tab === "guard" ? "지출 가드" : "프로토콜 인스펙터"}</h2>
-          <p>{tab === "guard" ? "이 에이전트에 내장 · 서명 직전 정책 검사 · 사람만 변경" : "OpenAI 호환 API · MCP · MandatePay · HSP"}</p>
+          <h2>{tab === "guard" ? "Spend Guard" : "Protocol inspector"}</h2>
+          <p>
+            {tab === "guard"
+              ? "Built into Delego · checks the policy right before signing · only people can change it"
+              : "OpenAI-compatible API · A2A · x402 (MandatePay) · HSP"}
+          </p>
         </div>
-        <button type="button" className="icon-btn" aria-label="인스펙터 닫기" onClick={onClose}>
+        <button type="button" className="icon-btn" aria-label="Close inspector" onClick={onClose}>
           ×
         </button>
       </header>
       <Tabs<InspectorTab>
-        label="인스펙터 보기"
+        label="Inspector view"
         value={tab}
         onChange={onTab}
         className="insp-tabs"
         tabs={[
-          { id: "log", label: `프로토콜 로그 ${entries.length ? `(${entries.length})` : ""}` },
-          { id: "api", label: "API 요청" },
+          { id: "log", label: `Protocol log ${entries.length ? `(${entries.length})` : ""}` },
+          { id: "api", label: "API request" },
           {
             id: "guard",
             label: (
               <>
-                <span aria-hidden="true">🛡</span> 가드
+                <span aria-hidden="true">🛡</span> Guard
                 {guardCount > 0 && (
                   <span className="g-tab-count">
                     {guardCount}
-                    <span className="sr-only">건 승인 대기</span>
+                    <span className="sr-only"> awaiting approval</span>
                   </span>
                 )}
               </>
@@ -345,7 +353,7 @@ export function Inspector({
         <div className="insp-scroll g-insp-scroll">{guardPanel}</div>
       ) : tab === "log" ? (
         <>
-          <div className="insp-filters" role="group" aria-label="로그 필터">
+          <div className="insp-filters" role="group" aria-label="Log filter">
             {FILTERS.map((f) => (
               <button
                 key={f.id}
@@ -358,18 +366,19 @@ export function Inspector({
               </button>
             ))}
             {focusCall && (
-              <button type="button" className="chip chip-sm insp-focus-chip" onClick={onClearFocus} title="호출 필터 해제">
-                호출 {focusCall.slice(-6)} 만 ×
+              <button type="button" className="chip chip-sm insp-focus-chip" onClick={onClearFocus} title="Clear call filter">
+                Only call {focusCall.slice(-6)} ×
               </button>
             )}
           </div>
           <div className="insp-scroll" ref={scrollRef} onScroll={onScroll}>
             {groups.length === 0 ? (
               <div className="insp-empty">
-                <p className="insp-empty-title">아직 기록이 없습니다</p>
+                <p className="insp-empty-title">Nothing logged yet</p>
                 <p>
-                  메시지를 보내면 <strong>OpenAI 호환 요청</strong> → <strong>MCP tools/call</strong> → <strong>payment-required</strong> →{" "}
-                  <strong>가드·서명·HSP 정산</strong> → <strong>재호출·영수증</strong> 순서가 실시간으로 쌓입니다.
+                  Send a message to watch the <strong>OpenAI-compatible request</strong> → <strong>A2A Agent Card</strong> →{" "}
+                  <strong>message/send</strong> → <strong>payment-required</strong> → <strong>guard · signature · HSP settlement</strong> →{" "}
+                  <strong>payment-submitted · receipt</strong> sequence build up in real time.
                 </p>
               </div>
             ) : (
@@ -385,9 +394,9 @@ export function Inspector({
             )}
           </div>
           <p className="insp-legend">
-            <span>→ 송신</span>
-            <span>← 수신</span>
-            <span>행을 누르면 원본 JSON</span>
+            <span>→ outgoing</span>
+            <span>← incoming</span>
+            <span>Click a row for the raw JSON</span>
           </p>
         </>
       ) : (

@@ -14,13 +14,13 @@ from mcp import Client
 from mcp.server.mcpserver import MCPServer
 
 PAYWALL_BODY = {
-    "error": "payment_required", "x402Version": 2, "payment_id": "am_1", "resource": "/api/v1/agents/x/invoke",
+    "error": "payment_required", "x402Version": 2, "payment_id": "ap_1", "resource": "/api/v1/agents/x/invoke",
     "description": "x pay-per-call",
     "accepts": [{"scheme": "hsp-cart-mandate", "protocol": "hsp", "network": "hashkey-testnet", "asset": "USDC",
                  "amount": "0.0044", "currency": "USD", "pay_to": "0xa29FA9d1B2cAC0949BF42faC556f3539635A2949",
                  "max_timeout_seconds": 1799,
-                 "extra": {"gateway": "http://gw", "merchant_name": "Agent Market", "flow_id": "flow-1",
-                           "payment_url": "http://gw/flow/flow-1", "cart_mandate_id": "AM-1", "payment_request_id": "AM-1-PR",
+                 "extra": {"gateway": "http://gw", "merchant_name": "AgentPort", "flow_id": "flow-1",
+                           "payment_url": "http://gw/flow/flow-1", "cart_mandate_id": "AP-1", "payment_request_id": "AP-1-PR",
                            "cart_expiry": "2030-01-01T00:00:00Z", "confirmation": "payment-included"}}],
 }
 
@@ -35,9 +35,9 @@ def test_payment_required_is_x402_v2_with_hsp_reference():
     assert r["x402Version"] == 2 and a["scheme"] == mp.SCHEME
     assert a["network"] == "eip155:133" and a["amount"] == "4400" and a["asset"].startswith("0x")
     assert a["extra"]["name"] == "USD Coin" and a["extra"]["hsp"]["flowId"] == "flow-1"
-    assert mp.requirement_amount_usd(r) == "0.0044" and mp.hsp_ref(r)["paymentId"] == "am_1"
+    assert mp.requirement_amount_usd(r) == "0.0044" and mp.hsp_ref(r)["paymentId"] == "ap_1"
     assert mp.call_of(r) == {"name": "paid_echo", "arguments": {"x": 1}}
-    p = mp.hsp_payment_payload(r, payment_id="am_1", flow_id="flow-1", tx_hash="0xabc", payer="0xpayer")
+    p = mp.hsp_payment_payload(r, payment_id="ap_1", flow_id="flow-1", tx_hash="0xabc", payer="0xpayer")
     assert mp.validate_payload(p)["payload"]["type"] == mp.PAYLOAD_HSP_PAYMENT
     with pytest.raises(ValueError):
         mp.validate_payload({"payload": {"type": "cash"}})
@@ -73,14 +73,14 @@ class FakePayer:
             return PayResult(mp.Codes.POLICY_BLOCKED, decision={"result": "deny", "summary": "blocked",
                                                                 "violations": [{"code": "PER_TX_LIMIT", "detail": "x"}]},
                              message="blocked")
-        return PayResult("paid", payload=mp.hsp_payment_payload(req, payment_id="am_1", flow_id="flow-1",
+        return PayResult("paid", payload=mp.hsp_payment_payload(req, payment_id="ap_1", flow_id="flow-1",
                                                                 tx_hash="0xabc", payer="0xpayer"))
 
 
 def make_server(backend):
     s = MCPServer("t", extensions=[MandatePayServer(backend)])
 
-    @s.tool(meta={mp.META_PRICING: mp.pricing_info([{"label": "1회", "total": "0.0044"}], merchant="t")},
+    @s.tool(meta={mp.META_PRICING: mp.pricing_info([{"label": "1 call", "total": "0.0044"}], merchant="t")},
             structured_output=False)
     def paid_echo(x: int) -> str:
         return f"never {x}"
@@ -109,7 +109,7 @@ def test_native_mode_claim_is_resolved_by_client_extension():
 
     asyncio.run(run())
     assert [c.mode for c in backend.calls] == [mp.MODE_NATIVE, mp.MODE_NATIVE]
-    assert backend.calls[1].payment["payload"]["paymentId"] == "am_1"          # retried with the credential
+    assert backend.calls[1].payment["payload"]["paymentId"] == "ap_1"          # retried with the credential
     assert payer.seen[0][1] == {"name": "paid_echo", "arguments": {"x": 7}}
     assert ("mandate", "done") in [(e["step"], e["status"]) for e in events]
 
@@ -135,7 +135,7 @@ def test_x402_mode_for_clients_without_the_extension():
             r = await c.call_tool("paid_echo", {"x": 3})
             assert r.is_error and r.structured_content["x402Version"] == 2
             assert json.loads(r.content[0].text) == r.structured_content
-            payload = mp.hsp_payment_payload(r.structured_content, payment_id="am_1", flow_id="flow-1", tx_hash="0x1",
+            payload = mp.hsp_payment_payload(r.structured_content, payment_id="ap_1", flow_id="flow-1", tx_hash="0x1",
                                              payer="0xp")
             ok = await c.call_tool("paid_echo", {"x": 3}, meta={mp.X402_META_PAYMENT: payload})
             assert not ok.is_error and ok.content[0].text == "echo 3"
@@ -157,7 +157,7 @@ def test_openai_binding_objects_and_transport():
             st2, b2, h2 = error(mp.Codes.PAYMENT_REQUIRED, "pay", ext={"paymentRequired": required()})
             return httpx.Response(st2, json=b2, headers=h2)
         payload = json.loads(base64.b64decode(request.headers[mp.HEADER_SIGNATURE]))
-        assert payload["payload"]["paymentId"] == "am_1" and json.loads(request.content)["model"] == "skill/x"
+        assert payload["payload"]["paymentId"] == "ap_1" and json.loads(request.content)["model"] == "skill/x"
         return httpx.Response(200, json=completion("skill/x", "done"))
 
     async def run():

@@ -21,7 +21,7 @@ class HttpAgentError(RuntimeError):
 def validate_endpoint(url: str) -> str:
     u = urlparse(url)
     if u.scheme not in ("http", "https") or not u.netloc:
-        raise HttpAgentError("엔드포인트는 http(s) URL 이어야 합니다")
+        raise HttpAgentError("The endpoint must be an http(s) URL")
     return url
 
 
@@ -37,13 +37,13 @@ async def call_http_agent(endpoint: str, secret: str | None, *, agent_id: str, i
         async with httpx.AsyncClient(timeout=timeout) as c:
             r = await c.post(endpoint, content=body.encode("utf-8"), headers=headers)
     except httpx.HTTPError as e:
-        raise HttpAgentError(f"엔드포인트 호출 실패: {e}") from e
+        raise HttpAgentError(f"Endpoint call failed: {e}") from e
     if r.status_code >= 400:
-        raise HttpAgentError(f"엔드포인트 오류 HTTP {r.status_code}: {r.text[:200]}")
+        raise HttpAgentError(f"Endpoint error HTTP {r.status_code}: {r.text[:200]}")
     try:
         data = r.json()
     except ValueError as e:
-        raise HttpAgentError("엔드포인트가 JSON 을 반환하지 않았습니다") from e
+        raise HttpAgentError("The endpoint did not return JSON") from e
     if isinstance(data, dict) and "output" in data:
         return data["output"]
     return data

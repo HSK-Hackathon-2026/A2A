@@ -31,15 +31,15 @@ export const DEFAULT_PRICING_DRAFT: PricingDraft = {
   price: "0.01",
   field: "text",
   unitSize: "1000",
-  unitLabel: "1,000자",
+  unitLabel: "1,000 chars",
   pricePerUnit: "0.01",
   min: "0.005",
   max: "0.50",
   tierField: "quality",
   tierDefault: "standard",
   tiers: [
-    { key: "standard", label: "표준", price: "0.02" },
-    { key: "pro", label: "고급", price: "0.05" },
+    { key: "standard", label: "Standard", price: "0.02" },
+    { key: "pro", label: "Pro", price: "0.05" },
   ],
 };
 
@@ -83,12 +83,12 @@ export function previewPricing(d: PricingDraft): PricingPreview {
   const errors: string[] = [];
   if (d.model === "per_call") {
     const p = toMicro(d.price);
-    if (p === null) errors.push("호출당 가격을 숫자로 입력하세요");
-    else if (p < MIN_CHARGE_MICRO) errors.push("가격은 $0.001 이상이어야 합니다");
+    if (p === null) errors.push("Enter the price per call as a number");
+    else if (p < MIN_CHARGE_MICRO) errors.push("The price must be at least $0.001");
     if (errors.length || p === null) return { rows: [], summary: "", errors, payload: null };
     return {
-      rows: [row("1회 호출", p)],
-      summary: `$${fromMicro(p)}/회`,
+      rows: [row("Per call", p)],
+      summary: `$${fromMicro(p)}/call`,
       errors,
       payload: { model: "per_call", price: fromMicro(p) },
     };
@@ -97,18 +97,18 @@ export function previewPricing(d: PricingDraft): PricingPreview {
   if (d.model === "per_unit") {
     const ppu = toMicro(d.pricePerUnit);
     const size = Number(d.unitSize);
-    if (!d.field.trim()) errors.push("과금 기준 입력 필드를 지정하세요");
-    if (ppu === null || ppu <= 0) errors.push("단위당 가격은 0보다 커야 합니다");
-    if (!Number.isInteger(size) || size <= 0) errors.push("단위 크기는 1 이상의 정수여야 합니다");
+    if (!d.field.trim()) errors.push("Set the metered input field");
+    if (ppu === null || ppu <= 0) errors.push("The price per unit must be greater than 0");
+    if (!Number.isInteger(size) || size <= 0) errors.push("The unit size must be a whole number of 1 or more");
     const min = d.min.trim() ? toMicro(d.min) : ppu;
-    if (d.min.trim() && min === null) errors.push("최소 금액이 올바르지 않습니다");
+    if (d.min.trim() && min === null) errors.push("The minimum charge is not a valid amount");
     const max = d.max.trim() ? toMicro(d.max) : null;
-    if (d.max.trim() && max === null) errors.push("최대 금액이 올바르지 않습니다");
-    if (min !== null && max !== null && max < min) errors.push("최대 금액은 최소 금액 이상이어야 합니다");
+    if (d.max.trim() && max === null) errors.push("The maximum charge is not a valid amount");
+    if (min !== null && max !== null && max < min) errors.push("The maximum charge must be at least the minimum charge");
     if (errors.length || ppu === null || min === null) return { rows: [], summary: "", errors, payload: null };
     const unitLabel = d.unitLabel.trim() || `${size} units`;
-    const r = row(`${unitLabel}당`, ppu, `최소 $${fromMicro(min)}`);
-    if (max !== null) r.note += `, 최대 $${fromMicro(max)}`;
+    const r = row(`per ${unitLabel}`, ppu, `min $${fromMicro(min)}`);
+    if (max !== null) r.note += `, max $${fromMicro(max)}`;
     const payload: Record<string, unknown> = {
       model: "per_unit",
       field: d.field.trim(),
@@ -123,18 +123,18 @@ export function previewPricing(d: PricingDraft): PricingPreview {
 
   // tiered
   const tiers = d.tiers.filter((t) => t.key.trim() || t.price.trim() || t.label.trim());
-  if (!d.tierField.trim()) errors.push("등급을 고르는 입력 필드를 지정하세요");
-  if (tiers.length === 0) errors.push("등급을 하나 이상 추가하세요");
+  if (!d.tierField.trim()) errors.push("Set the input field that picks the tier");
+  if (tiers.length === 0) errors.push("Add at least one tier");
   const seen = new Set<string>();
   const parsed: { key: string; label: string; micro: number }[] = [];
   tiers.forEach((t, i) => {
     const key = t.key.trim();
     const micro = toMicro(t.price);
-    if (!key) errors.push(`${i + 1}번째 등급의 키를 입력하세요`);
-    else if (seen.has(key)) errors.push(`등급 키 '${key}' 가 중복됩니다`);
+    if (!key) errors.push(`Enter a key for tier ${i + 1}`);
+    else if (seen.has(key)) errors.push(`Tier key '${key}' is used more than once`);
     seen.add(key);
-    if (micro === null) errors.push(`등급 '${key || i + 1}' 의 가격이 올바르지 않습니다`);
-    else if (micro < MIN_CHARGE_MICRO) errors.push(`등급 '${key || i + 1}' 의 가격은 $0.001 이상이어야 합니다`);
+    if (micro === null) errors.push(`The price of tier '${key || i + 1}' is not a valid amount`);
+    else if (micro < MIN_CHARGE_MICRO) errors.push(`The price of tier '${key || i + 1}' must be at least $0.001`);
     if (key && micro !== null) parsed.push({ key, label: t.label.trim() || key, micro });
   });
   if (errors.length) return { rows: [], summary: "", errors, payload: null };
@@ -142,7 +142,7 @@ export function previewPricing(d: PricingDraft): PricingPreview {
   const prices = parsed.map((t) => t.micro).sort((a, b) => a - b);
   return {
     rows: parsed.map((t) => row(t.label, t.micro, t.key)),
-    summary: `$${fromMicro(prices[0])}~$${fromMicro(prices[prices.length - 1])}/회`,
+    summary: `$${fromMicro(prices[0])}~$${fromMicro(prices[prices.length - 1])}/call`,
     errors,
     payload: {
       model: "tiered",

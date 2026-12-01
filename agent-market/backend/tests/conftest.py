@@ -10,11 +10,12 @@ os.environ.setdefault("SEARCH_OFFLINE", "1")
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "llm: tests that call the real local gemma4 model via Ollama")
+    config.addinivalue_line("markers", "browser: tests that load the built frontend in headless Chrome")
 
 
 @pytest.fixture(scope="module")
 def stack(tmp_path_factory, request):
-    """HSP gateway sandbox + Agent Market (Spend Guard embedded) on free ports (LLM disabled unless opted in)."""
+    """HSP gateway sandbox + AgentPort / Delego (Spend Guard embedded) on free ports (LLM disabled unless opted in)."""
     from hsp_gateway.app import create_app as gateway_app
     from hspkit.testing import UvicornThread, free_port
 

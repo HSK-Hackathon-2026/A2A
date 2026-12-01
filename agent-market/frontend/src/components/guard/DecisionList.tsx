@@ -18,9 +18,9 @@ export function DecisionList({
   compact = false,
   highlightId,
   showSession = true,
-  emptyTitle = "아직 가드 결정이 없습니다",
+  emptyTitle = "No guard decisions yet",
   emptyDescription,
-  label = "가드 결정 목록",
+  label = "Guard decisions",
 }: {
   decisions: GuardDecision[];
   onOpen: (id: string) => void;
@@ -57,7 +57,7 @@ export function DecisionList({
                   {" · "}
                   {channelLabelOf(d)}
                   {showSession && d.session_title ? ` · ${d.session_title}` : ""}
-                  {isBlocked(d) && <span className="g-row-nosig"> · 서명 없음</span>}
+                  {isBlocked(d) && <span className="g-row-nosig"> · not signed</span>}
                 </span>
                 {vs.length > 0 ? (
                   <ViolationChips violations={vs} max={compact ? 2 : 3} />

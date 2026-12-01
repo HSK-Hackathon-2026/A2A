@@ -14,10 +14,10 @@ export function AgentReadOnlyNote({ compact = false }: { compact?: boolean }) {
         🔒
       </span>
       <span>
-        <strong>대화 에이전트(gemma4)는 가드를 읽기만 합니다.</strong>{" "}
+        <strong>Delego (gemma4) can only read the guard.</strong>{" "}
         {compact
-          ? "정책 변경·승인·동결은 사람만 이 화면에서 할 수 있습니다."
-          : "에이전트는 MCP 로 가드 상태(한도·예산·차단 사유)를 조회할 수 있지만, 정책 변경·결제 승인·지갑 동결은 로그인한 사람이 이 화면에서만 할 수 있습니다."}
+          ? "Policy changes, approvals and the wallet freeze are for the signed-in human only."
+          : "It can look up the guard state (limits, budgets, block reasons) over MCP, but policy changes, payment approvals and the wallet freeze are for the signed-in human only, on this screen."}
       </span>
     </p>
   );
@@ -37,7 +37,7 @@ export function SpendMeter({
   limit,
   remaining,
   hint,
-  emptyLimitText = "제한 없음",
+  emptyLimitText = "No limit",
 }: {
   label: ReactNode;
   spent: string | null | undefined;
@@ -56,7 +56,7 @@ export function SpendMeter({
       : l !== null
         ? formatUsd(Math.max(0, l - s) / 1_000_000)
         : null;
-  const labelText = typeof label === "string" ? label : "사용률";
+  const labelText = typeof label === "string" ? label : "Spend";
   return (
     <div className="g-meter">
       <div className="g-meter-text">
@@ -70,11 +70,11 @@ export function SpendMeter({
         <div
           className={cx("g-meter-bar", tone)}
           role="meter"
-          aria-label={`${labelText} 사용률`}
+          aria-label={`${labelText} usage`}
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={Math.round(pct)}
-          aria-valuetext={`${formatUsd(spent ?? "0")} 사용, 한도 ${formatUsd(limit)}`}
+          aria-valuetext={`${formatUsd(spent ?? "0")} used of ${formatUsd(limit)}`}
         >
           <span style={{ width: `${Math.max(pct, s > 0 ? 2 : 0)}%` }} />
         </div>
@@ -83,7 +83,7 @@ export function SpendMeter({
         <p className="g-meter-hint">
           {l !== null && restText && (
             <>
-              남은 <strong>{restText}</strong>
+              Remaining <strong>{restText}</strong>
             </>
           )}
           {hint && (
@@ -99,17 +99,17 @@ export function SpendMeter({
 }
 
 const SUMMARY_FIELDS: { field: keyof SpendPolicy; label: string }[] = [
-  { field: "max_per_tx_usd", label: "건당 한도" },
-  { field: "require_approval_over_usd", label: "사람 승인" },
-  { field: "daily_limit_usd", label: "일일 한도" },
-  { field: "monthly_limit_usd", label: "월 한도" },
-  { field: "allowed_merchants", label: "허용 가맹점" },
-  { field: "velocity_max_tx", label: "결제 빈도" },
+  { field: "max_per_tx_usd", label: "Per-transaction limit" },
+  { field: "require_approval_over_usd", label: "Human approval" },
+  { field: "daily_limit_usd", label: "Daily limit" },
+  { field: "monthly_limit_usd", label: "Monthly limit" },
+  { field: "allowed_merchants", label: "Allowed merchants" },
+  { field: "velocity_max_tx", label: "Payment frequency" },
 ];
 
 /** Compact read-only policy table (chat guard panel, wallet page). */
 export function PolicySummary({ policy }: { policy: SpendPolicy | null | undefined }) {
-  if (!policy) return <p className="muted small">정책을 불러오는 중…</p>;
+  if (!policy) return <p className="muted small">Loading policy…</p>;
   return (
     <dl className="g-policy-sum">
       {SUMMARY_FIELDS.map(({ field, label }) => (
@@ -117,7 +117,7 @@ export function PolicySummary({ policy }: { policy: SpendPolicy | null | undefin
           <dt>{label}</dt>
           <dd>
             {field === "velocity_max_tx"
-              ? `${policyValue(policy, "velocity_window_sec")}에 ${policyValue(policy, "velocity_max_tx")}`
+              ? `${policyValue(policy, "velocity_max_tx")} per ${policyValue(policy, "velocity_window_sec")}`
               : policyValue(policy, field)}
           </dd>
         </div>

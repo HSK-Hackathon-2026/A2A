@@ -1,11 +1,13 @@
-// 지출 정책 — the user decides the scope (what, how much) and the method (which channel, when) of the agent's
-// spending. Natural language → validated draft (gemma4 or the rule parser), direct parameter controls, a live
+// Delego spend policy — the user decides the scope (what, how much) and the method (which channel, when) of the
+// spending Delego (and every other channel of the account wallet) may do. Natural language → validated draft (gemma4 or the rule parser), direct parameter controls, a live
 // preview from the guard's own policy engine, then a human applies it (PUT /api/v1/me/policy, CSRF on cookies).
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { api, errorMessage } from "../api";
 import { Alert, Badge, Button, Card, Field, LinkButton, PageLoader, Segmented, Toggle, cx, type Tone } from "../components/ui";
 import { formatUsd } from "../lib/format";
+import { useDocumentTitle } from "../lib/hooks";
+import { DELEGO } from "../lib/service";
 import { useToast } from "../lib/toast";
 import type {
   PolicyAction,
@@ -22,22 +24,22 @@ import type {
 } from "../types";
 
 const MONEY_RE = /^\d+(\.\d{1,6})?$/;
-const WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"];
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const ACTIONS: { id: PolicyAction; label: string; short: string; tone: Tone }[] = [
-  { id: "allow", label: "자동 결제", short: "자동", tone: "success" },
-  { id: "approval", label: "사람 승인", short: "승인", tone: "warning" },
-  { id: "block", label: "구매 금지", short: "금지", tone: "danger" },
+  { id: "allow", label: "Auto-pay", short: "Auto", tone: "success" },
+  { id: "approval", label: "Pay after human approval", short: "Approval", tone: "warning" },
+  { id: "block", label: "Block", short: "Block", tone: "danger" },
 ];
 const ACTION_BY_ID = Object.fromEntries(ACTIONS.map((a) => [a.id, a])) as Record<PolicyAction, (typeof ACTIONS)[number]>;
 const CHANNEL_ACTIONS: { id: PolicyAction; label: string }[] = [
-  { id: "allow", label: "허용" },
-  { id: "approval", label: "승인" },
-  { id: "block", label: "금지" },
+  { id: "allow", label: "Allow" },
+  { id: "approval", label: "Approval" },
+  { id: "block", label: "Block" },
 ];
 const RESULT: Record<SimResult, { label: string; glyph: string; cls: string }> = {
-  allow: { label: "자동 결제", glyph: "✓", cls: "sim-allow" },
-  approval_required: { label: "승인 필요", glyph: "!", cls: "sim-approval" },
-  deny: { label: "차단", glyph: "✕", cls: "sim-deny" },
+  allow: { label: "Auto-pay", glyph: "✓", cls: "sim-allow" },
+  approval_required: { label: "Needs approval", glyph: "!", cls: "sim-approval" },
+  deny: { label: "Blocked", glyph: "✕", cls: "sim-deny" },
 };
 const DEFAULT_WINDOW: TimeWindow = { start_hour: 9, end_hour: 18, weekdays: [0, 1, 2, 3, 4], outside: "block", tz_offset_hours: 9 };
 
@@ -73,31 +75,31 @@ function withRule(p: SpendPolicy, match: SkillRule["match"], value: string, patc
 
 function effectiveAction(p: SpendPolicy, agentId: string, category: string): { action: PolicyAction; source: string } {
   const a = findRule(p, "agent", agentId);
-  if (a) return { action: a.action, source: "에이전트 규칙" };
+  if (a) return { action: a.action, source: "Agent rule" };
   const c = findRule(p, "category", category);
-  if (c) return { action: c.action, source: "카테고리 규칙" };
-  return { action: p.default_skill_action ?? "allow", source: "기본 동작" };
+  if (c) return { action: c.action, source: "Category rule" };
+  return { action: p.default_skill_action ?? "allow", source: "Default action" };
 }
 
 function validate(p: SpendPolicy): Record<string, string> {
   const e: Record<string, string> = {};
-  if (!MONEY_RE.test(p.max_per_tx_usd ?? "")) e.max_per_tx_usd = "0 이상의 금액을 입력하세요";
-  if (!MONEY_RE.test(p.daily_limit_usd ?? "")) e.daily_limit_usd = "0 이상의 금액을 입력하세요";
+  if (!MONEY_RE.test(p.max_per_tx_usd ?? "")) e.max_per_tx_usd = "Enter an amount of 0 or more";
+  if (!MONEY_RE.test(p.daily_limit_usd ?? "")) e.daily_limit_usd = "Enter an amount of 0 or more";
   if (p.monthly_limit_usd !== null && p.monthly_limit_usd !== undefined && !MONEY_RE.test(p.monthly_limit_usd))
-    e.monthly_limit_usd = "금액을 입력하거나 월 한도를 끄세요";
+    e.monthly_limit_usd = "Enter an amount or turn off the monthly limit";
   const t = p.require_approval_over_usd;
-  if (t !== null && t !== undefined && !MONEY_RE.test(t)) e.require_approval_over_usd = "승인 기준 금액을 입력하세요";
+  if (t !== null && t !== undefined && !MONEY_RE.test(t)) e.require_approval_over_usd = "Enter the approval threshold amount";
   for (const r of p.skill_rules ?? []) {
     if (r.max_per_tx_usd !== null && r.max_per_tx_usd !== "" && !MONEY_RE.test(r.max_per_tx_usd))
-      e[`rule:${r.match}:${r.value}`] = "상한 금액이 올바르지 않습니다";
+      e[`rule:${r.match}:${r.value}`] = "Invalid cap amount";
   }
-  if (!(p.allowed_tokens ?? []).length) e.allowed_tokens = "결제 토큰을 하나 이상 고르세요";
+  if (!(p.allowed_tokens ?? []).length) e.allowed_tokens = "Choose at least one payment token";
   const w = p.time_window;
   if (w) {
-    if (w.start_hour === w.end_hour) e.time_window = "시작과 끝 시간이 같습니다";
-    if (!w.weekdays.length) e.time_window = "요일을 하나 이상 고르세요";
+    if (w.start_hour === w.end_hour) e.time_window = "Start and end times are the same";
+    if (!w.weekdays.length) e.time_window = "Choose at least one day";
   }
-  if (!(p.velocity_max_tx >= 1) || !(p.velocity_window_sec >= 1)) e.velocity = "1 이상이어야 합니다";
+  if (!(p.velocity_max_tx >= 1) || !(p.velocity_window_sec >= 1)) e.velocity = "Must be 1 or more";
   return e;
 }
 
@@ -120,12 +122,12 @@ function toUpdate(p: SpendPolicy): PolicyUpdate {
 }
 
 const SECTIONS: { key: string; label: string; pick: (p: SpendPolicy) => unknown }[] = [
-  { key: "enabled", label: "정책 사용", pick: (p) => p.enabled },
-  { key: "limits", label: "금액 한도", pick: (p) => [p.max_per_tx_usd, p.daily_limit_usd, p.monthly_limit_usd || null] },
-  { key: "approval", label: "승인 방식", pick: (p) => p.require_approval_over_usd || null },
+  { key: "enabled", label: "Policy enabled", pick: (p) => p.enabled },
+  { key: "limits", label: "Amount limits", pick: (p) => [p.max_per_tx_usd, p.daily_limit_usd, p.monthly_limit_usd || null] },
+  { key: "approval", label: "Approval mode", pick: (p) => p.require_approval_over_usd || null },
   {
     key: "scope",
-    label: "스킬 범위",
+    label: "Agent scope",
     pick: (p) => [
       p.default_skill_action,
       [...(p.skill_rules ?? [])]
@@ -133,10 +135,10 @@ const SECTIONS: { key: string; label: string; pick: (p: SpendPolicy) => unknown 
         .sort(),
     ],
   },
-  { key: "channels", label: "결제 경로", pick: (p) => Object.entries(p.channel_rules ?? {}).filter(([, v]) => v !== "allow").sort() },
-  { key: "time", label: "허용 시간대", pick: (p) => p.time_window ?? null },
-  { key: "tokens", label: "결제 토큰", pick: (p) => [...(p.allowed_tokens ?? [])].sort() },
-  { key: "velocity", label: "결제 빈도", pick: (p) => [p.velocity_max_tx, p.velocity_window_sec] },
+  { key: "channels", label: "Payment channels", pick: (p) => Object.entries(p.channel_rules ?? {}).filter(([, v]) => v !== "allow").sort() },
+  { key: "time", label: "Allowed hours", pick: (p) => p.time_window ?? null },
+  { key: "tokens", label: "Payment tokens", pick: (p) => [...(p.allowed_tokens ?? [])].sort() },
+  { key: "velocity", label: "Payment frequency", pick: (p) => [p.velocity_max_tx, p.velocity_window_sec] },
 ];
 
 function changedSections(a: SpendPolicy, b: SpendPolicy): string[] {
@@ -144,6 +146,7 @@ function changedSections(a: SpendPolicy, b: SpendPolicy): string[] {
 }
 
 export default function PolicyStudioPage() {
+  useDocumentTitle("Spend policy");
   const toast = useToast();
   const [studio, setStudio] = useState<PolicyStudio | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -173,13 +176,13 @@ export default function PolicyStudioPage() {
   if (loadError) {
     return (
       <div className="container page policy-page">
-        <Alert tone="danger" title="지출 정책을 불러오지 못했습니다">
+        <Alert tone="danger" title="Couldn't load the spend policy">
           {loadError}
         </Alert>
       </div>
     );
   }
-  if (!studio || !draft || !saved) return <PageLoader label="지출 정책을 불러오는 중…" />;
+  if (!studio || !draft || !saved) return <PageLoader label="Loading spend policy…" />;
 
   const set = (patch: Partial<SpendPolicy>) => setDraft((d) => (d ? { ...d, ...patch } : d));
   const apply = async () => {
@@ -189,7 +192,7 @@ export default function PolicyStudioPage() {
       const p = normalize(w.policy);
       setSaved(p);
       setDraft(p);
-      toast.success("지출 정책을 적용했습니다 — 다음 결제부터 가드가 이 정책으로 서명 여부를 정합니다");
+      toast.success("Spend policy applied — from the next payment on, the guard uses it to decide what to sign");
     } catch (e) {
       toast.error(errorMessage(e));
     } finally {
@@ -203,7 +206,7 @@ export default function PolicyStudioPage() {
       const p = normalize(w.policy);
       setSaved(p);
       setDraft(p);
-      toast.success("데모 기본 정책으로 되돌렸습니다");
+      toast.success("Reset to the demo default policy");
     } catch (e) {
       toast.error(errorMessage(e));
     } finally {
@@ -213,32 +216,33 @@ export default function PolicyStudioPage() {
 
   return (
     <div className="container page policy-page">
-      <nav className="g-crumb" aria-label="위치">
-        <Link to="/chat">← 대화형 에이전트</Link>
+      <nav className="g-crumb" aria-label="Breadcrumb">
+        <Link to={DELEGO.chat}>← Delego chat</Link>
         <span aria-hidden="true">/</span>
-        <span>지출 정책</span>
+        <span>Spend policy</span>
       </nav>
       <header className="page-head policy-head">
         <div>
-          <h1>지출 정책</h1>
+          <h1>Spend policy</h1>
           <p className="page-sub">
-            에이전트가 <strong>무엇을, 얼마까지</strong>(범위) 그리고 <strong>어느 경로로, 언제</strong>(방식) 살 수 있는지
-            정합니다. 정책은 결제 서명 직전에 내장 지출 가드가 검사하고, 정책을 바꾸는 일은 로그인한 사람만 할 수 있습니다.
+            Decide <strong>what and how much</strong> (scope) and <strong>through which channel and when</strong> (method) Delego can pay for the
+            tasks you delegate. The same policy covers the other channels of the account wallet (AgentPort web console, MCP, API and A2A requests).
+            The Spend Guard built into Delego checks it right before each payment is signed, and only a signed-in person can change it.
           </p>
         </div>
         <div className="page-head-actions policy-head-actions">
           <Badge tone={studio.llm.available ? "accent" : "neutral"} dot>
-            {studio.llm.available ? `자연어 해석: ${studio.llm.model}` : "자연어 해석: 규칙 기반"}
+            {studio.llm.available ? `Natural language: ${studio.llm.model}` : "Natural language: rule-based"}
           </Badge>
-          <LinkButton to="/chat/guard" variant="secondary" size="sm" icon="🛡">
-            지출 가드(결정·승인)
+          <LinkButton to={DELEGO.guard} variant="secondary" size="sm" icon="🛡">
+            Spend Guard console
           </LinkButton>
         </div>
       </header>
 
       {studio.wallet.frozen && (
-        <Alert tone="danger" title="지갑이 동결되어 있습니다">
-          지금은 정책과 관계없이 모든 결제 서명이 막혀 있습니다. <Link to="/chat/guard">지출 가드</Link>에서 동결을 해제하세요.
+        <Alert tone="danger" title="The wallet is frozen">
+          Every payment signature is blocked right now, whatever the policy says. Unfreeze it on the <Link to={DELEGO.wallet}>Wallet</Link> page.
         </Alert>
       )}
 
@@ -254,24 +258,26 @@ export default function PolicyStudioPage() {
         </aside>
       </div>
 
-      <div className={cx("policy-applybar", changed.length > 0 && "has-changes")} role="region" aria-label="정책 적용">
+      <div className={cx("policy-applybar", changed.length > 0 && "has-changes")} role="region" aria-label="Apply policy">
         <div className="policy-applybar-text">
           {changed.length ? (
             <>
-              <strong>변경 {changed.length}곳</strong>
-              <span className="muted"> · {changed.join(" · ")} — 적용 전까지는 저장된 정책이 그대로 쓰입니다</span>
+              <strong>
+                {changed.length} {changed.length === 1 ? "change" : "changes"}
+              </strong>
+              <span className="muted"> · {changed.join(" · ")} — the saved policy stays in effect until you apply</span>
             </>
           ) : (
-            <span className="muted">저장된 정책과 같습니다</span>
+            <span className="muted">Matches the saved policy</span>
           )}
-          {Object.keys(errors).length > 0 && <span className="policy-error-note"> · 고쳐야 할 값이 있습니다</span>}
+          {Object.keys(errors).length > 0 && <span className="policy-error-note"> · some values need fixing</span>}
         </div>
         <div className="policy-applybar-actions">
           <Button variant="ghost" size="sm" disabled={busy !== null} loading={busy === "reset"} onClick={() => void reset()}>
-            기본값으로
+            Reset to defaults
           </Button>
           <Button variant="secondary" size="sm" disabled={!changed.length || busy !== null} onClick={() => setDraft(saved)}>
-            되돌리기
+            Revert
           </Button>
           <Button
             size="sm"
@@ -279,7 +285,7 @@ export default function PolicyStudioPage() {
             loading={busy === "apply"}
             onClick={() => void apply()}
           >
-            정책 적용
+            Apply policy
           </Button>
         </div>
       </div>
@@ -340,7 +346,7 @@ function NaturalLanguage({
       const r = await api.draftPolicy(t, draft);
       setResult(r);
       onDraft(r.policy);
-      if (!r.changes.length) toast.error("바꿀 항목을 찾지 못했습니다 — 아래 안내를 참고해 다시 적어 주세요");
+      if (!r.changes.length) toast.error("Couldn't find anything to change — check the notes below and try rephrasing");
     } catch (e) {
       toast.error(errorMessage(e));
     } finally {
@@ -356,13 +362,13 @@ function NaturalLanguage({
 
   return (
     <Card
-      title="말로 정하기"
-      subtitle="원하는 지출 방식을 평소 말투로 적으면 정책 초안을 만듭니다. 초안은 아래 설정과 미리보기에 바로 반영되고, 적용을 눌러야 저장됩니다."
+      title="Describe it in words"
+      subtitle="Write how you want Delego to spend in plain words and get a draft policy. The draft shows up right away in the settings and preview below, and is saved only when you apply it."
       className="policy-card"
     >
       <div className="nl-box">
         <label className="sr-only" htmlFor="policy-nl">
-          지출 정책 설명
+          Describe your spend policy
         </label>
         <textarea
           id="policy-nl"
@@ -370,12 +376,12 @@ function NaturalLanguage({
           rows={3}
           value={text}
           maxLength={2000}
-          placeholder="예: 하루 3달러까지 쓰고, 이미지 생성은 매번 내 승인을 받아. 외부 MCP 에이전트는 결제 금지."
+          placeholder="e.g. Spend up to $3 a day, ask me before any image generation, block external MCP agents and require approval for A2A requests."
           onChange={(e) => setText(e.target.value)}
           onKeyDown={onKey}
         />
         <div className="nl-actions">
-          <div className="nl-examples" aria-label="예시 문장">
+          <div className="nl-examples" aria-label="Example sentences">
             {studio.examples.map((ex) => (
               <button
                 key={ex}
@@ -391,12 +397,12 @@ function NaturalLanguage({
             ))}
           </div>
           <Button onClick={() => void run()} loading={loading} disabled={!text.trim()} icon="✨">
-            초안 만들기
+            Create draft
           </Button>
         </div>
         {loading && (
           <p className="small muted" role="status">
-            {studio.llm.available ? `${studio.llm.model}가 문장을 정책 항목으로 바꾸는 중입니다 (10~40초)…` : "문장을 해석하는 중…"}
+            {studio.llm.available ? `${studio.llm.model} is turning your sentence into policy settings (10–40 s)…` : "Reading your sentence…"}
           </p>
         )}
       </div>
@@ -409,8 +415,8 @@ function DraftResult({ r }: { r: PolicyDraft }) {
   return (
     <div className="nl-result" role="status">
       <div className="nl-result-head">
-        <Badge tone={r.source === "llm" ? "accent" : "neutral"}>{r.source === "llm" ? `gemma4 해석 (${r.model})` : "규칙 기반 해석"}</Badge>
-        <span className="small muted">{(r.elapsed_ms / 1000).toFixed(1)}초</span>
+        <Badge tone={r.source === "llm" ? "accent" : "neutral"}>{r.source === "llm" ? `Parsed by gemma4 (${r.model})` : "Rule-based parsing"}</Badge>
+        <span className="small muted">{(r.elapsed_ms / 1000).toFixed(1)} s</span>
       </div>
       {r.explanation && <p className="nl-explain">{r.explanation}</p>}
       {r.changes.length > 0 ? (
@@ -420,13 +426,13 @@ function DraftResult({ r }: { r: PolicyDraft }) {
               <span className="nl-change-label">{c.label}</span>
               <span className="nl-before">{c.before}</span>
               <span aria-hidden="true">→</span>
-              <span className="sr-only">에서</span>
+              <span className="sr-only">to</span>
               <span className="nl-after">{c.after}</span>
             </li>
           ))}
         </ul>
       ) : (
-        <p className="small muted">바뀌는 항목이 없습니다.</p>
+        <p className="small muted">No changes.</p>
       )}
       {r.notes.length > 0 && (
         <ul className="nl-notes">
@@ -435,7 +441,7 @@ function DraftResult({ r }: { r: PolicyDraft }) {
           ))}
         </ul>
       )}
-      <p className="small muted">이전 문장으로 만든 초안 위에 이어서 적을 수 있습니다. 저장하려면 아래 ‘정책 적용’을 누르세요.</p>
+      <p className="small muted">You can keep adding sentences on top of this draft. To save it, click “Apply policy” below.</p>
     </div>
   );
 }
@@ -476,15 +482,15 @@ function LimitsCard({ draft, set, errors }: { draft: SpendPolicy; set: (p: Parti
   const mode = approvalMode(draft);
   const monthlyOn = draft.monthly_limit_usd !== null && draft.monthly_limit_usd !== undefined;
   return (
-    <Card title="금액 한도 · 승인 방식" subtitle="한도를 넘는 결제는 서명하지 않고, 승인 대상은 사람이 승인해야 서명합니다." className="policy-card">
+    <Card title="Amount limits & approval" subtitle="Payments over a limit are never signed; payments that need approval are signed only after a person approves them." className="policy-card">
       <div className="limits-grid">
-        <Field label="건당 한도" htmlFor="pol-tx" error={errors.max_per_tx_usd} hint="한 번에 결제할 수 있는 최대 금액">
+        <Field label="Per-transaction limit" htmlFor="pol-tx" error={errors.max_per_tx_usd} hint="Largest amount for a single payment">
           <MoneyInput id="pol-tx" value={draft.max_per_tx_usd} invalid={!!errors.max_per_tx_usd} onChange={(v) => set({ max_per_tx_usd: v })} />
         </Field>
-        <Field label="일일 한도" htmlFor="pol-day" error={errors.daily_limit_usd} hint="최근 24시간 누적">
+        <Field label="Daily limit" htmlFor="pol-day" error={errors.daily_limit_usd} hint="Total over the last 24 hours">
           <MoneyInput id="pol-day" value={draft.daily_limit_usd} invalid={!!errors.daily_limit_usd} onChange={(v) => set({ daily_limit_usd: v })} />
         </Field>
-        <Field label={<span className="field-with-toggle">월 한도 <Toggle checked={monthlyOn} label="월 한도 사용" onChange={(on) => set({ monthly_limit_usd: on ? "30.00" : null })} /></span>} htmlFor="pol-month" error={errors.monthly_limit_usd} hint="최근 30일 누적 (선택)">
+        <Field label={<span className="field-with-toggle">Monthly limit <Toggle checked={monthlyOn} label="Use a monthly limit" onChange={(on) => set({ monthly_limit_usd: on ? "30.00" : null })} /></span>} htmlFor="pol-month" error={errors.monthly_limit_usd} hint="Total over the last 30 days (optional)">
           <MoneyInput
             id="pol-month"
             value={draft.monthly_limit_usd ?? ""}
@@ -496,31 +502,31 @@ function LimitsCard({ draft, set, errors }: { draft: SpendPolicy; set: (p: Parti
       </div>
       <div className="pol-approval-row">
         <div className="pol-approval-label">
-          <strong>사람 승인</strong>
-          <span className="small muted">어떤 결제를 사람이 확인할지 정합니다</span>
+          <strong>Human approval</strong>
+          <span className="small muted">Choose which payments a person checks first</span>
         </div>
         <Segmented<Approval>
-          label="승인 방식"
+          label="Approval mode"
           value={mode}
           onChange={(m) =>
             set({ require_approval_over_usd: m === "none" ? null : m === "all" ? "0" : draft.require_approval_over_usd && Number(draft.require_approval_over_usd) > 0 ? draft.require_approval_over_usd : "0.08" })
           }
           options={[
-            { id: "none", label: "승인 없이 자동" },
-            { id: "threshold", label: "기준 금액 초과 시" },
-            { id: "all", label: "모든 결제" },
+            { id: "none", label: "Auto, no approval" },
+            { id: "threshold", label: "Over a threshold" },
+            { id: "all", label: "Every payment" },
           ]}
         />
         {mode === "threshold" && (
           <div className="pol-approval-amount">
             <MoneyInput
               id="pol-approval"
-              label="승인 기준 금액"
+              label="Approval threshold amount"
               value={draft.require_approval_over_usd ?? ""}
               invalid={!!errors.require_approval_over_usd}
               onChange={(v) => set({ require_approval_over_usd: v })}
             />
-            <span className="small muted">초과 결제는 승인 후 서명</span>
+            <span className="small muted">Payments above it are signed after approval</span>
           </div>
         )}
       </div>
@@ -528,7 +534,7 @@ function LimitsCard({ draft, set, errors }: { draft: SpendPolicy; set: (p: Parti
   );
 }
 
-// ---------------------------------------------------------------------------------------------- scope (범위)
+// ---------------------------------------------------------------------------------------------- scope
 function ActionPicker({
   value,
   onChange,
@@ -567,17 +573,17 @@ function ScopeCard({
   const update = (fn: (p: SpendPolicy) => SpendPolicy) => setDraft((d) => (d ? fn(d) : d));
   return (
     <Card
-      title="범위 — 무엇을 살 수 있나"
-      subtitle="카테고리와 에이전트마다 자동 결제·사람 승인·구매 금지를 고릅니다. 에이전트 규칙이 카테고리 규칙보다 우선합니다."
+      title="Scope — what Delego can buy"
+      subtitle="Choose auto-pay, pay after human approval or block for each category and agent. Agent rules take priority over category rules."
       className="policy-card"
     >
       <div className="scope-default">
         <div className="scope-default-label">
-          <strong>규칙이 없는 스킬</strong>
-          <span className="small muted">아래에서 따로 정하지 않은 모든 스킬에 적용</span>
+          <strong>Agents without a rule</strong>
+          <span className="small muted">Applies to every agent not set below</span>
         </div>
         <Segmented<PolicyAction>
-          label="규칙이 없는 스킬의 기본 동작"
+          label="Default action for agents without a rule"
           value={draft.default_skill_action ?? "allow"}
           onChange={(v) => update((p) => ({ ...p, default_skill_action: v }))}
           options={ACTIONS.map((a) => ({ id: a.id, label: a.label }))}
@@ -592,7 +598,9 @@ function ScopeCard({
               <details>
                 <summary>
                   <span className="scope-cat-name">{c.name}</span>
-                  <span className="small muted">에이전트 {c.agents.length}개</span>
+                  <span className="small muted">
+                    {c.agents.length} {c.agents.length === 1 ? "agent" : "agents"}
+                  </span>
                   <span className="scope-cat-eff">
                     <Badge tone={ACTION_BY_ID[rule?.action ?? draft.default_skill_action ?? "allow"].tone}>
                       {ACTION_BY_ID[rule?.action ?? draft.default_skill_action ?? "allow"].short}
@@ -614,9 +622,9 @@ function ScopeCard({
                           <span className="small muted">{a.samples.map((s) => formatUsd(s.amount)).join(" · ")}</span>
                         </div>
                         <ActionPicker
-                          label={`${a.name} 동작`}
+                          label={`${a.name} action`}
                           value={ar?.action ?? "inherit"}
-                          inherit="카테고리·기본 따름"
+                          inherit="Follow category/default"
                           onChange={(v) => update((p) => (v === "inherit" ? withRule(p, "agent", id, null) : withRule(p, "agent", id, { action: v })))}
                         />
                         <CapInput
@@ -624,7 +632,7 @@ function ScopeCard({
                           value={ar?.max_per_tx_usd ?? ""}
                           disabled={!ar || ar.action === "block"}
                           invalid={!!aErr}
-                          label={`${a.name} 건당 상한`}
+                          label={`${a.name} per-transaction cap`}
                           onChange={(v) => update((p) => withRule(p, "agent", id, { max_per_tx_usd: v || null }))}
                         />
                         <span className="scope-eff small" title={eff.source}>
@@ -637,9 +645,9 @@ function ScopeCard({
               </details>
               <div className="scope-cat-controls">
                 <ActionPicker
-                  label={`${c.name} 카테고리 동작`}
+                  label={`${c.name} category action`}
                   value={rule?.action ?? "inherit"}
-                  inherit="기본 따름"
+                  inherit="Follow default"
                   onChange={(v) => update((p) => (v === "inherit" ? withRule(p, "category", c.name, null) : withRule(p, "category", c.name, { action: v })))}
                 />
                 <CapInput
@@ -647,7 +655,7 @@ function ScopeCard({
                   value={rule?.max_per_tx_usd ?? ""}
                   disabled={!rule || rule.action === "block"}
                   invalid={!!capErr}
-                  label={`${c.name} 카테고리 건당 상한`}
+                  label={`${c.name} category per-transaction cap`}
                   onChange={(v) => update((p) => withRule(p, "category", c.name, { max_per_tx_usd: v || null }))}
                 />
               </div>
@@ -675,12 +683,12 @@ function CapInput({
   label: string;
 }) {
   return (
-    <div className={cx("cap-input", invalid && "is-invalid", disabled && "is-disabled")} title="이 대상만 따로 두는 건당 상한(선택)">
+    <div className={cx("cap-input", invalid && "is-invalid", disabled && "is-disabled")} title="Optional per-transaction cap for this item only">
       <span aria-hidden="true">≤ $</span>
       <input
         id={id}
         inputMode="decimal"
-        placeholder="상한"
+        placeholder="Cap"
         value={value}
         disabled={disabled}
         aria-label={label}
@@ -691,7 +699,7 @@ function CapInput({
   );
 }
 
-// ---------------------------------------------------------------------------------------------- method (방식)
+// ---------------------------------------------------------------------------------------------- method
 function MethodCard({
   studio,
   draft,
@@ -707,8 +715,8 @@ function MethodCard({
   const setW = (patch: Partial<TimeWindow>) => set({ time_window: { ...(w ?? DEFAULT_WINDOW), ...patch } });
   const tokens = draft.allowed_tokens ?? [];
   return (
-    <Card title="방식 — 어느 경로로, 언제 결제하나" subtitle="결제 요청이 들어온 경로와 시간에 따라 허용·승인·금지를 정합니다." className="policy-card">
-      <h3 className="policy-subhead">결제 경로</h3>
+    <Card title="Method — through which channel and when" subtitle="Choose allow, approval or block for payments based on the channel and time of the request." className="policy-card">
+      <h3 className="policy-subhead">Payment channels</h3>
       <ul className="channel-list">
         {studio.channels.map((ch) => {
           const v = (draft.channel_rules ?? {})[ch.id as PolicyChannel] ?? "allow";
@@ -719,7 +727,7 @@ function MethodCard({
                 <span className="small muted">{ch.help}</span>
               </div>
               <Segmented<PolicyAction>
-                label={`${ch.label} 결제`}
+                label={`${ch.label} payments`}
                 value={v}
                 onChange={(nv) => {
                   const next = { ...(draft.channel_rules ?? {}) };
@@ -735,14 +743,14 @@ function MethodCard({
       </ul>
 
       <h3 className="policy-subhead">
-        허용 시간대 <Toggle checked={!!w} label="허용 시간대 사용" onChange={(on) => set({ time_window: on ? DEFAULT_WINDOW : null })} />
+        Allowed hours <Toggle checked={!!w} label="Use allowed hours" onChange={(on) => set({ time_window: on ? DEFAULT_WINDOW : null })} />
       </h3>
       {w ? (
         <div className="window-box">
           <div className="window-hours">
             <label>
-              <span className="small muted">시작</span>
-              <select value={w.start_hour} onChange={(e) => setW({ start_hour: Number(e.target.value) })} aria-label="시작 시각">
+              <span className="small muted">Start</span>
+              <select value={w.start_hour} onChange={(e) => setW({ start_hour: Number(e.target.value) })} aria-label="Start time">
                 {Array.from({ length: 24 }, (_, h) => (
                   <option key={h} value={h}>
                     {String(h).padStart(2, "0")}:00
@@ -750,10 +758,10 @@ function MethodCard({
                 ))}
               </select>
             </label>
-            <span aria-hidden="true">~</span>
+            <span aria-hidden="true">–</span>
             <label>
-              <span className="small muted">끝</span>
-              <select value={w.end_hour} onChange={(e) => setW({ end_hour: Number(e.target.value) })} aria-label="끝 시각">
+              <span className="small muted">End</span>
+              <select value={w.end_hour} onChange={(e) => setW({ end_hour: Number(e.target.value) })} aria-label="End time">
                 {Array.from({ length: 24 }, (_, i) => i + 1).map((h) => (
                   <option key={h} value={h}>
                     {String(h).padStart(2, "0")}:00
@@ -761,9 +769,9 @@ function MethodCard({
                 ))}
               </select>
             </label>
-            <span className="small muted">한국 시간(KST){w.start_hour > w.end_hour ? " · 자정을 넘기는 시간대" : ""}</span>
+            <span className="small muted">Korea time (KST){w.start_hour > w.end_hour ? " · runs past midnight" : ""}</span>
           </div>
-          <div className="weekday-row" role="group" aria-label="요일">
+          <div className="weekday-row" role="group" aria-label="Days">
             {WEEKDAYS.map((d, i) => {
               const on = w.weekdays.includes(i);
               return (
@@ -780,26 +788,26 @@ function MethodCard({
             })}
           </div>
           <div className="window-outside">
-            <span className="small">시간대 밖의 결제는</span>
+            <span className="small">Outside these hours</span>
             <Segmented<TimeWindow["outside"]>
-              label="시간대 밖의 결제"
+              label="Payments outside allowed hours"
               value={w.outside}
               onChange={(v) => setW({ outside: v })}
               options={[
-                { id: "block", label: "차단" },
-                { id: "approval", label: "사람 승인" },
+                { id: "block", label: "Block" },
+                { id: "approval", label: "Human approval" },
               ]}
             />
           </div>
           {errors.time_window && <p className="field-error">{errors.time_window}</p>}
         </div>
       ) : (
-        <p className="small muted">언제든 결제할 수 있습니다. 켜면 정한 요일·시간에만 자동 결제합니다.</p>
+        <p className="small muted">Payments can happen at any time. Turn this on to auto-pay only on the chosen days and hours.</p>
       )}
 
-      <h3 className="policy-subhead">결제 수단과 빈도</h3>
+      <h3 className="policy-subhead">Payment tokens and frequency</h3>
       <div className="method-grid">
-        <Field label="결제 토큰" error={errors.allowed_tokens} hint="HashKey Chain 테스트넷(hashkey-testnet)">
+        <Field label="Payment tokens" error={errors.allowed_tokens} hint="HashKey Chain testnet (hashkey-testnet)">
           <div className="token-checks">
             {["USDC", "USDT"].map((t) => (
               <label key={t} className="checkbox">
@@ -813,28 +821,28 @@ function MethodCard({
             ))}
           </div>
         </Field>
-        <Field label="결제 빈도" error={errors.velocity} hint="에이전트가 짧은 시간에 결제를 몰아 하지 못하게 합니다">
+        <Field label="Payment frequency" error={errors.velocity} hint="Stops agents from firing off many payments in a short time">
           <div className="velocity-row">
             <input
               type="number"
               min={1}
               value={draft.velocity_window_sec}
-              aria-label="빈도 기준 시간(초)"
+              aria-label="Rate window (seconds)"
               onChange={(e) => set({ velocity_window_sec: Number(e.target.value) })}
             />
-            <span className="small">초에 최대</span>
+            <span className="small">sec, up to</span>
             <input
               type="number"
               min={1}
               value={draft.velocity_max_tx}
-              aria-label="최대 결제 건수"
+              aria-label="Maximum number of payments"
               onChange={(e) => set({ velocity_max_tx: Number(e.target.value) })}
             />
-            <span className="small">건</span>
+            <span className="small">payments</span>
           </div>
         </Field>
-        <Field label="정책 사용" hint={draft.enabled ? "정책에 맞는 결제만 서명합니다" : "꺼져 있으면 모든 결제를 막습니다"}>
-          <Toggle checked={draft.enabled} label="정책 사용" onChange={(on) => set({ enabled: on })} />
+        <Field label="Policy enabled" hint={draft.enabled ? "Signs only payments that match the policy" : "While off, every payment is blocked"}>
+          <Toggle checked={draft.enabled} label="Policy enabled" onChange={(on) => set({ enabled: on })} />
         </Field>
       </div>
     </Card>
@@ -869,9 +877,9 @@ function PreviewCard({
   }, [picked, data]);
 
   let body: ReactNode;
-  if (sim.stale) body = <Alert tone="warning">값을 고치면 미리보기가 다시 계산됩니다.</Alert>;
+  if (sim.stale) body = <Alert tone="warning">The preview updates once the values are fixed.</Alert>;
   else if (sim.error) body = <Alert tone="danger">{sim.error}</Alert>;
-  else if (!data) body = <p className="small muted">미리보기를 계산하는 중…</p>;
+  else if (!data) body = <p className="small muted">Calculating the preview…</p>;
   else
     body = (
       <>
@@ -886,7 +894,7 @@ function PreviewCard({
           <table className="sim-table">
             <thead>
               <tr>
-                <th scope="col">스킬 · 옵션</th>
+                <th scope="col">Agent · option</th>
                 {data.channels.map((c) => (
                   <th key={c.id} scope="col" title={c.label}>
                     {SHORT_CHANNEL[c.id] ?? c.label}
@@ -948,11 +956,11 @@ function PreviewCard({
                 ))}
               </ul>
             ) : (
-              <p className="small">모든 검사를 통과합니다.</p>
+              <p className="small">Passes every check.</p>
             )}
           </div>
         ) : (
-          <p className="small muted">칸을 누르면 그렇게 판정한 이유를 볼 수 있습니다.</p>
+          <p className="small muted">Click a cell to see the reasons behind the result.</p>
         )}
         <ul className="sim-describe">
           {data.describe.map((x) => (
@@ -960,15 +968,15 @@ function PreviewCard({
           ))}
         </ul>
         <p className="small muted">
-          오늘 24시간 지출 {formatUsd(data.context.spent_24h_usd)}을 반영해 계산했습니다(일일 한도). 실제 결제는 세션 예산·카트 만료·가맹점 서명까지 함께
-          검사합니다.
+          Calculated with {formatUsd(data.context.spent_24h_usd)} already spent in the last 24 hours (daily limit). Real payments are also checked
+          against the conversation budget, cart expiry and merchant signature.
         </p>
       </>
     );
   return (
     <Card
-      title="미리보기"
-      subtitle={`지금 정책 초안이면 마켓의 스킬 ${studio.catalog.agents.length}개를 경로별로 이렇게 처리합니다.`}
+      title="Preview"
+      subtitle={`With this draft, here is how the market's ${studio.catalog.agents.length} agents would be handled on each channel.`}
       className="policy-card preview-card"
     >
       <div className="sim-legend" aria-hidden="true">
@@ -984,4 +992,4 @@ function PreviewCard({
   );
 }
 
-const SHORT_CHANNEL: Record<string, string> = { chat: "대화", mcp: "MCP", openai: "OpenAI", web: "웹", api: "API" };
+const SHORT_CHANNEL: Record<string, string> = { chat: "Delego", a2a: "A2A", mcp: "MCP", openai: "OpenAI", web: "Web", api: "API" };

@@ -136,7 +136,7 @@ export function Spinner({ size = 16, label }: { size?: number; label?: string })
   );
 }
 
-export function PageLoader({ label = "불러오는 중…" }: { label?: string }) {
+export function PageLoader({ label = "Loading…" }: { label?: string }) {
   return (
     <div className="page-loader">
       <Spinner size={22} label={label} />
@@ -355,7 +355,7 @@ export function Modal({
       <div className={cx("modal", className)} role="dialog" aria-modal="true" aria-labelledby={titleId} ref={panel}>
         <header className="modal-head">
           <h2 id={titleId}>{title}</h2>
-          <button type="button" className="icon-btn" aria-label="닫기" onClick={onClose}>
+          <button type="button" className="icon-btn" aria-label="Close" onClick={onClose}>
             ×
           </button>
         </header>
@@ -388,7 +388,7 @@ export function Stat({
 
 export function CopyButton({
   text,
-  label = "복사",
+  label = "Copy",
   size = "sm",
   variant = "secondary",
 }: {
@@ -412,11 +412,11 @@ export function CopyButton({
       onClick={async () => {
         if (await copyText(text)) {
           setDone(true);
-          toast.success("클립보드에 복사했습니다");
-        } else toast.error("복사하지 못했습니다");
+          toast.success("Copied to clipboard");
+        } else toast.error("Couldn't copy");
       }}
     >
-      {done ? "복사됨" : label}
+      {done ? "Copied" : label}
     </Button>
   );
 }

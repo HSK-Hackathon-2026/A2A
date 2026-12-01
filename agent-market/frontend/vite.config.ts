@@ -2,7 +2,7 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
 const backend = process.env.BACKEND_URL ?? "http://localhost:4100";
-const proxied = ["/api", "/v1", "/webhooks", "/media", "/providers", "/.well-known", "/healthz", "/mcp"];
+const proxied = ["/api", "/v1", "/webhooks", "/media", "/providers", "/.well-known", "/healthz", "/mcp", "/a2a"];
 
 export default defineConfig({
   plugins: [react()],

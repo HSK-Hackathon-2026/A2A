@@ -13,31 +13,31 @@ export function ReceiptView({ receipt }: { receipt: Receipt }) {
   return (
     <div className="receipt">
       <p className="receipt-title">
-        <span aria-hidden="true">🧾</span> HSP 결제 영수증
+        <span aria-hidden="true">🧾</span> HSP payment receipt
       </p>
       <dl className="kv-grid">
-        <KV label="결제 금액">
+        <KV label="Amount">
           <Money value={receipt.amount} strong /> <span className="muted">{receipt.token ?? receipt.currency}</span>
         </KV>
-        <KV label="가맹점">{receipt.merchant ?? "—"}</KV>
-        <KV label="결제자">
-          <Hash value={receipt.payer} label="결제자 주소" />
+        <KV label="Merchant">{receipt.merchant ?? "—"}</KV>
+        <KV label="Payer">
+          <Hash value={receipt.payer} label="Payer address" />
         </KV>
-        <KV label="수신 주소">
-          <Hash value={receipt.pay_to} label="수신 주소" />
+        <KV label="Pay-to address">
+          <Hash value={receipt.pay_to} label="Pay-to address" />
         </KV>
-        <KV label="트랜잭션">
+        <KV label="Transaction">
           <TxHash hash={receipt.tx_hash} flowId={receipt.flow_id} />
         </KV>
-        <KV label="HSP 상태">
+        <KV label="HSP status">
           <HspStatusBadge status={receipt.status} />
         </KV>
-        <KV label="네트워크">
+        <KV label="Network">
           {receipt.network ?? "—"} {receipt.chain && <span className="muted">({receipt.chain})</span>}
         </KV>
-        <KV label="결제 시각">{formatDateTime(receipt.paid_at)}</KV>
+        <KV label="Paid at">{formatDateTime(receipt.paid_at)}</KV>
       </dl>
-      <FlowLink flowId={receipt.flow_id}>HSP Gateway 탐색기에서 결제 흐름 보기</FlowLink>
+      <FlowLink flowId={receipt.flow_id}>View the payment flow in the HSP Gateway explorer</FlowLink>
     </div>
   );
 }
@@ -47,7 +47,7 @@ export function RefundView({ refund }: { refund: Refund }) {
   return (
     <div className={ok ? "refund refund-ok" : "refund refund-fail"}>
       <p className="refund-title">
-        <span aria-hidden="true">↩️</span> {ok ? "자동 환불 완료" : `환불 ${refund.status ?? "실패"}`}
+        <span aria-hidden="true">↩️</span> {ok ? "Refunded automatically" : `Refund ${refund.status ?? "failed"}`}
         {refund.amount && (
           <>
             {" "}
@@ -57,7 +57,7 @@ export function RefundView({ refund }: { refund: Refund }) {
       </p>
       {refund.tx_hash && (
         <p className="refund-tx">
-          환불 트랜잭션 <TxHash hash={refund.tx_hash} label="환불 트랜잭션" />
+          Refund transaction <TxHash hash={refund.tx_hash} label="Refund transaction" />
         </p>
       )}
       {refund.error && <p className="danger-text small">{refund.error}</p>}
@@ -74,7 +74,7 @@ export function CallOutcome({ job }: { job: CallJob }) {
         <CallStatusBadge status={job.status} />
         {job.status === "succeeded" && (
           <span className="outcome-meta">
-            <Money value={amount} strong /> 결제 · 실행 {formatMs(job.duration_ms)}
+            <Money value={amount} strong /> paid · ran in {formatMs(job.duration_ms)}
             {job.quote?.detail && <span className="muted"> · {job.quote.detail}</span>}
           </span>
         )}
@@ -83,7 +83,7 @@ export function CallOutcome({ job }: { job: CallJob }) {
       {job.status === "succeeded" && <ResultView result={job.result} />}
 
       {job.status === "agent_failed" && (
-        <Alert tone="danger" title="에이전트 실행 실패 — 결제 금액을 자동 환불합니다">
+        <Alert tone="danger" title="The agent failed — the payment is refunded automatically">
           {job.error}
         </Alert>
       )}
@@ -92,7 +92,7 @@ export function CallOutcome({ job }: { job: CallJob }) {
       {job.status === "blocked" && (
         <Alert
           tone="danger"
-          title={job.decision?.execution_status === "rejected" ? "승인이 거절되어 결제하지 않았습니다" : "지출 정책 가드가 서명을 차단했습니다"}
+          title={job.decision?.execution_status === "rejected" ? "Approval was rejected, so nothing was paid" : "Spend Guard blocked the signature"}
         >
           <p>{job.decision?.summary ?? job.error}</p>
           {job.decision?.violations && job.decision.violations.length > 0 && (
@@ -104,23 +104,23 @@ export function CallOutcome({ job }: { job: CallJob }) {
               ))}
             </p>
           )}
-          <p className="small">지갑 키는 서명하지 않았고, 온체인 결제도 발생하지 않았습니다.</p>
+          <p className="small">The wallet key did not sign, and no on-chain payment was made.</p>
         </Alert>
       )}
       {job.status === "approval_pending" && (
-        <Alert tone="warning" title="사람 승인 대기 중">
-          {job.decision?.summary ?? job.error} —{" "}
-          <Link to={guardLink({ tab: "approvals", approval: job.decision?.approval_id })}>지출 가드 · 승인</Link> 에서 승인하면 결제가 실행됩니다.
+        <Alert tone="warning" title="Waiting for human approval">
+          {job.decision?.summary ?? job.error} — approve it in{" "}
+          <Link to={guardLink({ tab: "approvals", approval: job.decision?.approval_id })}>Spend Guard · Approvals</Link> to run the payment.
         </Alert>
       )}
       {job.status === "price_exceeded" && (
-        <Alert tone="danger" title="가격 상한 초과로 결제하지 않았습니다">
+        <Alert tone="danger" title="Price cap exceeded, so nothing was paid">
           {job.error}
         </Alert>
       )}
       {(job.status === "payment_failed" || job.status === "error") && (
-        <Alert tone="danger" title={job.status === "payment_failed" ? "HSP 결제 실패" : "호출 오류"}>
-          {job.error ?? "알 수 없는 오류"}
+        <Alert tone="danger" title={job.status === "payment_failed" ? "HSP payment failed" : "Call error"}>
+          {job.error ?? "Unknown error"}
         </Alert>
       )}
 

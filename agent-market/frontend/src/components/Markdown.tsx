@@ -7,7 +7,7 @@ function markBroken(img: HTMLImageElement): void {
   img.dataset.broken = "1";
   const note = document.createElement("span");
   note.className = "md-img-broken";
-  note.textContent = `🖼️ 이미지를 불러오지 못했습니다${img.alt ? ` — ${img.alt}` : ""}`;
+  note.textContent = `🖼️ Couldn't load the image${img.alt ? ` — ${img.alt}` : ""}`;
   img.replaceWith(note);
 }
 
@@ -54,12 +54,12 @@ function useDocEnhancements(ref: RefObject<HTMLElement | null>, html: string): v
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "md-code-copy";
-      btn.textContent = "복사";
-      btn.setAttribute("aria-label", `${lang ?? "코드"} 블록 복사`);
+      btn.textContent = "Copy";
+      btn.setAttribute("aria-label", `Copy ${lang ?? "code"} block`);
       btn.addEventListener("click", async () => {
         const ok = await copyText(code?.textContent ?? pre.textContent ?? "");
-        btn.textContent = ok ? "복사됨" : "복사 실패";
-        timers.push(window.setTimeout(() => (btn.textContent = "복사"), 1500));
+        btn.textContent = ok ? "Copied" : "Copy failed";
+        timers.push(window.setTimeout(() => (btn.textContent = "Copy"), 1500));
       });
       bar.append(label, btn);
       pre.replaceWith(wrap);

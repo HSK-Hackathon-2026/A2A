@@ -29,30 +29,30 @@ export function GuardCheckList({ checks, initialView }: { checks: PolicyCheck[];
   );
   const shown = view === "issues" ? ordered.filter((c) => !c.ok) : ordered;
 
-  if (!checks.length) return <p className="muted small">검사 기록이 없습니다.</p>;
+  if (!checks.length) return <p className="muted small">No checks recorded.</p>;
 
   return (
     <div className="g-checks-wrap">
       <div className="g-checks-bar">
         <p className="g-checks-summary">
-          규칙 <strong>{checks.length}</strong>개 중 <strong>{counts.ok}</strong>개 통과
-          {counts.fail > 0 && <span className="g-count is-fail">차단 {counts.fail}</span>}
-          {counts.warn > 0 && <span className="g-count is-warn">승인 필요 {counts.warn}</span>}
-          {counts.info > 0 && <span className="g-count is-info">정보 {counts.info}</span>}
+          <strong>{counts.ok}</strong> of <strong>{checks.length}</strong> rules passed
+          {counts.fail > 0 && <span className="g-count is-fail">Blocked {counts.fail}</span>}
+          {counts.warn > 0 && <span className="g-count is-warn">Needs approval {counts.warn}</span>}
+          {counts.info > 0 && <span className="g-count is-info">Info {counts.info}</span>}
         </p>
         {issues > 0 && checks.length > issues && (
           <Segmented<View>
-            label="검사 결과 보기"
+            label="Check results view"
             value={view}
             onChange={setView}
             options={[
-              { id: "all", label: "전체" },
-              { id: "issues", label: `위반만 ${issues}` },
+              { id: "all", label: "All" },
+              { id: "issues", label: `Violations only ${issues}` },
             ]}
           />
         )}
       </div>
-      <ul className="g-checks" aria-label="정책 규칙 검사 결과">
+      <ul className="g-checks" aria-label="Policy rule check results">
         {shown.map((c, i) => {
           const st = checkState(c);
           return (
@@ -64,11 +64,11 @@ export function GuardCheckList({ checks, initialView }: { checks: PolicyCheck[];
                 <div className="g-check-head">
                   <span className="g-check-name">{c.name || violationName(c)}</span>
                   <code className="g-check-code">{c.code}</code>
-                  {c.ok && c.detail && c.detail !== "통과" && <span className="g-check-inline">{c.detail}</span>}
+                  {c.ok && c.detail && !/^(passed|\uD1B5\uACFC)$/i.test(c.detail) && <span className="g-check-inline">{c.detail}</span>}
                   <span className="g-check-sev">
                     <SeverityBadge severity={c.severity} passed={c.ok} />
                   </span>
-                  <span className="sr-only">결과: {CHECK_STATE_TEXT[st]}</span>
+                  <span className="sr-only">Result: {CHECK_STATE_TEXT[st]}</span>
                 </div>
                 {!c.ok && c.detail && <p className="g-check-detail">{c.detail}</p>}
               </div>
@@ -96,7 +96,7 @@ export function ViolationChips({ violations, max = 3 }: { violations: PolicyChec
                 {kind === "approval" ? "✋" : "⛔"}
               </span>
             )}
-            <span className="sr-only">{kind === "approval" ? "승인 필요: " : kind === "block" ? "차단: " : "정보: "}</span>
+            <span className="sr-only">{kind === "approval" ? "Needs approval: " : kind === "block" ? "Blocked: " : "Info: "}</span>
             {violationName(v)}
           </span>
         );

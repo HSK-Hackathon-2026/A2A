@@ -16,19 +16,43 @@ SCENES = ["mountains", "city", "sea", "space", "forest", "desert", "snow", "abst
 TIMES = ["day", "sunset", "night", "dawn"]
 SUBJECTS = ["cat", "dog", "rocket", "tree", "house", "car", "robot", "heart", "star", "coin", "none"]
 
+# Keyword tables for the fallback spec (language data): English and Korean words, so prompts in either language
+# (e.g. a sentence Delego has just translated into Korean) still pick a matching subject, scene and time of day.
+# English words match whole words (see _mentions); Korean words match inside a word, where particles attach.
 KEYWORDS = {
-    "cat": ["고양이", "cat", "냥"], "dog": ["강아지", "개", "dog", "puppy"], "rocket": ["로켓", "rocket", "우주선"],
-    "tree": ["나무", "tree", "숲"], "house": ["집", "house", "home", "마을"], "car": ["자동차", "car", "차"],
-    "robot": ["로봇", "robot", "에이전트", "agent", "ai"], "heart": ["사랑", "하트", "love", "heart"],
-    "coin": ["코인", "결제", "coin", "money", "돈", "스테이블", "usdc"], "star": ["별", "star"],
+    "cat": ["고양이", "cat", "kitten", "kitty", "냥"],
+    "dog": ["강아지", "개", "dog", "puppy", "puppies"],
+    "rocket": ["로켓", "rocket", "spaceship", "우주선"],
+    "tree": ["나무", "tree", "숲"],
+    "house": ["집", "house", "home", "cottage", "마을"],
+    "car": ["자동차", "car", "차"],
+    "robot": ["로봇", "robot", "에이전트", "agent", "ai"],
+    "heart": ["사랑", "하트", "love", "heart"],
+    "coin": ["코인", "결제", "coin", "money", "payment", "stablecoin", "돈", "스테이블", "usdc"],
+    "star": ["별", "star"],
 }
 SCENE_KEYWORDS = {
-    "mountains": ["산", "mountain", "등산", "알프스"], "city": ["도시", "city", "서울", "빌딩", "야경"],
-    "sea": ["바다", "sea", "ocean", "해변", "beach", "제주", "파도"], "space": ["우주", "space", "은하", "galaxy", "행성"],
-    "forest": ["숲", "forest", "정글"], "desert": ["사막", "desert"], "snow": ["눈", "snow", "겨울", "winter"],
+    "mountains": ["산", "mountain", "hill", "alps", "등산", "알프스"],
+    "city": ["도시", "city", "cities", "town", "street", "skyline", "building", "서울", "빌딩", "야경"],
+    "sea": ["바다", "sea", "ocean", "beach", "wave", "해변", "제주", "파도"],
+    "space": ["우주", "space", "galaxy", "galaxies", "planet", "은하", "행성"],
+    "forest": ["숲", "forest", "jungle", "woods", "정글"],
+    "desert": ["사막", "desert"],
+    "snow": ["눈", "snow", "snowy", "winter", "겨울"],
 }
-TIME_KEYWORDS = {"night": ["밤", "night", "야경", "달"], "sunset": ["노을", "sunset", "석양", "저녁"],
-                 "dawn": ["새벽", "dawn", "아침"]}
+TIME_KEYWORDS = {"night": ["밤", "night", "moon", "midnight", "야경", "달"],
+                 "sunset": ["노을", "sunset", "evening", "dusk", "석양", "저녁"],
+                 "dawn": ["새벽", "dawn", "sunrise", "morning", "아침"]}
+
+
+def _mentions(text: str, word: str) -> bool:
+    """English keywords match whole words, plural -s/-es included ("ai" is not in "mountain", "cat" not in
+    "category", "car" not in "card"); Korean keywords match inside a word."""
+    if word.isascii():
+        return re.search(rf"\b{re.escape(word)}(?:s|es)?\b", text) is not None
+    return word in text
+
+
 PALETTES = {
     "day": ["#8EC5FF", "#E0F2FF", "#4C8C4A", "#2F5D3A"],
     "sunset": ["#FF7E5F", "#FEB47B", "#6A3093", "#2C2A4A"],
@@ -42,7 +66,7 @@ def fallback_spec(prompt: str) -> dict[str, Any]:
 
     def pick(table: dict[str, list[str]], default: str) -> str:
         for k, words in table.items():
-            if any(w in p for w in words):
+            if any(_mentions(p, w) for w in words):
                 return k
         return default
 

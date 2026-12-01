@@ -1,4 +1,4 @@
-"""Agent Market E2E: price lists, x402/HSP paid calls via the Spend Guard, uploads, refunds, settlement, chat."""
+"""AgentPort E2E: price lists, x402/HSP paid calls via the Spend Guard, uploads, refunds, settlement, Delego chat."""
 import time
 
 import httpx
@@ -13,7 +13,7 @@ def test_catalogue_and_price_lists(stack):
             "unit-converter"} <= ids
     img = next(a for a in agents if a["id"] == "image-gen")
     assert [r["total"] for r in img["price_list"]] == ["0.044", "0.088", "1.32"]
-    q = httpx.post(f"{base}/api/v1/agents/translator/quote", json={"input": {"text": "가" * 2500, "target_lang": "en"}}).json()
+    q = httpx.post(f"{base}/api/v1/agents/translator/quote", json={"input": {"text": "a" * 2500, "target_lang": "ko"}}).json()
     assert q["base"] == "0.03" and q["total"] == "0.033"
     card = httpx.get(f"{base}/.well-known/agent-card.json").json()
     assert "X-HSP-Payment" in card["payment"]["headers"] and card["payment"]["mcp"].endswith("/mcp")
@@ -29,7 +29,7 @@ def test_unpaid_invoke_returns_402_with_cart_mandate(stack):
     assert acc["amount"] == "0.011" and acc["extra"]["flow_id"] and body["retry"]["header"] == "X-HSP-Payment"
     flow = httpx.get(f"{stack['gw'].url}/api/v1/payment/flow/{acc['extra']['flow_id']}").json()["data"]
     labels = [i["label"] for i in flow["cart_mandate"]["contents"]["payment_request"]["details"]["display_items"]]
-    assert "웹 검색 에이전트" in labels[0]
+    assert "Web search agent" in labels[0]
     # retry without paying -> still 402 pending
     r2 = httpx.post(f"{base}/api/v1/agents/web-search/invoke", json={"input": {"query": "x402"}},
                     headers={"X-HSP-Payment": body["payment_id"]})
@@ -38,7 +38,7 @@ def test_unpaid_invoke_returns_402_with_cart_mandate(stack):
 
 def test_paid_call_through_guard(stack):
     c = login(stack["market"].url)
-    res = c.post("/api/v1/me/calls", json={"agent_id": "web-search", "input": {"query": "스테이블코인 결제"}, "wait": True}).json()
+    res = c.post("/api/v1/me/calls", json={"agent_id": "web-search", "input": {"query": "stablecoin payments"}, "wait": True}).json()
     assert res["status"] == "succeeded", res
     assert res["result"]["results"] and res["receipt"]["tx_hash"] and res["receipt"]["amount"] == "0.011"
     steps = [e["step"] for e in res["events"]]
@@ -52,13 +52,13 @@ def test_paid_call_through_guard(stack):
 
 def test_guard_blocks_ultra_image_and_requires_approval(stack):
     c = login(stack["market"].url)
-    blocked = c.post("/api/v1/me/calls", json={"agent_id": "image-gen", "input": {"prompt": "포스터", "quality": "ultra"},
+    blocked = c.post("/api/v1/me/calls", json={"agent_id": "image-gen", "input": {"prompt": "a poster", "quality": "ultra"},
                                                "wait": True}).json()
     assert blocked["status"] == "blocked"
     assert "PER_TX_LIMIT" in {v["code"] for v in blocked["decision"]["violations"]}
     assert blocked["decision"]["signature"] is None
     # HD image costs $0.088 (incl. fee) > approval threshold $0.08 → human approval required
-    job = c.post("/api/v1/me/calls", json={"agent_id": "image-gen", "input": {"prompt": "밤하늘 도시", "quality": "hd"}}).json()
+    job = c.post("/api/v1/me/calls", json={"agent_id": "image-gen", "input": {"prompt": "a city under the night sky", "quality": "hd"}}).json()
     end = time.time() + 30
     approval = None
     while time.time() < end and not approval:
@@ -81,7 +81,7 @@ def test_python_upload_http_agent_and_refund(stack):
     assert bad.status_code == 400 and "issues" in bad.json()["detail"]
     code = "def run(input):\n    if input.get('fail'):\n        raise ValueError('boom')\n    return {'echo': input.get('x')}\n"
     r = c.post("/api/v1/agents", json={"kind": "python", "name": "Echo Fail", "pricing": {"model": "per_call", "price": "0.02"},
-                                       "code": code, "sample_input": {"x": 1}, "category": "테스트"})
+                                       "code": code, "sample_input": {"x": 1}, "category": "Test"})
     assert r.status_code == 201, r.text
     aid = r.json()["agent"]["id"]
     u = login(stack["market"].url)
@@ -113,7 +113,7 @@ def test_settlement_pays_providers_on_chain(stack):
 def test_chat_fallback_buys_skill(stack):
     c = login(stack["market"].url)
     s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.50"}).json()
-    run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages", json={"text": "'안녕하세요' 를 영어로 번역해줘"}).json()
+    run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages", json={"text": "Translate 'Hello' into Korean"}).json()
     end = time.time() + 60
     events = []
     while time.time() < end:
@@ -125,9 +125,9 @@ def test_chat_fallback_buys_skill(stack):
     types = [e["type"] for e in events]
     assert "tool_result" in types and "assistant" in types and "spend" in types, types
     call = next(e for e in events if e["type"] == "tool_result")
-    assert call["status"] == "succeeded" and call["agent_id"] == "translator" and call["mode"] == "native"
-    assert call["receipt"]["txHash"].startswith("0x")
-    assert any(e["type"] == "mcp" and e.get("method") == "tools/list" for e in events)       # skills bought over MCP
+    assert call["status"] == "succeeded" and call["agent_id"] == "translator" and call["mode"] == "a2a"
+    assert call["receipt"]["txHash"].startswith("0x") and call["a2a"]["paymentStatus"] == "payment-completed"
+    assert any(e["type"] == "a2a" and e.get("method") == "agent-cards" for e in events)    # Delego delegates over A2A
     budget = next(e for e in events if e["type"] == "budget")["budget"]
     assert float(budget["spent_usd"]) > 0
     msgs = c.get(f"/api/v1/chat/sessions/{s['id']}").json()["messages"]
@@ -137,10 +137,10 @@ def test_chat_fallback_buys_skill(stack):
 def test_session_budget_blocks(stack):
     c = login(stack["market"].url)
     s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.05"}).json()
-    r1 = c.post("/api/v1/me/calls", json={"agent_id": "image-gen", "input": {"prompt": "고양이"}, "scope_id": s["scope_id"],
+    r1 = c.post("/api/v1/me/calls", json={"agent_id": "image-gen", "input": {"prompt": "a cat"}, "scope_id": s["scope_id"],
                                           "wait": True}).json()
     assert r1["status"] == "succeeded"
-    r2 = c.post("/api/v1/me/calls", json={"agent_id": "image-gen", "input": {"prompt": "강아지"}, "scope_id": s["scope_id"],
+    r2 = c.post("/api/v1/me/calls", json={"agent_id": "image-gen", "input": {"prompt": "a puppy"}, "scope_id": s["scope_id"],
                                           "wait": True}).json()
     assert r2["status"] == "blocked" and "SCOPE_BUDGET" in {v["code"] for v in r2["decision"]["violations"]}
     img = httpx.get(r1["result"]["image_url"])

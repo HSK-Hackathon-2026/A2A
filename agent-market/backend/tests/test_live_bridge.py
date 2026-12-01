@@ -1,4 +1,4 @@
-"""Agent Market in live mode (HSP_MODE=live) behind the live bridge, the topology used against HashKey's real HSP.
+"""AgentPort in live mode (HSP_MODE=live) behind the live bridge, the topology used against HashKey's real HSP.
 
     market (HSP_MODE=live, HSP_APP_KEY…) ─▶ bridge (HSP_UPSTREAM_URL, HSP_PROXY_URL) ─▶ "HSP" ─▶ HashKey Chain
                                               └ refunds / settlements ─▶ bridge relayer ─▶ HashKey Chain
@@ -46,16 +46,16 @@ def live(tmp_path_factory):
     fake = FakeHskChain()
     hsp, hsp_relayer = _gateway(tmp_path_factory.mktemp("hsp"), fake)
     priv, pub = es256k.generate_keypair()  # merchant onboarding at HashKey: our ES256K public key → app credentials
-    m = httpx.post(f"{hsp.url}/sandbox/merchants", json={"merchant_name": "Agent Market",
+    m = httpx.post(f"{hsp.url}/sandbox/merchants", json={"merchant_name": "AgentPort",
                                                         "public_key_pem": pub}).json()["data"]
     key_path = tmp_path_factory.mktemp("secrets") / "merchant_private_key.pem"
     key_path.write_text(priv)
     proxy = RecordingProxy().start()
     bridge, bridge_relayer = _gateway(tmp_path_factory.mktemp("bridge"), fake, upstream_url=hsp.url,
                                       upstream_proxy=proxy.url, upstream_credentials=(m["app_key"], m["app_secret"]))
-    # dev-all.sh runs the bridge on the gateway's own data dir, which still lists the sandbox-era "Agent Market"
+    # dev-all.sh runs the bridge on the gateway's own data dir, which still lists the sandbox-era "AgentPort"
     # under another key: the guard must keep trusting only the merchant key we onboarded at HashKey
-    stale = httpx.post(f"{bridge.url}/sandbox/merchants", json={"merchant_name": "Agent Market",
+    stale = httpx.post(f"{bridge.url}/sandbox/merchants", json={"merchant_name": "AgentPort",
                                                                "public_key_pem": es256k.generate_keypair()[1]})
     assert stale.status_code == 200, stale.text
     env = {"HSP_MODE": "live", "HSP_APP_KEY": m["app_key"], "HSP_APP_SECRET": m["app_secret"],
@@ -106,7 +106,7 @@ def test_live_mode_pays_refunds_and_settles_through_the_bridge(live):
     fake.mint(USDC, wallet, to_units("1", 6))
 
     # 1) paid call: Cart Mandate created at HSP, guard signs the Payment Mandate, HSP's relayer executes it
-    ok = demo.post("/api/v1/me/calls", json={"agent_id": "web-search", "input": {"query": "실연동"},
+    ok = demo.post("/api/v1/me/calls", json={"agent_id": "web-search", "input": {"query": "live integration"},
                                              "wait": True}).json()
     assert ok["status"] == "succeeded", ok
     t, pay = _tx(fake, ok["receipt"]["tx_hash"])
@@ -116,7 +116,7 @@ def test_live_mode_pays_refunds_and_settles_through_the_bridge(live):
     # 2) the provider's code fails: the treasury refunds the payer; HSP has no refund API, the bridge relays it
     prov = login(base, "provider", "provider1234")
     code = "def run(input):\n    if input.get('fail'):\n        raise ValueError('boom')\n    return {'ok': True}\n"
-    reg = prov.post("/api/v1/agents", json={"kind": "python", "name": "Live Fail", "category": "테스트",
+    reg = prov.post("/api/v1/agents", json={"kind": "python", "name": "Live Fail", "category": "Test",
                                             "pricing": {"model": "per_call", "price": "0.02"}, "code": code,
                                             "sample_input": {"x": 1}})
     assert reg.status_code == 201, reg.text

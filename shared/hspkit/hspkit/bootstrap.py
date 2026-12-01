@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -62,7 +63,11 @@ async def ensure_wallet(guard: GuardClient, data_dir: Path, key: str, label: str
 
 async def ensure_merchant(*, gateway_url: str, data_dir: Path, name: str, webhook_url: str | None,
                           pay_to: str, methods: str = "hashkey-testnet:USDC,hashkey-testnet:USDT",
-                          mode: str = "sandbox", env_prefix: str = "HSP") -> MerchantConfig:
+                          mode: str = "sandbox", env_prefix: str = "HSP",
+                          previous_names: Sequence[str] = ()) -> MerchantConfig:
+    """Sandbox: reuse (or register) the merchant at the gateway. ``previous_names``: names this merchant was registered
+    under before — their saved credentials are reused and the gateway record is renamed in place (same app_key, so
+    earlier flows stay queryable); a gateway that cannot rename gets a fresh registration under ``name``."""
     toks = parse_method_list(methods)
     if mode == "live":
         def env(k: str) -> str:
@@ -79,16 +84,44 @@ async def ensure_merchant(*, gateway_url: str, data_dir: Path, name: str, webhoo
 
     path = data_dir / f"hsp-merchant-{slugify(name)}.json"
     saved = _read(path)
+    legacy: Path | None = None
+    if not saved.get("app_key"):
+        for old in previous_names:
+            old_path = data_dir / f"hsp-merchant-{slugify(old)}.json"
+            if old != name and old_path != path and _read(old_path).get("app_key"):
+                saved, legacy = _read(old_path), old_path
+                break
     base = gateway_url.rstrip("/")
     async with httpx.AsyncClient(timeout=10) as c:
         if saved.get("app_key") and saved.get("gateway_url") == base and saved.get("pay_to") == pay_to:
             r = await c.get(f"{base}/sandbox/merchants/{saved['app_key']}")
             if r.status_code == 200:
-                if r.json().get("webhook_url") != webhook_url:
-                    await c.put(f"{base}/sandbox/merchants/{saved['app_key']}", json={"webhook_url": webhook_url})
-                return MerchantConfig(base_url=base, app_key=saved["app_key"], app_secret=saved["app_secret"],
-                                      merchant_name=saved["merchant_name"], private_key_pem=saved["private_key_pem"],
-                                      pay_to=saved["pay_to"], methods=toks)
+                cur = r.json()
+                patch: dict[str, Any] = {}
+                if cur.get("webhook_url") != webhook_url:
+                    patch["webhook_url"] = webhook_url
+                if cur.get("merchant_name") != name:
+                    patch["merchant_name"] = name
+                renamed = True
+                if patch:
+                    p = await c.put(f"{base}/sandbox/merchants/{saved['app_key']}", json=patch)
+                    if "merchant_name" in patch:
+                        renamed = p.status_code < 300 and (p.json() or {}).get("merchant_name") == name
+                        if renamed:
+                            log.info("renamed sandbox merchant %s → %s (%s)", cur.get("merchant_name"), name,
+                                     saved["app_key"])
+                        else:
+                            log.warning("could not rename sandbox merchant %s → %s: HTTP %s — registering anew",
+                                        cur.get("merchant_name"), name, p.status_code)
+                if renamed:
+                    if saved.get("merchant_name") != name or legacy:
+                        saved = {**saved, "merchant_name": name}
+                        _write(path, saved)
+                        if legacy:
+                            legacy.unlink(missing_ok=True)
+                    return MerchantConfig(base_url=base, app_key=saved["app_key"], app_secret=saved["app_secret"],
+                                          merchant_name=name, private_key_pem=saved["private_key_pem"],
+                                          pay_to=saved["pay_to"], methods=toks)
         priv, pub = es256k.generate_keypair()
         r = await c.post(f"{base}/sandbox/merchants", json={
             "merchant_name": name, "public_key_pem": pub, "webhook_url": webhook_url, "pay_to": [pay_to],
@@ -100,6 +133,8 @@ async def ensure_merchant(*, gateway_url: str, data_dir: Path, name: str, webhoo
     saved = {"gateway_url": base, "app_key": d["app_key"], "app_secret": d["app_secret"], "merchant_name": name,
              "private_key_pem": priv, "pay_to": pay_to}
     _write(path, saved)
+    if legacy:
+        legacy.unlink(missing_ok=True)
     log.info("registered sandbox merchant %s (%s)", name, d["app_key"])
     return MerchantConfig(base_url=base, app_key=d["app_key"], app_secret=d["app_secret"], merchant_name=name,
                           private_key_pem=priv, pay_to=pay_to, methods=toks)

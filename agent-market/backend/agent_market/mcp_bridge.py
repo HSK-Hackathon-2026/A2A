@@ -1,4 +1,4 @@
-"""MandatePay backend for Agent Market.
+"""MandatePay backend for AgentPort (shared by the MCP, OpenAI and A2A bindings).
 
 Bridges priced MCP tool calls (and OpenAI-binding skill calls) to the market's x402 HTTP paywall:
 
@@ -27,12 +27,11 @@ from hspkit.runtime import HspRuntime
 
 from .auth import Auth
 from .calls import CallJobs
-from .market import Market
+from .market import MERCHANT_NAME, Market
 
 log = logging.getLogger("agent_market.mcp")
 
 SKILL_PREFIX = "skill_"
-MERCHANT = "Agent Market"
 PAYMENT_ERRORS = {"payment_pending": mp.Codes.PAYMENT_PENDING, "payment_expired": mp.Codes.PAYMENT_EXPIRED,
                   "payment_failed": mp.Codes.PAYMENT_INVALID, "unknown_payment": mp.Codes.PAYMENT_INVALID,
                   "missing_payment": mp.Codes.PAYMENT_REQUIRED, "payment_resource_mismatch": mp.Codes.PAYMENT_INVALID}
@@ -52,9 +51,9 @@ def render_text(agent: dict[str, Any], result: Any) -> str:
         return str(result["summary"])
     if result.get("image_url") or result.get("png_url"):
         url = result.get("png_url") or result.get("image_url")
-        return f"이미지 생성 완료 ({result.get('quality') or result.get('size') or ''}) — {url}"
+        return f"Image generated ({result.get('quality') or result.get('size') or ''}) — {url}"
     if isinstance(result.get("results"), list):
-        lines = [f"'{result.get('query', '')}' 검색 결과 ({result.get('source', '')})"]
+        lines = [f"Search results for '{result.get('query', '')}' ({result.get('source', '')})"]
         for it in result["results"][:6]:
             lines.append(f"- {it.get('title')} — {it.get('url')} :: {(it.get('snippet') or it.get('extract') or '')[:160]}")
         return "\n".join(lines)
@@ -65,7 +64,7 @@ class MarketBackend:
     """Implements ``hspkit.mandatepay.server.PaidToolBackend`` for the market."""
 
     def __init__(self, *, db: Database, market: Market, calls: CallJobs, rt: HspRuntime, auth: Auth, self_url: str,
-                 public_url: str, ensure_wallet: Any):
+                 public_url: str, ensure_wallet: Any, merchant_name: str = MERCHANT_NAME):
         self.db = db
         self.market = market
         self.calls = calls
@@ -74,6 +73,7 @@ class MarketBackend:
         self.self_url = self_url.rstrip("/")
         self.public_url = public_url.rstrip("/")
         self.ensure_wallet = ensure_wallet
+        self.merchant_name = merchant_name
         self.tool_to_agent: dict[str, str] = {}
 
     # ------------------------------------------------------------------ catalogue
@@ -88,7 +88,8 @@ class MarketBackend:
 
     def pricing(self, view: dict[str, Any]) -> dict[str, Any]:
         model = (view.get("pricing") or {}).get("model", "per_call")
-        return mp.pricing_info(view.get("price_list") or [], merchant=MERCHANT, model=model, quote_tool="market_quote",
+        return mp.pricing_info(view.get("price_list") or [], merchant=self.merchant_name, model=model,
+                               quote_tool="market_quote",
                                description=view.get("price_summary"))
 
     def is_paid(self, tool: str) -> bool:
@@ -133,7 +134,7 @@ class MarketBackend:
         agent_id, input_ = self.resolve(c.tool, c.arguments)
         a = self.market.agent_row(agent_id)
         if not a or a["status"] != "active":
-            return PaidOutcome("error", code="unknown_skill", message=f"스킬 '{agent_id}' 을(를) 찾을 수 없습니다")
+            return PaidOutcome("error", code="unknown_skill", message=f"Agent '{agent_id}' not found")
         if c.tool == "market_call" and c.arguments.get("max_price_usd") and not c.max_price_usd:
             c.max_price_usd = str(c.arguments["max_price_usd"])
         if c.mode == mp.MODE_DELEGATED:
@@ -156,7 +157,17 @@ class MarketBackend:
                                    json={"input": input_, "consumer": consumer, "client": client})
 
     def _consumer(self, c: PaidCall) -> str:
-        return (c.principal or {}).get("username") or ("mcp-native" if c.mode == mp.MODE_NATIVE else "mcp-x402")
+        if (c.principal or {}).get("username"):
+            return c.principal["username"]
+        return {mp.MODE_NATIVE: "mcp-native", "a2a": "a2a-client"}.get(c.mode, "mcp-x402")
+
+    def resource_url(self, client: str, tool: str, agent_id: str) -> str:
+        """What the payment pays for, per binding (MCP tool, A2A agent endpoint, OpenAI skill model)."""
+        if client == "mcp":
+            return f"mcp://agent-market/tools/{tool}"
+        if client == "a2a":
+            return f"{self.public_url}/a2a/agents/{agent_id}"
+        return f"{self.public_url}/v1/chat/completions#skill/{agent_id}"
 
     async def challenge(self, c: PaidCall, a: dict[str, Any], input_: dict[str, Any],
                         client: str = "mcp") -> PaidOutcome:
@@ -164,14 +175,14 @@ class MarketBackend:
         body = _json(r)
         if r.status_code == 402:
             required = mp.payment_required_from_paywall(
-                body, resource_url=f"mcp://agent-market/tools/{c.tool}" if client == "mcp" else
-                f"{self.public_url}/v1/chat/completions#skill/{a['id']}",
-                description=f"{a['name']} 1회 호출", call={"name": c.tool, "arguments": c.arguments}, quote=body.get("quote"))
+                body, resource_url=self.resource_url(client, c.tool, a["id"]),
+                description=f"{a['name']} — 1 call", call={"name": c.tool, "arguments": c.arguments}, quote=body.get("quote"))
             amount = mp.requirement_amount_usd(required)
             if c.max_price_usd and to_decimal(amount) > to_decimal(c.max_price_usd):
                 return PaidOutcome("error", code=mp.Codes.PRICE_EXCEEDED, payment_required=required,
-                                   message=f"가격 ${amount} 이(가) 상한 ${fmt_amount(c.max_price_usd)} 을 넘습니다")
-            return PaidOutcome("payment_required", payment_required=required, quote=body.get("quote"))
+                                   message=f"Price ${amount} exceeds the price cap ${fmt_amount(c.max_price_usd)}")
+            return PaidOutcome("payment_required", payment_required=required, quote=body.get("quote"),
+                               status={"invocationId": body.get("invocation_id")})
         if r.status_code < 300:          # free skill
             return self._result(a, body)
         return PaidOutcome("error", code="invalid_input" if r.status_code in (400, 413, 422) else "upstream_error",
@@ -187,7 +198,7 @@ class MarketBackend:
             try:
                 await relay_signed_mandate(self.rt.gateway_url or "", p["flowId"], p["paymentMandate"])
             except RelayError as e:
-                return PaidOutcome("error", code=mp.Codes.PAYMENT_INVALID, message=f"HSP Gateway 가 서명된 Mandate 를 거부했습니다: {e}")
+                return PaidOutcome("error", code=mp.Codes.PAYMENT_INVALID, message=f"The HSP Gateway rejected the signed mandate: {e}")
         payment_id = p.get("paymentId") or ""
         deadline = asyncio.get_running_loop().time() + 25
         while True:
@@ -211,7 +222,7 @@ class MarketBackend:
             return PaidOutcome("error", code=mp.Codes.INPUT_MISMATCH, message=str(body.get("message")))
         if status == 502:
             return PaidOutcome("error", code=mp.Codes.EXECUTION_FAILED,
-                               message=f"스킬 실행 실패 — 자동 환불: {body.get('message')}",
+                               message=f"Agent run failed — refunded automatically: {body.get('message')}",
                                receipt=mp.receipt_view(receipt, explorer=self.gateway_public) if receipt else None,
                                refund=body.get("refund"), status={"invocationId": body.get("invocation_id")})
         return PaidOutcome("error", code="upstream_error", message=str(body.get("detail") or body.get("message") or status))
@@ -248,14 +259,14 @@ class MarketBackend:
                 appr = {**appr, "amount": next((e.get("amount") for e in live["events"] if e.get("step") == "mandate"), "")}
             if appr and not asked:
                 asked = True
-                url = f"{self.public_url}/chat/guard?approval={appr.get('approval_id')}"
+                url = f"{self.public_url}/delego/guard?approval={appr.get('approval_id')}"
                 if c.supports_url_elicitation and c.ctx is not None:
                     try:
                         from mcp.server.elicitation import elicit_url
 
                         await elicit_url(session=c.ctx.session, message=(
-                            f"{a['name']} 호출 ${appr.get('amount') or ''} 은(는) 지출 정책상 사람 승인이 필요합니다. "
-                            "승인 페이지에서 승인하면 결제가 진행됩니다."), url=url,
+                            f"The ${appr.get('amount') or ''} call to {a['name']} needs human approval under the spend "
+                            "policy. Approve it on the approval page to go ahead with the payment."), url=url,
                             elicitation_id=str(appr.get("approval_id")), related_request_id=c.ctx.request_id)
                     except Exception as e:  # noqa: BLE001 - fall back to resumable approval
                         log.info("url elicitation unavailable: %s", e)
@@ -267,16 +278,17 @@ class MarketBackend:
         if live["status"] == "running":
             appr = next((e for e in live["events"] if e.get("status") == "approval"), None)
             if appr:
-                return self._approval_outcome(live, appr, f"{self.public_url}/chat/guard?approval={appr.get('approval_id')}")
-            return PaidOutcome("error", code=mp.Codes.PAYMENT_PENDING, message="아직 처리 중입니다. payment_status 로 확인하세요.",
+                return self._approval_outcome(live, appr, f"{self.public_url}/delego/guard?approval={appr.get('approval_id')}")
+            return PaidOutcome("error", code=mp.Codes.PAYMENT_PENDING, message="Still processing. Check with payment_status.",
                                status={"callId": live["id"], "resume": "payment_status"})
         return self.outcome_from_job(live, a)
 
     def _approval_outcome(self, job: dict[str, Any], appr: dict[str, Any], url: str) -> PaidOutcome:
         return PaidOutcome(
             "error", code=mp.Codes.APPROVAL_REQUIRED,
-            message=(f"지출 정책의 승인 기준을 넘는 결제입니다. {url} 에서 승인하면 결제·실행이 이어지고, "
-                     f"payment_status(call_id=\"{job['id']}\") 로 결과를 받을 수 있습니다. 15분 안에 결과를 받지 않으면 자동 환불됩니다."),
+            message=(f"This payment is over the spend policy's approval threshold. Approve it at {url} to continue with "
+                     f"payment and execution, then get the result with payment_status(call_id=\"{job['id']}\"). If the "
+                     "result is not collected within 15 minutes, the payment is refunded automatically."),
             decision=mp.decision_view({"decision_id": appr.get("decision_id"), "summary": appr.get("detail"),
                                        "approval_id": appr.get("approval_id"), "result": "approval"}),
             status={"callId": job["id"], "approvalId": appr.get("approval_id"), "approvalUrl": url, "resume": "payment_status"})
@@ -307,21 +319,21 @@ class MarketBackend:
         if call_id:
             job = self.calls.jobs.get(call_id)
             if not job or (user and job.get("user_id") != user["id"]):
-                return PaidOutcome("error", code="not_found", message="호출을 찾을 수 없습니다")
+                return PaidOutcome("error", code="not_found", message="Call not found")
             if job["status"] == "running":
                 appr = next((e for e in job["events"] if e.get("status") == "approval"), None)
                 return PaidOutcome("error", code=mp.Codes.APPROVAL_REQUIRED if appr else mp.Codes.PAYMENT_PENDING,
-                                   message="사람 승인 대기 중입니다" if appr else "처리 중입니다",
+                                   message="Waiting for human approval" if appr else "Processing…",
                                    status={"callId": call_id, "approvalId": (appr or {}).get("approval_id")})
             return self.outcome_from_job(job)
         if payment_id:
             inv = self.db.one("SELECT * FROM invocations WHERE payment_id = ?", (payment_id,))
             if not inv:
-                return PaidOutcome("error", code="not_found", message="결제를 찾을 수 없습니다")
+                return PaidOutcome("error", code="not_found", message="Payment not found")
             a = self.market.agent_row(inv["agent_id"]) or {"id": inv["agent_id"], "name": inv["agent_id"]}
             r = await self._invoke(inv["agent_id"], loads(inv["input"], {}), payment_id=payment_id, consumer=inv["consumer"] or "mcp")
             return self._from_invoke(a, r.status_code, _json(r))
-        return PaidOutcome("error", code="invalid_input", message="call_id 또는 payment_id 가 필요합니다")
+        return PaidOutcome("error", code="invalid_input", message="call_id or payment_id is required")
 
 
 def _json(r: httpx.Response) -> dict[str, Any]:
