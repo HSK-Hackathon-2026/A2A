@@ -28,6 +28,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,45 @@ from pathlib import Path
 import httpx
 
 OK, BAD = "\033[32m✔\033[0m", "\033[31m✖\033[0m"
+ROOT = Path(__file__).resolve().parent.parent
+PURCHASES = ROOT / "logs" / "a2a-purchases"      # what this buyer saw when it ordered: one file per invocation
+PAYMENTS = ROOT / "logs" / "hsp-mcp-payments"    # what its wallet paid, written by hsp-mcp-pay.py: one file per flow
+_NAME = re.compile(r"[A-Za-z0-9_-]{1,80}")
+
+
+def note_purchase(body: dict, agent_id: str, seller: str, payer: str) -> None:
+    """Written when the order is made, before anything is paid: the seller address this buyer was shown. A review
+    is later signed only for that address (review_to_sign)."""
+    if not _NAME.fullmatch(str(body.get("invocation_id") or "")):
+        return
+    PURCHASES.mkdir(parents=True, exist_ok=True)
+    (PURCHASES / f"{body['invocation_id']}.json").write_text(json.dumps({
+        "invocation_id": body["invocation_id"], "flow_id": body.get("flow_id"), "agent_id": agent_id, "seller": seller,
+        "payer": payer, "amount_usd": body.get("amount_usd")}, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+def bought(a: argparse.Namespace, payer: str) -> dict:
+    """This buyer's own record of a purchase: the seller address from its order note, the settlement transaction
+    and the amount from its wallet's payment record (HSP's answer to the wallet, not the market's word). Flags
+    fill in a purchase made without these files. Missing pieces stay missing: review_to_sign then refuses."""
+    out: dict = {}
+    note = PURCHASES / f"{a.invocation}.json"
+    if _NAME.fullmatch(a.invocation or "") and note.exists():
+        seen = json.loads(note.read_text(encoding="utf-8"))
+        if str(seen.get("payer") or "").lower() == payer.lower():
+            out["seller"] = seen.get("seller")
+            paid = PAYMENTS / f"{seen.get('flow_id')}.json"
+            if _NAME.fullmatch(str(seen.get("flow_id") or "")) and paid.exists():
+                rec = json.loads(paid.read_text(encoding="utf-8"))
+                pay = rec.get("payment") or {}
+                if rec.get("outcome") == "settled" and str(rec.get("payer") or "").lower() == payer.lower():
+                    out.update(payment_tx=pay.get("tx_signature"), payment_chain_id=rec.get("chain_id"),
+                               paid_usd=pay.get("usd_pay_amount") or pay.get("usd_amount"))
+    for key, flag in (("seller", a.seller), ("payment_tx", a.payment_tx), ("payment_chain_id", a.payment_chain),
+                      ("paid_usd", a.paid_usd)):
+        if flag is not None:
+            out[key] = flag
+    return out
 
 
 def login(base: str, user: str) -> httpx.Client:
@@ -66,6 +106,10 @@ def main() -> int:
     ap.add_argument("--policy", help="buy, review: 지갑 주인의 정책 파일")
     ap.add_argument("--key-file", help="buy: 결제 지갑의 키 파일(hsp-mcp-pay.py 에 그대로 넘긴다). review: 리뷰 서명에 쓴다")
     ap.add_argument("--proxy", default=os.environ.get("HSP_PROXY_URL"), help="buy: HSP 고정 IP 프록시")
+    ap.add_argument("--seller", help="review: 살 때 본 판매자 정산 주소(주문 기록이 없는 구매일 때)")
+    ap.add_argument("--payment-tx", help="review: 내 지갑의 결제 거래 해시(결제 기록이 없는 구매일 때)")
+    ap.add_argument("--payment-chain", type=int, help="review: 그 거래의 체인 id")
+    ap.add_argument("--paid-usd", help="review: 내가 낸 금액(USD)")
     a = ap.parse_args()
     if a.command == "buy":
         if not (a.agent and a.payer and a.policy and a.key_file):
@@ -110,6 +154,7 @@ def main() -> int:
         if why:
             print(f"{BAD} 결제하지 않습니다: {why}")
             return 1
+        note_purchase(body, a.agent, (info.get("provider") or {}).get("payout_address") or "", a.payer)
         print(f"{OK} 주문 {body['flow_id']} · {body['amount_usd']} USD · invocation {body['invocation_id']} → 정책에 따라 결제합니다")
         pay = [sys.executable, str(Path(__file__).with_name("hsp-mcp-pay.py")), "--flow", body["flow_id"],
                "--merchant", body["merchant_name"], "--pay-to", body["pay_to"], "--amount", body["amount_usd"],
@@ -138,6 +183,9 @@ def main() -> int:
         if r.status_code != 402:
             show(f"{BAD} 주문을 만들지 못했습니다 (HTTP {r.status_code})", body)
             return 1
+        shown = c.get(f"/api/v1/agents/{a.agent}")
+        note_purchase(body, a.agent, ((shown.json().get("provider") or {}).get("payout_address") or "")
+                      if shown.status_code == 200 else "", a.payer)
         print(f"{OK} 주문 생성: {body['agent']['name']} · {body['amount_usd']} USD · {body['network']} {body['coin']}")
         print(f"  invocation_id {body['invocation_id']}\n  flow_id       {body['flow_id']}\n  받는 주소     {body['pay_to']}")
         print(f"\n결제(직접 실행, 지갑 키는 --key-file 또는 --payer 로 지정):\n  .venv/bin/python {body['pay_with']} --key-file <키 파일>")
@@ -184,11 +232,13 @@ def main() -> int:
 
 
 def sign_review(c: httpx.Client, a: argparse.Namespace, review_id: str) -> int:
-    """Get the market's ticket, hold it against what this buyer asked for and its own node says, sign, hand in."""
+    """Get the market's ticket, hold it against what this buyer asked for, bought and its own node says, sign,
+    hand in, and watch the chain. A signature that could not be used any more (another review of this wallet took
+    its turn) is made again on a new ticket, a few times."""
     import asyncio
     import time
 
-    from hspkit.attestation import EAS_ADDRESS
+    from hspkit.attestation import EAS_ADDRESS, payment_ref
     from hspkit.auto_pay import ChainView, PolicyError, load_policy
     from hspkit.review_sign import review_to_sign, sign_with_key_file
     try:
@@ -197,52 +247,69 @@ def sign_review(c: httpx.Client, a: argparse.Namespace, review_id: str) -> int:
         sys.exit(f"{BAD} {e}")
     if not (rules.review_rpc and rules.review_resolver and rules.payer):
         sys.exit(f"{BAD} 정책에 payer, review_rpc, review_resolver 가 있어야 리뷰에 서명합니다")
-    r = c.post(f"/api/v1/me/reviews/{review_id}/ticket")
-    ticket = r.json()
-    if r.status_code != 200:
-        show(f"{BAD} 마켓이 이 리뷰를 보증하지 않았습니다 (HTTP {r.status_code})", ticket)
-        return 1
+    view = ChainView(rules.review_rpc)
+    mine = bought(a, rules.payer)
 
-    async def ask() -> tuple:
-        view = ChainView(rules.review_rpc)
-        nonce = await view._call(EAS_ADDRESS, "getNonce(address)", ["address"], [rules.payer])
-        domain = await view._call(EAS_ADDRESS, "getDomainSeparator()", [], [])
-        return await view.chain_id(), domain, nonce, view
+    def on_chain(wait: float) -> bool:
+        for _ in range(max(1, int(wait / 2))):
+            state = asyncio.run(view._call(rules.review_resolver, "reviewOf(bytes32)", ["bytes32"], [payment_ref(a.invocation)]))
+            if state and int.from_bytes(state[:32], "big") > 1:
+                print(f"{OK} 체인 기록 확인: uid 0x{state[:32].hex()} (작성자 = 내 지갑 {rules.payer})")
+                return True
+            time.sleep(2)
+        return False
 
-    chain_id, domain, nonce, view = asyncio.run(ask())
-    digest, reasons, review = review_to_sign(
-        ticket, payer=rules.payer, invocation_id=a.invocation, score=a.score, reason=a.reason,
-        resolver=rules.review_resolver, chain_id=chain_id, chain_domain=domain[:32] if domain else None,
-        eas_nonce=int.from_bytes(nonce[:32], "big") if nonce and len(nonce) >= 32 else None, now=time.time())
-    if digest is not None:
-        vouched = asyncio.run(view._call(rules.review_resolver, "isGate(address)", ["address"], [review["gate"]]))
-        if not vouched or int.from_bytes(vouched[:32], "big") != 1:
-            digest, reasons = None, ["보증 서명이 정책에 적힌 리뷰 컨트랙트에 등록된 키의 것이 아닙니다"]
-    if digest is None:
-        print(f"{BAD} 리뷰에 서명하지 않았습니다:")
-        for why in reasons:
-            print(f"   - {why}")
-        return 1
-    print(f"{OK} 서명 전 대조 통과: 점수 {review['score']} · 판매자 {review['seller']} · "
-          f"{review['amount_micros'] / 1e6:g} USD · 결제 거래 {review['payment_tx']} (chain {review['payment_chain_id']})")
-    try:
-        signature = sign_with_key_file(digest, a.key_file, rules.payer)
-    except (OSError, ValueError, KeyError) as e:
-        sys.exit(f"{BAD} 서명하지 못했습니다: {e}")
-    r = c.post(f"/api/v1/me/reviews/{review_id}/signature", json={"signature": signature})
-    out = r.json()
-    if r.status_code != 200:
-        show(f"{BAD} 마켓이 서명을 받지 않았습니다 (HTTP {r.status_code})", out)
-        return 1
-    print(f"{OK} 서명을 넘겼습니다. 마켓이 체인에 올립니다(체인에는 내 지갑 {rules.payer} 이 쓴 리뷰로 남습니다)")
-    for _ in range(30):
-        time.sleep(2)
-        state = asyncio.run(view._call(rules.review_resolver, "reviewOf(bytes32)", ["bytes32"],
-                                       [bytes.fromhex(review["payment_ref"][2:])]))
-        if state and int.from_bytes(state[:32], "big") > 1:
-            print(f"{OK} 체인 기록 확인: uid 0x{state[:32].hex()}")
+    for _attempt in range(4):
+        r = c.post(f"/api/v1/me/reviews/{review_id}/ticket")
+        ticket = r.json()
+        if r.status_code == 409 and ticket.get("error") in ("wallet_busy", "already_out"):
+            # on its way (this review, or another one of this wallet whose turn comes first): look, then ask again
+            if on_chain(20):
+                return 0
+            continue
+        if r.status_code != 200:
+            show(f"{BAD} 마켓이 이 리뷰를 보증하지 않았습니다 (HTTP {r.status_code})", ticket)
+            return 1
+
+        async def ask() -> tuple:
+            nonce = await view._call(EAS_ADDRESS, "getNonce(address)", ["address"], [rules.payer])
+            domain = await view._call(EAS_ADDRESS, "getDomainSeparator()", [], [])
+            return await view.chain_id(), domain, nonce
+
+        chain_id, domain, nonce = asyncio.run(ask())
+        digest, reasons, review = review_to_sign(
+            ticket, payer=rules.payer, invocation_id=a.invocation, score=a.score, reason=a.reason,
+            resolver=rules.review_resolver, chain_id=chain_id, chain_domain=domain[:32] if domain else None,
+            eas_nonce=int.from_bytes(nonce[:32], "big") if nonce and len(nonce) >= 32 else None, now=time.time(),
+            bought=mine)
+        if digest is not None:
+            vouched = asyncio.run(view._call(rules.review_resolver, "isGate(address)", ["address"], [review["gate"]]))
+            if not vouched or int.from_bytes(vouched[:32], "big") != 1:
+                digest, reasons = None, ["보증 서명이 정책에 적힌 리뷰 컨트랙트에 등록된 키의 것이 아닙니다"]
+            elif review["gate"].lower() == rules.payer.lower():
+                digest, reasons = None, ["보증 키가 내 지갑과 같습니다. 두 쪽이 서명하는 리뷰가 아닙니다"]
+        if digest is None:
+            print(f"{BAD} 리뷰에 서명하지 않았습니다:")
+            for why in reasons:
+                print(f"   - {why}")
+            return 1
+        print(f"{OK} 서명 전 대조 통과: 점수 {review['score']} · 판매자 {review['seller']} · "
+              f"{review['amount_micros'] / 1e6:g} USD · 결제 거래 {review['payment_tx']} (chain {review['payment_chain_id']})")
+        try:
+            signature = sign_with_key_file(digest, a.key_file, rules.payer)
+        except (OSError, ValueError, KeyError) as e:
+            sys.exit(f"{BAD} 서명하지 못했습니다: {e}")
+        r = c.post(f"/api/v1/me/reviews/{review_id}/signature", json={"signature": signature})
+        out = r.json()
+        if r.status_code == 409 and out.get("error") == "wallet_busy":
+            continue
+        if r.status_code != 200:
+            show(f"{BAD} 마켓이 서명을 받지 않았습니다 (HTTP {r.status_code})", out)
+            return 1
+        print(f"{OK} 서명을 넘겼습니다. 마켓이 체인에 올립니다")
+        if on_chain(40):
             return 0
-    print("  아직 체인에 보이지 않습니다. 마켓의 리뷰 화면에서 상태를 확인하세요")
+    print("  아직 체인에 보이지 않습니다. 같은 명령에 --review-id 를 붙여 다시 실행하면 이어서 확인합니다")
     return 2
 
 

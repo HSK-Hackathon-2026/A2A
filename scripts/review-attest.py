@@ -74,16 +74,25 @@ class Chain:
         return int(self.rpc("eth_estimateGas", [tx]), 16), int(self.rpc("eth_gasPrice", []), 16)
 
     def send(self, key: str, to: str | None, data: str, on_sent: Any = None) -> dict[str, Any]:
-        """``on_sent(tx_hash)`` runs as soon as the node has the transaction, before the wait for its receipt."""
+        """``on_sent(tx_hash)`` runs after signing and before the node is given the transaction."""
         sender = Account.from_key(key).address
         gas, price = self.estimate(sender, to, data)
         tx = {"chainId": self.spec["chain_id"], "nonce": int(self.rpc("eth_getTransactionCount", [sender, "pending"]), 16),
               "gas": gas * 12 // 10, "gasPrice": price, "value": 0, "data": data, **({"to": to} if to else {})}
         signed = Account.sign_transaction(tx, key)
-        tx_hash = self.rpc("eth_sendRawTransaction", ["0x" + bytes(signed.raw_transaction).hex()])
-        print(f"  보냄 {tx_hash}")
-        if on_sent is not None:
+        tx_hash = "0x" + bytes(signed.hash).hex()
+        if on_sent is not None:  # before the node has it: a reply that never comes must not look like "not sent"
             on_sent(tx_hash)
+        try:
+            self.rpc("eth_sendRawTransaction", ["0x" + bytes(signed.raw_transaction).hex()])
+        except RuntimeError as e:  # the node's own answer
+            if "known" not in str(e).lower():  # "already known": it does have it
+                if on_sent is not None:
+                    on_sent(None)  # refused: nothing is out, so nothing is left to wait for
+                sys.exit(f"{BAD} 노드가 거래를 받지 않았습니다: {e}")
+        except Exception as e:  # noqa: BLE001  (sent or not is unknown from here)
+            sys.exit(f"{WARN} 거래 {tx_hash} 를 보내는 중 답을 받지 못했습니다: {e}\n  나갔을 수 있습니다. 다시 실행하면 이 거래의 결과부터 확인합니다")
+        print(f"  보냄 {tx_hash}")
         for _ in range(90):
             receipt = self.rpc("eth_getTransactionReceipt", [tx_hash])
             if receipt:
@@ -241,6 +250,8 @@ def main() -> int:
         record = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
         if record and record.get("register_tx"):
             sys.exit(f"{WARN} 이미 배포돼 있습니다: {record['resolver']} (기록 {path}). 새로 배포하려면 그 파일을 옮기세요")
+        if record and not record.get("resolver") and not record.get("deploy_tx"):
+            record = None  # an earlier run was refused by the node before anything went out
         if record and not record.get("resolver"):
             record = resume_deployment(chain, path, record)
         print(f"  소유자 {owner}" + ("  (서명 키와 같음: 테스트넷에서만 권장)" if owner == me else ""))

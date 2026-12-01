@@ -170,3 +170,6 @@ def test_the_seller_is_judged_by_the_review_contract_not_by_the_markets_word(tmp
     assert seller_chain_reason(p, (1, Decimal("5")), 1, "0.02") is None
     assert "읽지 못했습니다" in seller_chain_reason(p, None, 0, "0.01")          # no answer is not a pass
     assert asyncio.run(view.review_record("0x" + "77" * 20, seller)) is None      # another contract: no answer
+    node.resolver_version = "1.0.0"  # the older contract: its counts were written by the market alone
+    assert asyncio.run(view.review_record(resolver, seller)) is None
+    node.resolver_version = "2.0.0"

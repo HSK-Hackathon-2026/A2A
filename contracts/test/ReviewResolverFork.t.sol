@@ -63,7 +63,9 @@ interface Vm {
 }
 
 /// Against the EAS that is actually deployed on HashKey Chain. Run with a fork:
-///   forge test --match-contract Fork --fork-url https://testnet.hsk.xyz     (or https://mainnet.hsk.xyz)
+///   forge test --match-contract Fork --fork-url https://testnet.hsk.xyz -j 1    (or https://mainnet.hsk.xyz)
+/// One test at a time (-j 1): the public nodes drop requests when the tests ask in parallel, and a state read
+/// that fails shows up as a revert that has nothing to do with the contract.
 /// Without a fork there is no EAS at the predeploy address and every test is reported as skipped.
 /// This test contract is the owner, a gate (so it can void) and the one that carries signed reviews to EAS.
 contract ReviewResolverForkTest {

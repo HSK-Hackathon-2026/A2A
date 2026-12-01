@@ -28,6 +28,7 @@ interface IEASRead {
 ///  - the market vouches for the payment: the review carries a voucher signed by a gate key the owner registered.
 ///    The gate has checked off-chain that the payment exists, is settled, and was made by that payer. The voucher
 ///    covers every field of the review, so it cannot be moved to another payment, seller, payer or score.
+///    The gate that vouches and the payer must be different keys.
 /// The other rules:
 ///  - only attestations under this resolver's own schema (`schemaUid`), without expiry and not revocable;
 ///  - one review per payment, for good: a voided review does not free the payment for another one;
@@ -113,6 +114,7 @@ contract ReviewResolver {
     error WrongSchema();
     error BadTerms();
     error Irrevocable();
+    error SelfVouched();
 
     modifier onlyEAS() {
         if (msg.sender != eas) revert NotEAS();
@@ -269,6 +271,8 @@ contract ReviewResolver {
         // the market vouched for the payment behind it
         address gate = _vouchedBy(r);
         if (gate == address(0) || !isGate[gate]) revert NotGate();
+        // two parties means two keys: a gate does not vouch for a review it wrote itself
+        if (gate == r.payer) revert SelfVouched();
         if (reviewOf[r.paymentRef] != bytes32(0)) revert AlreadyReviewed();
         reviewOf[r.paymentRef] = a.uid;
         reviewCount[r.seller] += 1;

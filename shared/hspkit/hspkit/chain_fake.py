@@ -18,6 +18,7 @@ class FakeChainNode:
         self.used: set[tuple[str, str]] = set()   # (authorizer, nonce) pairs already spent
         self.token = str(domain["verifyingContract"]).lower()
         self.resolver = ""              # the review contract, when one is played
+        self.resolver_version = "2.0.0"  # what that contract answers to version()
         self.reviews: dict[str, tuple[int, int]] = {}   # seller → (count, average × 100)
         self.down = False
         self.transport = httpx.MockTransport(self.handle)
@@ -41,6 +42,9 @@ class FakeChainNode:
 
         if self.resolver and to == self.resolver.lower():
             count, avg = self.reviews.get("0x" + args[12:32].hex(), (0, 0))
+            if is_("version()"):
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
+                                                 "result": "0x" + encode(["string"], [self.resolver_version]).hex()})
             if not (is_("reviewCount(address)") or is_("averageTimes100(address)")):
                 return revert
             out = encode(["uint256"], [count if is_("reviewCount(address)") else avg])

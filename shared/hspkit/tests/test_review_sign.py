@@ -39,9 +39,12 @@ def ticket(resolver: str = RESOLVER, nonce: int = 7, deadline: int = int(NOW) + 
     return {"data": "0x" + data.hex(), "schema": schema_uid(REVIEW_SCHEMA, resolver), "nonce": nonce, "deadline": deadline}
 
 
+BOUGHT = {"seller": SELLER, "payment_tx": MINE["payment_tx"], "payment_chain_id": 11155111, "paid_usd": "0.0504"}
+
+
 def ask(t: dict, **kw):
     own = {"payer": PAYER, "invocation_id": "inv_1", "score": 4, "reason": "좋았다", "resolver": RESOLVER,
-           "chain_id": CHAIN, "chain_domain": eas_domain(CHAIN), "eas_nonce": 7, "now": NOW}
+           "chain_id": CHAIN, "chain_domain": eas_domain(CHAIN), "eas_nonce": 7, "now": NOW, "bought": BOUGHT}
     return review_to_sign(t, **{**own, **kw})
 
 
@@ -68,6 +71,33 @@ def test_the_message_is_built_from_the_buyers_values_not_the_markets():
 def test_a_review_that_is_not_what_the_buyer_wrote_is_not_signed(change, word):
     digest, reasons, _ = ask(ticket(**change))
     assert digest is None and any(word in r for r in reasons), reasons
+
+
+@pytest.mark.parametrize("change, word", [
+    ({"seller": "0x" + "22" * 20}, "살 때 본 주소"),          # the review is moved to another seller
+    ({"payment_tx": "0x" + "cd" * 32}, "결제 기록과 다릅니다"),  # …or pinned on a payment that is not the buyer's
+    ({"payment_chain_id": 999}, "결제 기록과 다릅니다"),
+    ({"amount_usd": "1000"}, "낸 것보다 큽니다"),              # …or made to weigh more than was paid
+    ({"amount_usd": "0.050401"}, "낸 것보다 큽니다"),
+])
+def test_a_review_of_another_seller_or_another_payment_is_not_signed(change, word):
+    """A real voucher from a real gate, every field the buyer typed in order: only its own record of the purchase
+    tells the buyer that the seller, the payment or the amount is not the one it means."""
+    digest, reasons, review = ask(ticket(**change))
+    assert digest is None and any(word in r for r in reasons), reasons
+    assert review["gate"] == GATE  # the voucher itself is fine: the market vouched for the altered review
+
+
+def test_no_more_than_was_paid_but_less_is_fine():
+    assert ask(ticket(amount_usd="0.0504"))[1] == [] and ask(ticket(amount_usd="0.05"))[1] == []
+
+
+@pytest.mark.parametrize("missing", ["seller", "payment_tx", "payment_chain_id", "paid_usd"])
+def test_a_purchase_the_buyer_has_no_record_of_is_not_reviewed_on_chain(missing):
+    digest, reasons, _ = ask(ticket(), bought={k: v for k, v in BOUGHT.items() if k != missing})
+    assert digest is None and "구매 기록" in reasons[0]
+    for junk in ("", None, "0x12", "zero"):
+        assert ask(ticket(), bought={**BOUGHT, missing: junk})[0] is None
 
 
 def test_a_review_that_names_the_buyer_as_its_seller_is_not_signed():

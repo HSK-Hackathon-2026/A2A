@@ -154,6 +154,18 @@ contract ReviewResolverTest {
         require(res.reviewCount(SELLER) == 0, "nothing recorded");
     }
 
+    function testAGateCannotVouchForItsOwnReview() public {
+        // one key as both the market's gate and the buyer: registered, signed correctly on both sides, still refused
+        address gate = VM.addr(GATE_KEY);
+        Attestation memory a = _att(REF, SELLER, gate, 5);
+        require(a.attester == gate, "the gate is the attester and the payer");
+        require(_rejected(a), "a gate vouched for a review it wrote itself");
+        // another registered gate may vouch for that wallet's payment
+        res.setGate(VM.addr(OTHER_KEY), true);
+        a.data = _signed(res, OTHER_KEY, REF, SELLER, gate, 5);
+        require(eas.attest(res, a), "vouched for by a different gate");
+    }
+
     function testAVoucherCoversEveryFieldOfTheReview() public {
         (uint8 v, bytes32 r, bytes32 s) =
             VM.sign(GATE_KEY, res.voucherDigest(REF, PAYMENT_TX, uint64(11155111), SELLER, PAYER, uint64(1_000_000), 2, REASON));

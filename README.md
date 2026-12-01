@@ -85,7 +85,7 @@ AI 에이전트가 다른 에이전트의 기능을 호출 단위로 사고, 그
 
 - **서명 전 대조** — HSP MCP 서버가 준 주문·견적·서명 내용을 합의한 값과 24개 항목으로 대조하고, 지갑은 로컬에서 다시 만든 표준형만 서명한다. 살아 있는 서명이 있으면 다시 서명하지 않고, 서명이 나간 뒤 응답이 없으면 "실패"가 아니라 "알 수 없음"으로 본다. (`scripts/hsp-mcp-pay.py`)
 - **리뷰 → 신용 등급** — 결제가 확인된 지불자만, 결제당 한 번 리뷰한다. 등급(NEW·BRONZE·SILVER·GOLD·RESTRICTED)이 호출당 가격 상한과 출금 보류 시간을 정하고, 나쁜 리뷰가 달린 결제는 지급을 보류한다. 보류된 결제는 운영자가 환불 또는 지급으로 정한다.
-- **체인 기록** — 리뷰를 HashKey Chain 의 EAS 에 남긴다. `contracts/src/ReviewResolver.sol` 이 "등록된 기록자만, 결제당 한 번, 결제 거래를 가리킬 것"을 강제한다. 마켓은 결제 거래를 체인에서 확인한 리뷰만 자동으로 쓴다. (`scripts/review-attest.py`, `REVIEW_ATTEST_NETWORK`)
+- **체인 기록** — 리뷰를 HashKey Chain 의 EAS 에 남긴다. `contracts/src/ReviewResolver.sol` 이 "구매자의 서명 + 마켓의 결제 보증, 결제당 한 번, 결제 거래를 가리킬 것"을 강제한다. 리뷰는 결제한 지갑이 서명해야 올라가고(체인에는 그 지갑이 쓴 것으로 남는다), 마켓은 결제 거래를 체인에서 확인한 리뷰만 보증하고 대신 제출한다. 마켓 혼자서도, 구매자 혼자서도 리뷰를 만들 수 없다. (`scripts/a2a-buy.py review`, `scripts/review-attest.py`, `REVIEW_ATTEST_NETWORK`)
 - **마켓 호출을 HSP MCP 로 결제** — `HSP_MCP_MERCHANT`·`HSP_MCP_PAY_TO` 를 주면 마켓이 호출마다 HSP 주문을 만들고, HSP 가 그 주문의 결제를 확인해 준 뒤에만 판매 에이전트를 실행한다. 리뷰는 그 결제 거래를 가리킨다.
 - **마켓 보안 점검** — 업로드 에이전트의 샌드박스 탈출(파일 읽기·셸 실행), 판매자 엔드포인트의 내부 주소 호출, 로그인 없이 열리던 호출 기록을 막았다. gitleaks·osv-scanner·semgrep 결과와 남은 항목은 문서 5절.
 - **시연** — `DEMO_SELLERS=1` 로 판매자 에이전트 6곳(서명 해설·주소 점검·변환·계산기·HSK 시세·주소 요약, 일부러 잘못 동작하는 3곳)을 올리고, `scripts/demo-attacks.py` 로 공격 18건이 막히는 것을 본다.

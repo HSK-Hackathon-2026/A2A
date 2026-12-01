@@ -20,8 +20,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from eth_abi import encode
+from eth_abi import decode, encode
 from eth_utils import keccak
+
+from .attester import RESOLVER_VERSION as REVIEW_RESOLVER_VERSION
 
 TIERS = ("RESTRICTED", "NEW", "BRONZE", "SILVER", "GOLD")
 ZERO = "0x" + "00" * 20
@@ -273,7 +275,15 @@ class ChainView:
         return await self._flag(token, "authorizationState(address,bytes32)", ["address", "bytes32"], [authorizer, raw], block)
 
     async def review_record(self, resolver: str, seller: str) -> tuple[int, Decimal] | None:
-        """What the review contract holds for a seller's payout address: (reviews that stand, their average)."""
+        """What the review contract holds for a seller's payout address: (reviews that stand, their average).
+        None also when the contract is not the version whose reviews need the buyer's signature: an older one
+        counts reviews the market wrote alone."""
+        version = await self._call(resolver, "version()", [], [])
+        try:
+            if not version or decode(["string"], version)[0] != REVIEW_RESOLVER_VERSION:
+                return None
+        except Exception:  # noqa: BLE001  (not a string: not our contract)
+            return None
         n = await self._call(resolver, "reviewCount(address)", ["address"], [seller])
         avg = await self._call(resolver, "averageTimes100(address)", ["address"], [seller])
         if not n or not avg or len(n) < 32 or len(avg) < 32:

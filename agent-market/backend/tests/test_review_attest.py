@@ -105,7 +105,8 @@ def sign(review_id: str, signature: str = GOOD_SIG) -> dict:
     return t.json()
 
 
-def paid_review(score: int = 5, reason: str = "입력을 그대로 돌려줬다", signed: bool = True, **extra) -> dict:
+def paid_review(score: int = 5, reason: str = "입력을 그대로 돌려줬다", signed: bool = True, external: bool = True,
+                **extra) -> dict:
     """A review of a fresh paid call. When reviews go on-chain and this one stands, the buyer signs it too."""
     demo = STATE["demo"]
     STATE["n"] = STATE.get("n", 0) + 1
@@ -115,10 +116,20 @@ def paid_review(score: int = 5, reason: str = "입력을 그대로 돌려줬다"
     r = demo.post("/api/v1/me/reviews", json=body)
     assert r.status_code == 201, r.text
     review = r.json()
-    if signed and review["onchain"] is not None and review["status"] == "recorded":
+    if review["onchain"] is not None and external:
+        outside(review)
+    if signed and external and review["onchain"] is not None and review["status"] == "recorded":
         assert review["onchain"]["status"] == "unsigned"
         sign(review["id"])
     return review
+
+
+def outside(review: dict, payer: str | None = None) -> str:
+    """Make this review one of a payment from a wallet the market holds no key of (as on the HSP MCP rail). Only
+    such a wallet's review is vouched for; each gets its own wallet here unless ``payer`` names one."""
+    payer = payer or "0x" + f"{0xE0000000 + STATE['n']:040x}"
+    STATE["rep"].db.update("reviews", "id", review["id"], {"payer": payer})
+    return payer
 
 
 def onchain(review_id: str, retry: bool = True) -> dict:
@@ -161,9 +172,12 @@ def test_a_payment_the_chain_has_not_seen_is_not_written(stack):
     fake = stack["app"].state.reputation.attester = FakeAttester()
     STATE["fake"] = fake
     first = STATE["first"]["id"]
-    rep = stack["app"].state.reputation
+    rep = STATE["rep"] = stack["app"].state.reputation
     demo = STATE["demo"]
     assert onchain(first, retry=False)["status"] == "unsigned" and fake.attested == []  # nothing goes without the buyer
+    kept = demo.post(f"/api/v1/me/reviews/{first}/ticket")  # paid from the wallet the market keeps the key of
+    assert kept.status_code == 409 and kept.json()["error"] == "custody_wallet" and fake.tickets == []
+    STATE["first_payer"] = outside(STATE["first"])
     fake.settled = (False, "체인 133 에 그 결제 거래가 없습니다", True)  # not there yet: the node may be behind
     refused = demo.post(f"/api/v1/me/reviews/{first}/ticket")  # the market does not vouch for a payment it cannot find
     assert refused.status_code == 409 and refused.json()["error"] == "payment_not_found" and fake.tickets == []
@@ -188,7 +202,7 @@ def test_a_recorded_review_names_its_settlement_transaction(stack):
     fake = STATE["fake"]
     fake.settled = (True, "", False)
     out = onchain(STATE["first"]["id"])  # the operator's retry picks the skipped one up again
-    wallet = STATE["demo"].get("/api/v1/auth/me").json()["user"]["wallet_address"]
+    wallet = STATE["first_payer"]
     sent, carried = fake.tickets[0], fake.attested[0]  # what the market vouched for; what it carried
     assert carried["ref"] == sent["ref"] and carried["payer"] == wallet and carried["data"] == row(stack, STATE["first"]["id"])["data"]
     assert out["status"] == "recorded" and out["uid"] == fake.state[STATE["first"]["invocation_id"]]
@@ -240,6 +254,26 @@ def test_only_the_buyer_signs_and_a_signature_that_went_stale_is_asked_for_again
     assert settle(rid, {"recorded"})["status"] == "recorded" and len(fake.attested) == sent + 1
     again = demo.post(f"/api/v1/me/reviews/{rid}/ticket")
     assert again.status_code == 409 and again.json()["error"] == "already_out"
+
+
+def test_one_wallet_has_one_review_on_its_way_at_a_time(stack):
+    """EAS counts a wallet's signatures one turn at a time: two reviews signed for the same turn cannot both land."""
+    fake, demo = STATE["fake"], STATE["demo"]
+    fake.fail = "eth_estimateGas: execution reverted"  # keep the first one from landing while the second asks
+    first, second = paid_review(score=5, signed=False), paid_review(score=4, signed=False)
+    wallet = outside(first)
+    outside(second, wallet)
+    assert demo.post(f"/api/v1/me/reviews/{first['id']}/ticket").status_code == 200
+    assert demo.post(f"/api/v1/me/reviews/{second['id']}/ticket").status_code == 200  # both for the same turn
+    stack["app"].state.reputation.db.update("review_attestations", "review_id", first["id"], {"status": "waiting", "buyer_sig": GOOD_SIG})
+    late = demo.post(f"/api/v1/me/reviews/{second['id']}/signature", json={"signature": GOOD_SIG})
+    assert late.status_code == 409 and late.json()["error"] == "wallet_busy" and late.json()["review_id"] == first["id"]
+    again = demo.post(f"/api/v1/me/reviews/{second['id']}/ticket")
+    assert again.status_code == 409 and again.json()["error"] == "wallet_busy"
+    fake.fail = None
+    settle(first["id"], {"recorded"})
+    sign(second["id"])  # the first has landed: a new ticket for the next turn
+    assert settle(second["id"], {"recorded"})["status"] == "recorded"
 
 
 def test_a_refusal_is_retried_a_few_times_then_left_for_the_operator(stack):
@@ -315,39 +349,35 @@ def test_a_withdrawn_review_is_revoked_whatever_the_row_says(stack):
     assert admin.post(f"/api/v1/admin/reviews/{never['id']}/drop").status_code == 200
     # the payment is closed on-chain, so the buyer cannot use the voucher to write the review without the market
     assert settle(never["id"], {"revoked"})["status"] == "revoked" and fake.closed == [never["invocation_id"]]
+    assert onchain(unsigned["id"])["status"] == "unsigned" and unsigned["invocation_id"] not in fake.revoked  # still nothing to close
     assert fake.state[never["invocation_id"]] == VOIDED_UID
 
-    late = paid_review(score=5)  # its write went out and got stuck; the review is dropped; then the write lands
+    late = paid_review(score=5)  # its write went out and got stuck; the review is dropped with nothing on-chain yet
     settle(late["id"], {"recorded"})
-    uid = fake.state.pop(late["invocation_id"])
+    fake.state.pop(late["invocation_id"])
     rep.db.update("review_attestations", "review_id", late["id"], {"status": "stuck", "uid": None})
     assert admin.post(f"/api/v1/admin/reviews/{late['id']}/drop").status_code == 200
-    out = onchain(late["id"], retry=False)  # nothing on-chain yet, but a transaction exists: not "never recorded"
-    assert out["status"] == "stuck" and out["looks"] >= 1
-    fake.state[late["invocation_id"]] = uid
+    # the signed review may still land. Not waited for: the payment is closed, and whatever lands afterwards is refused
     assert settle(late["id"], {"revoked"})["status"] == "revoked" and fake.state[late["invocation_id"]] == VOIDED_UID
+    assert late["invocation_id"] in fake.closed
 
-    lagging = paid_review(score=5)  # its write succeeded, but the node asked about the state has not caught up
+    never_sent = paid_review(score=5)  # a hash was written down, then the node refused the transaction: none exists
+    rep.db.update("review_attestations", "review_id", never_sent["id"], {"status": "failed", "tx_hash": "0x" + "9" * 64})
+    fake.state.pop(never_sent["invocation_id"], None)
+    assert admin.post(f"/api/v1/admin/reviews/{never_sent['id']}/drop").status_code == 200
+    assert settle(never_sent["id"], {"revoked"})["status"] == "revoked" and never_sent["invocation_id"] in fake.closed
+
+    given_up = paid_review(score=5)  # vouched for and signed, then left as skipped; the voucher is still out
+    rep.db.update("review_attestations", "review_id", given_up["id"], {"status": "skipped", "uid": None, "tx_hash": None})
+    fake.state.pop(given_up["invocation_id"], None)
+    assert admin.post(f"/api/v1/admin/reviews/{given_up['id']}/drop").status_code == 200
+    assert settle(given_up["id"], {"revoked"})["status"] == "revoked" and given_up["invocation_id"] in fake.closed
+
+    lagging = paid_review(score=5)  # recorded, but the node asked about the state has not caught up: voided anyway
     settle(lagging["id"], {"recorded"})
-    uid = fake.state.pop(lagging["invocation_id"])
+    fake.state.pop(lagging["invocation_id"])
     assert admin.post(f"/api/v1/admin/reviews/{lagging['id']}/drop").status_code == 200
-    fake.receipt = True
-    out = onchain(lagging["id"], retry=False)  # a successful write is not "never recorded": keep looking
-    assert out["status"] == "recorded" and out["looks"] >= 1
-    rep.db.update("review_attestations", "review_id", lagging["id"], {"looks": PENDING_LOOKS - 1})
-    assert onchain(lagging["id"], retry=False)["status"] == "revoke_stuck"  # looked long enough: the operator's turn
-    fake.receipt, fake.state[lagging["invocation_id"]] = None, uid
-    assert onchain(lagging["id"])["status"] == "revoked" and fake.state[lagging["invocation_id"]] == VOIDED_UID
-
-    found = paid_review(score=5)  # recorded by reading the chain (no transaction of this row's), then the same lag
-    settle(found["id"], {"recorded"})
-    uid = fake.state.pop(found["invocation_id"])
-    rep.db.update("review_attestations", "review_id", found["id"], {"tx_hash": None})
-    assert admin.post(f"/api/v1/admin/reviews/{found['id']}/drop").status_code == 200
-    out = onchain(found["id"], retry=False)  # the row has seen a uid: a zero now is not "never recorded"
-    assert out["status"] == "recorded" and out["looks"] >= 1
-    fake.state[found["invocation_id"]] = uid
-    assert settle(found["id"], {"revoked"})["status"] == "revoked" and fake.state[found["invocation_id"]] == VOIDED_UID
+    assert settle(lagging["id"], {"revoked"})["status"] == "revoked" and fake.state[lagging["invocation_id"]] == VOIDED_UID
 
     lost = paid_review(score=5)  # a revoke whose reply is lost is looked for, not sent again
     settle(lost["id"], {"recorded"})
