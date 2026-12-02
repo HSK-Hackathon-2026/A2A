@@ -1,4 +1,4 @@
-"""Agent Market SQLite schema."""
+"""AgentPort · Delego SQLite schema."""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -142,4 +142,23 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   created_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_chat_msgs ON chat_messages(session_id, id);
+-- A2A tasks: service 'agentport' = a task on an AgentPort agent endpoint (x402 payment round trip),
+-- service 'delego' = a request an external agent sent to Delego (context = Delego conversation, task = agent run)
+CREATE TABLE IF NOT EXISTS a2a_tasks (
+  id TEXT PRIMARY KEY,
+  context_id TEXT,
+  service TEXT NOT NULL,
+  agent_id TEXT,
+  user_id TEXT,
+  session_id TEXT,
+  state TEXT NOT NULL,
+  input TEXT,
+  payment_id TEXT,
+  invocation_id TEXT,
+  data TEXT,
+  created_at TEXT,
+  updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_a2a_ctx ON a2a_tasks(context_id);
+CREATE INDEX IF NOT EXISTS idx_a2a_user ON a2a_tasks(service, user_id, created_at);
 """

@@ -30,7 +30,7 @@ export function truncateMiddle(s: string, head = 6, tail = 4): string {
   return `${s.slice(0, head)}…${s.slice(-tail)}`;
 }
 
-const dateTimeFmt = new Intl.DateTimeFormat("ko-KR", {
+const dateTimeFmt = new Intl.DateTimeFormat("en-US", {
   month: "2-digit",
   day: "2-digit",
   hour: "2-digit",
@@ -39,9 +39,9 @@ const dateTimeFmt = new Intl.DateTimeFormat("ko-KR", {
   hour12: false,
 });
 
-const clockFmt = new Intl.DateTimeFormat("ko-KR", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+const clockFmt = new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 
-const dateFmt = new Intl.DateTimeFormat("ko-KR", { year: "numeric", month: "2-digit", day: "2-digit" });
+const dateFmt = new Intl.DateTimeFormat("en-US", { year: "numeric", month: "2-digit", day: "2-digit" });
 
 function parseDate(iso: string | null | undefined): Date | null {
   if (!iso) return null;
@@ -68,39 +68,39 @@ export function timeAgo(iso: string | null | undefined, now = Date.now()): strin
   const d = parseDate(iso);
   if (!d) return "—";
   const sec = Math.round((now - d.getTime()) / 1000);
-  if (sec < 10) return "방금";
-  if (sec < 60) return `${sec}초 전`;
+  if (sec < 10) return "just now";
+  if (sec < 60) return `${sec} s ago`;
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}분 전`;
+  if (min < 60) return `${min} min ago`;
   const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}시간 전`;
+  if (hr < 24) return `${hr} h ago`;
   const day = Math.floor(hr / 24);
-  if (day < 7) return `${day}일 전`;
+  if (day < 7) return `${day} ${day === 1 ? "day" : "days"} ago`;
   return formatDate(iso);
 }
 
 export function formatMs(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return "—";
   if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}초`;
+  return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
 }
 
 export function formatSeconds(sec: number): string {
-  if (sec < 60) return `${sec}초`;
-  return `${Math.floor(sec / 60)}분 ${sec % 60}초`;
+  if (sec < 60) return `${sec}s`;
+  return `${Math.floor(sec / 60)}m ${sec % 60}s`;
 }
 
-/** 90 → "1분 30초", 3600 → "1시간", 5400 → "1시간 30분". */
+/** 90 → "1 min 30 s", 3600 → "1 h", 5400 → "1 h 30 min". */
 export function formatDuration(totalSec: number | null | undefined): string {
   if (totalSec === null || totalSec === undefined || !Number.isFinite(totalSec)) return "—";
   const sec = Math.max(0, Math.round(totalSec));
-  if (sec < 60) return `${sec}초`;
+  if (sec < 60) return `${sec} s`;
   const m = Math.floor(sec / 60);
   const s = sec % 60;
-  if (m < 60) return s ? `${m}분 ${s}초` : `${m}분`;
+  if (m < 60) return s ? `${m} min ${s} s` : `${m} min`;
   const h = Math.floor(m / 60);
   const mm = m % 60;
-  return mm ? `${h}시간 ${mm}분` : `${h}시간`;
+  return mm ? `${h} h ${mm} min` : `${h} h`;
 }
 
 export function formatPercent(v: number | null | undefined): string {
@@ -110,7 +110,7 @@ export function formatPercent(v: number | null | undefined): string {
 
 export function formatCount(n: number | null | undefined): string {
   if (n === null || n === undefined) return "—";
-  return n.toLocaleString("ko-KR");
+  return n.toLocaleString("en-US");
 }
 
 export function prettyJson(v: unknown): string {

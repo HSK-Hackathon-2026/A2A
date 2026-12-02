@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "../api";
+import { SERVICE, serviceOf } from "./service";
 
 export interface AsyncState<T> {
   data: T | null;
@@ -7,6 +8,19 @@ export interface AsyncState<T> {
   loading: boolean;
   reload: () => Promise<void>;
   setData: (updater: T | null | ((prev: T | null) => T | null)) => void;
+}
+
+/** Whether a CSS media query matches, kept up to date. */
+export function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => typeof window !== "undefined" && window.matchMedia(query).matches);
+  useEffect(() => {
+    const mql = window.matchMedia(query);
+    const on = () => setMatches(mql.matches);
+    on();
+    mql.addEventListener("change", on);
+    return () => mql.removeEventListener("change", on);
+  }, [query]);
+  return matches;
 }
 
 /** Runs `fn` on mount and whenever `deps` change; exposes reload for manual refresh. */
@@ -185,7 +199,8 @@ export function useNow(ms: number, active = true): number {
 
 export function useDocumentTitle(title: string): void {
   useEffect(() => {
-    document.title = title ? `${title} · Agent Market` : "Agent Market";
+    const name = SERVICE[serviceOf(window.location.pathname)].name;
+    document.title = title ? `${title} · ${name}` : name;
   }, [title]);
 }
 

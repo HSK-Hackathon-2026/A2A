@@ -1,4 +1,5 @@
-"""Chat sessions and agent runs for the demo AI chat (``/chat``) and the OpenAI-compatible agent model.
+"""Delego conversations and agent runs: the Delego web app (``/delego``), the OpenAI-compatible agent model and
+Delego's own A2A endpoint (``/a2a/delego``, run source ``a2a``).
 
 A run executes ``UserAgent.run`` in a background task (so a dropped SSE connection never interrupts a payment)
 and fans its events out to any number of listeners: the OpenAI-compatible SSE stream
@@ -18,11 +19,12 @@ from hspkit.runtime import HspRuntime
 from hspkit.util import iso_now, new_id
 
 from .agent import UserAgent
+from .migrate_en import NEW_CONVERSATION_OLD
 
 log = logging.getLogger("agent_market.chat")
 
-# replayed by the chat UI after a reload: cards (tool_call → tool_result with steps), inspector (mcp, llm), totals
-PERSISTED = {"assistant", "tool_call", "tool_result", "mcp", "llm", "spend", "error"}
+# replayed by the chat UI after a reload: cards (tool_call → tool_result with steps), inspector (a2a, mcp, llm), totals
+PERSISTED = {"assistant", "tool_call", "tool_result", "a2a", "mcp", "llm", "spend", "error"}
 
 
 class ChatService:
@@ -38,9 +40,9 @@ class ChatService:
         scope = f"chat:{sid}"
         budget = fmt_amount(to_decimal(budget_usd))
         assert self.rt.guard
-        await self.rt.guard.create_budget(user["wallet_id"], scope, budget, label=f"대화 {title or sid[-6:]}",
+        await self.rt.guard.create_budget(user["wallet_id"], scope, budget, label=f"Conversation {title or sid[-6:]}",
                                           ttl_sec=7 * 24 * 3600)
-        self.db.insert("chat_sessions", {"id": sid, "user_id": user["id"], "title": title or "새 대화",
+        self.db.insert("chat_sessions", {"id": sid, "user_id": user["id"], "title": title or "New conversation",
                                          "budget_usd": budget, "scope_id": scope, "created_at": iso_now(),
                                          "updated_at": iso_now()})
         return self.session(sid, user["id"])  # type: ignore[return-value]
@@ -81,7 +83,7 @@ class ChatService:
               history: list[dict[str, Any]] | None = None, approval_wait: float = 180, source: str = "ui") -> dict[str, Any]:
         sid = session["id"] if session else None
         if sid and self.running_run(sid):
-            raise RuntimeError("이 대화에서 이미 에이전트가 작업 중입니다")
+            raise RuntimeError("An agent is already working in this conversation")
         rid = new_id("run")
         run: dict[str, Any] = {"id": rid, "session_id": sid, "user_id": user["id"], "status": "running", "events": [],
                                "result": None, "source": source, "created_at": iso_now(), "changed": asyncio.Event()}
@@ -91,7 +93,8 @@ class ChatService:
                 history = self.history(sid)  # type: ignore[arg-type]
             self.db.insert("chat_messages", {"session_id": sid, "run_id": rid, "role": "user", "content": text,
                                              "created_at": iso_now()})
-            if session["title"] in (None, "", "새 대화"):
+            # still untitled: the default title (or the Korean default title stored by older versions)
+            if session["title"] in (None, "", "New conversation", NEW_CONVERSATION_OLD):
                 self.db.update("chat_sessions", "id", sid, {"title": text[:30]})
             scope_id = scope_id or session["scope_id"]
         run["task"] = asyncio.create_task(self._run(user, run, scope_id, history or [], text, approval_wait))
@@ -139,14 +142,15 @@ class ChatService:
         result: dict[str, Any] | None = None
         try:
             result = await self.agent.run(user=user, scope_id=scope_id, history=history, text=text,
-                                          emit=lambda ev: self._emit(run, ev), approval_wait=approval_wait)
+                                          emit=lambda ev: self._emit(run, ev), approval_wait=approval_wait,
+                                          channel="a2a" if run["source"] == "a2a" else "chat")
             run["mode"] = result.get("mode")
             self._emit(run, {"type": "assistant", "content": result["answer"], "model": result.get("mode"),
                              "usage": result.get("usage")})
         except Exception as e:  # noqa: BLE001
             log.exception("chat run failed")
-            self._emit(run, {"type": "error", "text": f"에이전트 오류: {e}"})
-            result = {"answer": f"에이전트 오류: {e}", "calls": [], "receipts": [], "total_usd": "0.00", "mode": "error"}
+            self._emit(run, {"type": "error", "text": f"Agent error: {e}"})
+            result = {"answer": f"Agent error: {e}", "calls": [], "receipts": [], "total_usd": "0.00", "mode": "error"}
         finally:
             run["result"] = result
             calls = (result or {}).get("calls") or []

@@ -19,7 +19,7 @@ export function AgentCard({ agent }: { agent: AgentSummary }) {
   const credit = agent.credit;
   const rated = credit?.average && (credit.counted ?? 0) > 0 ? { average: credit.average, counted: credit.counted ?? 0 } : null;
   return (
-    <Link to={`/agents/${encodeURIComponent(agent.id)}`} className="agent-card" aria-label={`${agent.name} 상세 보기`}>
+    <Link to={`/agents/${encodeURIComponent(agent.id)}`} className="agent-card" aria-label={`View ${agent.name} details`}>
       <div className="agent-card-top">
         <AgentIcon icon={agent.icon} />
         <div className="agent-card-title">
@@ -27,7 +27,7 @@ export function AgentCard({ agent }: { agent: AgentSummary }) {
           <p className="agent-card-provider">{agent.provider.name ?? agent.provider.id}</p>
         </div>
         {agent.featured && (
-          <span className="featured-star" title="추천 에이전트" aria-label="추천">
+          <span className="featured-star" title="Featured agent" aria-label="Featured">
             ★
           </span>
         )}
@@ -35,10 +35,10 @@ export function AgentCard({ agent }: { agent: AgentSummary }) {
       <div className="agent-card-badges">
         <KindBadge kind={agent.kind} />
         {agent.category && <Badge>{agent.category}</Badge>}
-        {agent.status !== "active" && <Badge tone="danger">비활성</Badge>}
+        {agent.status !== "active" && <Badge tone="danger">Inactive</Badge>}
         {credit && <TierBadge tier={credit.tier} seeded={!credit.exempt && !!credit.seeded} />}
         {rated && (
-          <span className="card-rating" title={`리뷰 평균 ${rated.average}점 · 반영된 리뷰 ${formatCount(rated.counted)}건`}>
+          <span className="card-rating" title={`Average review ${rated.average} · ${formatCount(rated.counted)} counted reviews`}>
             <span className="star on" aria-hidden="true">
               ★
             </span>{" "}
@@ -46,28 +46,28 @@ export function AgentCard({ agent }: { agent: AgentSummary }) {
           </span>
         )}
       </div>
-      <p className="agent-card-summary">{agent.summary || "설명이 없습니다."}</p>
+      <p className="agent-card-summary">{agent.summary || "No description."}</p>
       <div className="agent-card-price">
         <span className="price-summary">{agent.price_summary}</span>
-        <span className="muted small">+ 수수료 {Math.round(Number(agent.fee_rate) * 100)}%</span>
+        <span className="muted small">+ {Math.round(Number(agent.fee_rate) * 100)}% fee</span>
       </div>
-      <ul className="mini-prices" aria-label="가격표 요약">
+      <ul className="mini-prices" aria-label="Price list summary">
         {rows.map((r, i) => (
           <li key={i}>
             <span className="mini-label">{r.label}</span>
             <Money value={r.total} />
           </li>
         ))}
-        {agent.price_list.length > rows.length && <li className="muted small">외 {agent.price_list.length - rows.length}개</li>}
+        {agent.price_list.length > rows.length && <li className="muted small">+{agent.price_list.length - rows.length} more</li>}
       </ul>
       <div className="agent-card-stats">
-        <span title="유료 호출 수">
-          <span aria-hidden="true">⚡</span> {formatCount(agent.stats.calls)}회
+        <span title="Paid calls">
+          <span aria-hidden="true">⚡</span> {formatCount(agent.stats.calls)} {agent.stats.calls === 1 ? "call" : "calls"}
         </span>
-        <span title="성공률">
+        <span title="Success rate">
           <span aria-hidden="true">✓</span> {formatPercent(agent.stats.success_rate)}
         </span>
-        <span title="평균 실행 시간">
+        <span title="Average run time">
           <span aria-hidden="true">⏱</span> {formatMs(agent.stats.avg_ms)}
         </span>
       </div>

@@ -1,85 +1,85 @@
-# MandatePay v0.1 — MCP·OpenAI 호환 API 결제 확장 표준
+# MandatePay v0.1 — Payment extension for A2A, MCP and the OpenAI-compatible API
 
-| 항목 | 내용 |
+| Field | Value |
 |---|---|
-| 상태 | 초안(Draft) v0.1 |
-| 확장 식별자 | `org.hsp2026/mandatepay` |
-| 바인딩 | **Protocol**: MCP(Model Context Protocol) 확장 · **API**: OpenAI 호환 Chat Completions |
-| 기반 표준 | MCP 확장 프레임워크(SEP-2133), x402 v2(결제 요구·증명 메시지 형식), AP2 Cart/Payment Mandate, HSP Merchant API v2.3.0 |
-| 정산 | HSP(HashKey Settlement Platform) Gateway, 스테이블코인(USDC EIP-3009 / USDT Permit2) |
-| 참조 구현 | `shared/hspkit/hspkit/mandatepay`, Agent Market(`/mcp`, `/v1`, `/chat`) |
+| Status | Draft v0.1 |
+| Extension identifier | `org.hsp2026/mandatepay` |
+| Bindings | **Agent**: A2A x402 · **Protocol**: MCP (Model Context Protocol) extension · **API**: OpenAI-compatible Chat Completions |
+| Based on | A2A 0.3 · A2A x402 extension, MCP extensions framework (SEP-2133), x402 v2 (message formats for payment requirements and proofs), AP2 Cart/Payment Mandate, HSP Merchant API v2.3.0 |
+| Settlement | HSP (HashKey Settlement Platform) Gateway, stablecoins (USDC EIP-3009 / USDT Permit2) |
+| Reference implementation | `shared/hspkit/hspkit/mandatepay`, AgentPort (`/a2a`, `/mcp`, `/v1`), Delego (`/delego`, `/a2a/delego`) |
 
-## 1. 개요
+## 1. Overview
 
-MandatePay는 AI 에이전트가 다른 에이전트나 도구를 호출할 때, 호출 메시지 자체에 **결제 요구 → 결제 증명 → 정산 영수증**을 싣는 표준입니다.
+MandatePay is a standard for carrying the **payment requirement → payment proof → settlement receipt** inside the call messages themselves when an AI agent calls another agent or a tool.
 
-- MCP 서버의 도구, OpenAI 호환 API의 모델을 **호출 1회 단위로 유료화**합니다.
-- 결제는 사용자 지갑의 **지출 정책 가드**가 한도·허용 수신자·만료를 검사한 뒤에만 서명됩니다. 위반 건은 서명 단계에서 막힙니다.
-- 서명된 결제는 **HSP Gateway**가 온체인에서 검증·실행합니다. 결과에는 검증 가능한 영수증(tx 해시)이 붙습니다.
-- 두 바인딩(MCP, OpenAI API)은 같은 데이터 객체를 씁니다. 그래서 한 결제 지갑과 한 가드 정책으로 두 경로를 모두 통제할 수 있습니다.
+- It makes A2A agents, MCP server tools and models behind an OpenAI-compatible API **payable per call**.
+- A payment is signed only after the user wallet's **spend-policy guard** (Spend Guard) has checked limits, allowed payees and expiry. Violations are blocked at the signing step.
+- The **HSP Gateway** verifies and executes signed payments on-chain. The result carries a verifiable receipt (tx hash).
+- The three bindings (A2A, MCP, OpenAI API) use the same data objects, so a single payment wallet and a single guard policy can govern every path.
 
-### 1.1 해결하려는 문제
+### 1.1 Problems addressed
 
-| 문제 | MandatePay의 답 |
+| Problem | MandatePay's answer |
 |---|---|
-| MCP 자체에는 결제 개념이 없어 유료 도구를 연결할 방법이 제각각 | MCP 공식 확장 구조(`capabilities.extensions`)로 결제 능력을 협상하고, 결제 요구를 전용 결과 형식으로 전달 |
-| LLM이 결제를 결정하면 프롬프트 인젝션·환각으로 무분별한 지출 위험 | LLM은 "무엇을 살지"만 결정. 서명 권한은 정책 가드(또는 로컬 정책을 가진 결제자)에만 있음 |
-| 결제 후 결과를 못 받거나, 같은 결제로 다른 작업을 시키는 문제 | Cart Mandate를 호출 인자 해시에 결합, 결제 ID 1회성, 미수령 결제 자동 환불 |
-| 기존 OpenAI SDK·프레임워크로는 결제를 다룰 수 없음 | OpenAI 호환 API에 x402 HTTP 헤더와 `mandatepay` 확장 필드를 추가. 표준 SDK에 전송 계층만 끼워 결제 |
+| MCP itself has no concept of payment, so every paid tool is integrated in its own way | Negotiates the payment capability through MCP's official extension mechanism (`capabilities.extensions`) and delivers the payment requirement in a dedicated result format |
+| If the LLM decides on payments, prompt injection or hallucination risks uncontrolled spending | The LLM decides only "what to buy". Signing authority rests solely with the policy guard (or a payer with a local policy) |
+| Paying but never receiving the result, or reusing the same payment for a different job | Cart Mandate bound to the hash of the call arguments, single-use payment IDs, automatic refund when a paid result is never collected |
+| Existing OpenAI SDKs and frameworks cannot handle payments | Adds x402 HTTP headers and a `mandatepay` extension field to the OpenAI-compatible API. A standard SDK can pay by plugging in only a transport layer |
 
-### 1.2 범위
+### 1.2 Scope
 
-- 포함: 가격 공개, 결제 요구 신호, 결제 증명 전달, 정산 확인, 영수증·환불, 사람 승인, 오류 코드, 두 바인딩.
-- 제외: 지갑 키 관리 방식(가드 구현에 위임), 가맹점 정산 주기, 법정화폐 결제.
+- In scope: price disclosure, payment-requirement signaling, payment-proof delivery, settlement confirmation, receipts and refunds, human approval, error codes, and the three bindings.
+- Out of scope: wallet key management (delegated to the guard implementation), merchant settlement cycles, and fiat payments.
 
-## 2. 용어
+## 2. Terminology
 
-| 용어 | 뜻 |
+| Term | Definition |
 |---|---|
-| 결제자(Payer) | 도구를 호출하고 돈을 내는 쪽. MCP 클라이언트 또는 OpenAI API 클라이언트(사용자 에이전트) |
-| 가맹점(Merchant) | 유료 도구·모델을 제공하는 쪽. MCP 서버 또는 OpenAI 호환 API 서버 |
-| 지출 정책 가드(Guard) | 결제자 지갑 키를 보관하고, 정책을 통과한 결제만 서명하는 서비스 |
-| HSP Gateway | Cart Mandate 발급(가맹점 API)과 Payment Mandate 검증·온체인 실행을 맡는 정산 게이트웨이 |
-| Cart Mandate | 가맹점이 ES256K JWT로 서명한 주문서. 금액·수신 주소·만료가 들어 있음 |
-| Payment Mandate | 결제자가 EIP-712로 서명한 결제 승인. nonce가 Cart Mandate 해시에 묶임 |
-| 영수증(Receipt) | 정산된 결제의 증명. 결제 ID, 금액, 수신자, 결제자, HSP 상태, tx 해시 |
+| Payer | The party that calls a tool or agent and pays for it: an A2A client, an MCP client or an OpenAI API client (user agent) |
+| Merchant | The party that provides paid agents, tools or models: an A2A agent (gateway), an MCP server or an OpenAI-compatible API server |
+| Spend-policy guard (Spend Guard) | A service that holds the payer's wallet key and signs only payments that pass the policy |
+| HSP Gateway | The settlement gateway responsible for issuing Cart Mandates (merchant API) and for verifying and executing Payment Mandates on-chain |
+| Cart Mandate | An order signed by the merchant as an ES256K JWT. It contains the amount, the payee address and the expiry |
+| Payment Mandate | A payment authorization signed by the payer with EIP-712. Its nonce is bound to the Cart Mandate hash |
+| Receipt | Proof of a settled payment: payment ID, amount, payee, payer, HSP status and tx hash |
 
-## 3. 설계 원칙
+## 3. Design principles
 
-1. **기존 표준 재사용** — 결제 요구·증명은 x402 v2 메시지 형식(`x402Version`, `accepts[]`, `accepted`, `payload`)을 따릅니다. MCP 쪽은 공식 확장 구조를 씁니다.
-2. **서명 전 차단** — 결제 서명은 정책 검사(건당·일일 한도, 예산, 허용 가맹점·수신 주소, Cart 만료·유효기간, 가맹점 서명, 지갑 동결)를 통과한 뒤에만 만들어집니다.
-3. **입력 결합** — Cart Mandate는 `(도구, 인자)` 해시에 묶입니다. 같은 결제로 다른 인자를 실행할 수 없습니다.
-4. **1회성** — 결제 ID는 한 번의 실행에만 쓰입니다. 같은 결제로 다시 요청하면 같은 결과를 돌려줍니다(멱등).
-5. **실패하면 환불** — 결제 후 실행이 실패하면 자동 환불합니다. 결제는 됐지만 결과를 받아가지 않으면 일정 시간(참조 구현 15분) 뒤 자동 환불합니다.
-6. **검증 가능한 영수증** — 모든 성공 결과에 tx 해시와 검증 URL이 붙습니다.
+1. **Reuse existing standards** — Payment requirements and proofs follow the x402 v2 message format (`x402Version`, `accepts[]`, `accepted`, `payload`). On the MCP side, the official extension mechanism is used.
+2. **Block before signing** — A payment signature is created only after the policy checks pass (per-transaction and daily limits, budget, allowed merchants and payee addresses, Cart expiry and validity period, merchant signature, wallet freeze).
+3. **Input binding** — A Cart Mandate is bound to the hash of `(tool, arguments)`. One payment cannot be used to run different arguments.
+4. **Single use** — A payment ID is used for exactly one execution. Repeating the request with the same payment returns the same result (idempotent).
+5. **Refund on failure** — If execution fails after payment, the payment is refunded automatically. If the payment went through but the result is never collected, it is refunded automatically after a set time (15 minutes in the reference implementation).
+6. **Verifiable receipts** — Every successful result carries a tx hash and a verification URL.
 
-## 4. 공통 데이터 모델
+## 4. Common data model
 
-### 4.1 PricingInfo — 호출 전 가격 공개
+### 4.1 PricingInfo — Pre-call price disclosure
 
-MCP에서는 `Tool._meta["org.hsp2026/mandatepay/pricing"]`, OpenAI API에서는 `/v1/models` 항목의 `mandatepay.pricing`에 실립니다.
+In MCP it is carried in `Tool._meta["org.hsp2026/mandatepay/pricing"]`; in the OpenAI API, in `mandatepay.pricing` of each `/v1/models` entry.
 
 ```json
 {
-  "version": "0.1", "currency": "USD", "model": "per_call", "merchant": "Agent Market",
+  "version": "0.1", "currency": "USD", "model": "per_call", "merchant": "AgentPort",
   "settlement": {"rail": "HSP", "scheme": "hsp-mandate", "asset": "USDC", "network": "hashkey-testnet"},
   "fromUsd": "0.0044", "toUsd": "0.0044",
-  "priceList": [{"label": "1회 호출", "price": "0.004", "fee": "0.0004", "total": "0.0044"}],
-  "quoteTool": "market_quote", "description": "$0.004/회"
+  "priceList": [{"label": "Single call", "price": "0.004", "fee": "0.0004", "total": "0.0044"}],
+  "quoteTool": "market_quote", "description": "$0.004/call"
 }
 ```
 
-`model`은 `per_call`(고정), `tiered`(옵션별), `per_unit`(입력량 비례), `dynamic`(호출 시 견적)입니다. 정확한 금액은 결제 요구의 `accepts[].amount`가 기준입니다.
+`model` is one of `per_call` (fixed), `tiered` (per option), `per_unit` (proportional to input size) or `dynamic` (quoted at call time). The authoritative amount is `accepts[].amount` in the payment requirement.
 
-### 4.2 PaymentRequired — 결제 요구
+### 4.2 PaymentRequired — Payment requirement
 
-x402 v2 `PaymentRequired`와 같은 모양입니다. `accepts[]` 각 항목의 `scheme`은 `hsp-mandate`이고, `extra.hsp`에 HSP Cart Mandate 참조가 들어갑니다.
+It has the same shape as x402 v2 `PaymentRequired`. The `scheme` of each `accepts[]` entry is `hsp-mandate`, and `extra.hsp` carries the reference to the HSP Cart Mandate.
 
 ```json
 {
   "x402Version": 2,
   "error": "payment_required",
-  "resource": {"url": "mcp://agent-market/tools/skill_translator_lite", "description": "라이트 번역 1회 호출",
+  "resource": {"url": "mcp://agent-market/tools/skill_translator_lite", "description": "Translator Lite, single call",
                "mimeType": "application/json"},
   "accepts": [{
     "scheme": "hsp-mandate",
@@ -92,42 +92,42 @@ x402 v2 `PaymentRequired`와 같은 모양입니다. `accepts[]` 각 항목의 `
       "name": "USD Coin", "version": "2", "symbol": "USDC", "decimals": 6, "currency": "USD",
       "amountUsd": "0.0044", "networkName": "hashkey-testnet", "protocol": "eip3009",
       "hsp": {
-        "gateway": "http://localhost:4000", "merchant": "Agent Market",
-        "paymentId": "am_1a2214a01cc72e06d59b4", "flowId": "13b14703-027e-4c19-8bf7-805c1d78bccf",
-        "paymentRequestId": "AM-1A2214A01CC72E06D59B4-PR", "cartMandateId": "AM-1A2214A01CC72E06D59B4",
+        "gateway": "http://localhost:4000", "merchant": "AgentPort",
+        "paymentId": "ap_1a2214a01cc72e06d59b4", "flowId": "13b14703-027e-4c19-8bf7-805c1d78bccf",
+        "paymentRequestId": "AP-1A2214A01CC72E06D59B4-PR", "cartMandateId": "AP-1A2214A01CC72E06D59B4",
         "cartExpiry": "2026-11-28T09:03:47Z", "confirmation": "payment-included",
         "paymentUrl": "http://localhost:4000/flow/13b14703-027e-4c19-8bf7-805c1d78bccf",
-        "items": [{"label": "라이트 번역 1회 호출", "amount": "0.004"}],
-        "fees": [{"label": "플랫폼 수수료 10%", "amount": "0.0004"}]
+        "items": [{"label": "Translator Lite, single call", "amount": "0.004"}],
+        "fees": [{"label": "Platform fee 10%", "amount": "0.0004"}]
       }
     }
   }],
   "extensions": {
     "org.hsp2026/mandatepay": {
       "version": "0.1",
-      "call": {"name": "skill_translator_lite", "arguments": {"text": "안녕하세요", "target_lang": "en"}},
+      "call": {"name": "skill_translator_lite", "arguments": {"text": "Bonjour", "target_lang": "en"}},
       "quote": {"base": "0.004", "fee": "0.0004", "total": "0.0044", "currency": "USD"}
     }
   }
 }
 ```
 
-| 필드 | 규칙 |
+| Field | Rule |
 |---|---|
-| `amount` | 토큰 최소 단위 정수 문자열(USDC 6자리 → $0.0044 = `4400`) |
-| `network` | CAIP-2 체인 ID(`eip155:<chainId>`) |
-| `extra.hsp.flowId` | HSP 결제 흐름 ID. 결제자는 이 흐름의 Cart Mandate(가맹점 JWT 포함)를 Gateway에서 조회·검증할 수 있음 |
-| `extra.hsp.paymentId` | 가맹점이 발급한 결제 ID. 재호출 시 증명으로 사용 |
-| `extensions[...].call` | 결제 대상 호출(도구 이름·인자). Cart Mandate는 이 인자의 해시에 묶임 |
+| `amount` | Integer string in the token's smallest unit (USDC has 6 decimals → $0.0044 = `4400`) |
+| `network` | CAIP-2 chain ID (`eip155:<chainId>`) |
+| `extra.hsp.flowId` | HSP payment flow ID. The payer can fetch and verify this flow's Cart Mandate (including the merchant JWT) from the Gateway |
+| `extra.hsp.paymentId` | Payment ID issued by the merchant. Used as the proof when the call is made again |
+| `extensions[...].call` | The call being paid for (tool name and arguments). The Cart Mandate is bound to the hash of these arguments |
 
-### 4.3 PaymentPayload — 결제 증명
+### 4.3 PaymentPayload — Payment proof
 
-x402 v2 `PaymentPayload` 모양입니다. `payload.type`은 두 가지입니다.
+It has the shape of x402 v2 `PaymentPayload`. `payload.type` takes one of two values.
 
-| type | 의미 | 정산 주체 |
+| type | Meaning | Settled by |
 |---|---|---|
-| `hsp-payment` | 결제자 쪽(가드)이 이미 HSP Gateway에 결제를 제출해 정산된 상태. 서버는 Gateway 상태만 확인 | 결제자 |
-| `signed-mandate` | 결제자가 서명만 한 AP2 Payment Mandate. 서버가 Gateway에 대신 제출(x402 `exact`와 같은 방식) | 서버(중계) |
+| `hsp-payment` | The payer side (guard) has already submitted the payment to the HSP Gateway and it is settled. The server only checks the status at the Gateway | Payer |
+| `signed-mandate` | An AP2 Payment Mandate that the payer has only signed. The server submits it to the Gateway on the payer's behalf (in the same way as x402 `exact`) | Server (relay) |
 
 ```json
 {
@@ -136,7 +136,7 @@ x402 v2 `PaymentPayload` 모양입니다. `payload.type`은 두 가지입니다.
   "accepted": {"scheme": "hsp-mandate", "network": "eip155:133", "amount": "4400", "...": "..."},
   "payload": {
     "type": "hsp-payment",
-    "paymentId": "am_1a2214a01cc72e06d59b4",
+    "paymentId": "ap_1a2214a01cc72e06d59b4",
     "flowId": "13b14703-027e-4c19-8bf7-805c1d78bccf",
     "txHash": "0x8c2ea66a68fd09366e705cdc737d8e12139525b45bf4875836f5818c7a5d9dcd",
     "payer": "0x9eeEa2161d2dD8413E0770F443901EE45447b7E3",
@@ -146,59 +146,59 @@ x402 v2 `PaymentPayload` 모양입니다. `payload.type`은 두 가지입니다.
 }
 ```
 
-`signed-mandate`의 `payload`는 `{"type": "signed-mandate", "paymentId", "flowId", "payer", "paymentMandate": {"payment_mandate_contents": {...}, "user_authorization": "0x<EIP-712 서명>"}}`입니다.
+For `signed-mandate`, the `payload` is `{"type": "signed-mandate", "paymentId", "flowId", "payer", "paymentMandate": {"payment_mandate_contents": {...}, "user_authorization": "0x<EIP-712 signature>"}}`.
 
-### 4.4 SettlementResponse와 Receipt — 영수증
+### 4.4 SettlementResponse and Receipt — Receipts
 
-성공 결과에는 x402 호환 요약(`SettlementResponse`)과 HSP 전체 영수증(`Receipt`)이 함께 붙습니다.
+A successful result carries both an x402-compatible summary (`SettlementResponse`) and the full HSP receipt (`Receipt`).
 
 ```json
 {
   "x402/payment-response": {"success": true, "transaction": "0x8c2e…9dcd", "network": "eip155:133",
                             "payer": "0x9eeE…b7E3"},
   "org.hsp2026/mandatepay/receipt": {
-    "paymentId": "am_1a2214a01cc72e06d59b4", "flowId": "13b14703-…", "merchant": "Agent Market",
+    "paymentId": "ap_1a2214a01cc72e06d59b4", "flowId": "13b14703-…", "merchant": "AgentPort",
     "amountUsd": "0.0044", "currency": "USD", "asset": "USDC", "network": "hashkey-testnet",
-    "payTo": "0xa29F…2949", "payer": "0x9eeE…b7E3", "cartMandateId": "AM-1A22…", "paymentRequestId": "AM-1A22…-PR",
+    "payTo": "0xa29F…2949", "payer": "0x9eeE…b7E3", "cartMandateId": "AP-1A22…", "paymentRequestId": "AP-1A22…-PR",
     "status": "payment-included", "txHash": "0x8c2e…9dcd", "paidAt": "2026-11-28T08:33:48Z",
     "verifyUrl": "http://localhost:4000/flow/13b14703-…"
   }
 }
 ```
 
-### 4.5 PolicyDecision — 가드 판단
+### 4.5 PolicyDecision — Guard decision
 
-차단·승인 대기 결과에는 가드 판단이 붙습니다. `signed: false`는 서명 자체가 만들어지지 않았다는 뜻입니다.
+Blocked and approval-pending results carry the guard's decision. `signed: false` means that no signature was created at all.
 
 ```json
 {"decisionId": "dec_…", "result": "deny", "executionStatus": "blocked", "signed": false, "amountUsd": "1.32",
- "summary": "차단: 건당 한도 — $1.32 > $1.00",
- "violations": [{"code": "PER_TX_LIMIT", "name": "건당 한도", "detail": "$1.32 > $1.00"}]}
+ "summary": "Blocked: per-transaction limit — $1.32 > $1.00",
+ "violations": [{"code": "PER_TX_LIMIT", "name": "Per-transaction limit", "detail": "$1.32 > $1.00"}]}
 ```
 
-### 4.6 오류 코드
+### 4.6 Error codes
 
-| 코드 | HTTP | 의미 |
+| Code | HTTP | Meaning |
 |---|---|---|
-| `payment_required` | 402 | 결제 필요(결제 요구 포함) |
-| `payment_invalid` | 402 | 결제 증명이 잘못됨(알 수 없는 결제, Gateway 거부 등) |
-| `payment_pending` | 402 | 결제가 아직 확정 전 |
-| `payment_expired` | 402 | Cart Mandate 만료 |
-| `price_exceeded` | 402 | 클라이언트 가격 상한 초과(결제하지 않음) |
-| `approval_required` | 402 | 지출 정책상 사람 승인 필요(재개 정보 포함) |
-| `approval_timeout` | 402 | 승인 대기 시간 초과. 결제자는 대기 중인 승인 요청을 취소했고 서명하지 않음 |
-| `spend_policy_blocked` | 403 | 가드가 서명 단계에서 차단 |
-| `approval_rejected` | 403 | 사람이 승인 거절 |
-| `input_mismatch` | 409 | 결제에 묶인 인자와 다른 인자로 실행 요청 |
-| `execution_failed` | 502 | 결제 후 실행 실패 → 자동 환불(환불 영수증 포함) |
-| `settlement_failed` | 502 | 정산 실패 |
-| `unauthorized` | 401 | 위임 결제·에이전트 모델에 인증 필요 |
+| `payment_required` | 402 | Payment required (includes the payment requirement) |
+| `payment_invalid` | 402 | Invalid payment proof (unknown payment, rejected by the Gateway, etc.) |
+| `payment_pending` | 402 | Payment not yet confirmed |
+| `payment_expired` | 402 | Cart Mandate expired |
+| `price_exceeded` | 402 | Client price cap exceeded (no payment made) |
+| `approval_required` | 402 | Human approval required by the spend policy (includes resume information) |
+| `approval_timeout` | 402 | Timed out waiting for approval. The payer has canceled the pending approval request and has not signed |
+| `spend_policy_blocked` | 403 | Blocked by the guard at the signing step |
+| `approval_rejected` | 403 | A human rejected the approval |
+| `input_mismatch` | 409 | Execution requested with arguments that differ from those bound to the payment |
+| `execution_failed` | 502 | Execution failed after payment → automatic refund (includes the refund receipt) |
+| `settlement_failed` | 502 | Settlement failed |
+| `unauthorized` | 401 | Authentication required for delegated payments and agent models |
 
-## 5. MCP 바인딩 (Protocol)
+## 5. MCP binding (Protocol)
 
-### 5.1 능력 협상
+### 5.1 Capability negotiation
 
-서버는 `initialize` 결과의 `capabilities.extensions`에 확장을 광고합니다.
+The server advertises the extension in `capabilities.extensions` of the `initialize` result.
 
 ```json
 "extensions": {
@@ -207,141 +207,141 @@ x402 v2 `PaymentPayload` 모양입니다. `payload.type`은 두 가지입니다.
     "modes": ["native", "x402", "delegated"],
     "settlement": {"rail": "HSP", "gateway": "http://localhost:4000", "network": "hashkey-testnet", "assets": ["USDC", "USDT"]},
     "x402": {"version": 2, "metaKeys": ["x402/payment", "x402/payment-response"]},
-    "merchant": "Agent Market"
+    "merchant": "AgentPort"
   }
 }
 ```
 
-결제할 수 있는 클라이언트는 `initialize` 요청의 `capabilities.extensions`에 같은 식별자를 광고합니다.
+A client that can pay advertises the same identifier in `capabilities.extensions` of the `initialize` request.
 
 ```json
 "extensions": {"org.hsp2026/mandatepay": {"version": "0.1", "schemes": ["hsp-mandate"],
                                           "payloads": ["hsp-payment", "signed-mandate"]}}
 ```
 
-### 5.2 가격 공개
+### 5.2 Price disclosure
 
-유료 도구는 `tools/list`의 `_meta`에 PricingInfo(4.1)를 싣습니다. 도구 설명에도 사람이 읽는 가격을 적는 것을 권장합니다(LLM이 비교해 고를 수 있도록).
+In `tools/list`, each paid tool carries PricingInfo (4.1) in its `_meta`. It is also recommended to state a human-readable price in the tool description (so that the LLM can compare tools and choose).
 
-### 5.3 결제 방식 결정
+### 5.3 Payment mode selection
 
-서버는 유료 도구 호출마다 아래 순서로 방식을 정합니다.
+For each paid tool call, the server selects the mode in the following order.
 
-| 조건 | 방식 | 결제 요구 표현 |
+| Condition | Mode | Payment requirement representation |
 |---|---|---|
-| 클라이언트가 확장을 광고함 | **native** | 확장 전용 결과 `resultType: "org.hsp2026/mandatepay/payment-required"` |
-| 광고하지 않음 + 결제 증명 없음 + 인증된 사용자(Bearer) | **delegated** | 없음. 서버가 사용자 보관 지갑으로 가드를 거쳐 결제 |
-| 그 밖의 경우 | **x402** | x402 v2 MCP 전송 규약: `isError: true` 결과, `structuredContent`와 `content[0].text`에 PaymentRequired |
+| The client advertises the extension | **native** | Extension-specific result `resultType: "org.hsp2026/mandatepay/payment-required"` |
+| Not advertised + no payment proof + authenticated user (Bearer) | **delegated** | None. The server pays from the user's custodial wallet through the guard |
+| Otherwise | **x402** | x402 v2 MCP transport convention: an `isError: true` result with PaymentRequired in `structuredContent` and `content[0].text` |
 
-확장 전용 결과는 확장을 광고한 클라이언트에게만 보내야 합니다(MUST). 광고하지 않은 클라이언트는 이 형식을 해석하지 못합니다.
+The extension-specific result MUST be sent only to clients that advertised the extension. Clients that did not advertise it cannot interpret this format.
 
-### 5.4 native 흐름
+### 5.4 native flow
 
 ```
-클라이언트(결제자)                     MCP 서버(가맹점)                     HSP Gateway       지출 정책 가드
-  │ tools/call skill_x {args}            │                                     │                  │
-  │─────────────────────────────────────▶│ Cart Mandate 생성(인자 해시 결합) ──▶│                  │
-  │◀─ resultType=…/payment-required ─────│                                     │                  │
-  │   {paymentRequired, call, quote}     │                                     │                  │
-  │ 정책 검사·서명 요청 ─────────────────────────────────────────────────────────────────────────▶│
-  │                                      │              Payment Mandate 제출 ◀──────────────────│ (통과 시에만 서명)
-  │                                      │                                     │ 검증·온체인 실행 │
-  │ tools/call skill_x {args}            │                                     │                  │
-  │   _meta["…/payment"]=PaymentPayload ▶│ 결제 상태 확인(1회성·인자 일치) ────▶│                  │
-  │◀─ result + _meta receipt ────────────│ 도구 실행                            │                  │
+Client (payer)                         MCP server (merchant)                     HSP Gateway           Spend-policy guard
+  │ tools/call skill_x {args}            │                                          │                      │
+  │─────────────────────────────────────▶│ create Cart Mandate (bind args hash) ───▶│                      │
+  │◀─ resultType=…/payment-required ─────│                                          │                      │
+  │   {paymentRequired, call, quote}     │                                          │                      │
+  │ request policy check + signature ─────────────────────────────────────────────────────────────────────▶│
+  │                                      │                   submit Payment Mandate │◀─────────────────────│ (signs only if checks pass)
+  │                                      │                                          │ verify, run on-chain │
+  │ tools/call skill_x {args}            │                                          │                      │
+  │   _meta["…/payment"]=PaymentPayload ▶│ check payment (single-use, args match) ─▶│                      │
+  │◀─ result + _meta receipt ────────────│ execute tool                             │                      │
 ```
 
-1. 클라이언트가 결제 정보 없이 `tools/call`을 보냅니다.
-2. 서버는 Cart Mandate를 만들고 확장 전용 결과를 돌려줍니다.
+1. The client sends `tools/call` without payment information.
+2. The server creates a Cart Mandate and returns the extension-specific result.
 
 ```json
 {"resultType": "org.hsp2026/mandatepay/payment-required",
  "paymentRequired": {"x402Version": 2, "accepts": [{"scheme": "hsp-mandate", "...": "..."}], "...": "..."},
- "call": {"name": "skill_translator_lite", "arguments": {"text": "안녕하세요", "target_lang": "en"}},
+ "call": {"name": "skill_translator_lite", "arguments": {"text": "Bonjour", "target_lang": "en"}},
  "quote": {"total": "0.0044", "currency": "USD"}}
 ```
 
-3. 클라이언트의 결제자가 결제합니다. 가드 결제자는 `flowId`로 가드에 승인을 요청합니다. 가드는 정책을 통과한 경우에만 EIP-712로 서명해 Gateway에 제출하고, 온체인 포함까지 기다립니다.
-4. 클라이언트는 **같은 도구·같은 인자**로 다시 호출하면서 `_meta["org.hsp2026/mandatepay/payment"]`에 PaymentPayload를 넣습니다.
-5. 서버는 결제 상태·인자 일치·1회성을 확인하고 도구를 실행합니다. 결과 `_meta`에 영수증을 붙입니다.
+3. The client's payer pays. A guard-backed payer requests approval from the guard with the `flowId`. The guard signs with EIP-712 and submits to the Gateway only if the policy passes, then waits for on-chain inclusion.
+4. The client calls again with **the same tool and the same arguments**, putting the PaymentPayload in `_meta["org.hsp2026/mandatepay/payment"]`.
+5. The server checks the payment status, the argument match and single use, then runs the tool. It attaches the receipt to the result `_meta`.
 
-차단·승인 거절·시간 초과처럼 결제자가 결제하지 않은 경우, 클라이언트 확장은 `isError: true` 결과(`_meta["…/decision"]` 포함)를 호스트에 돌려주고 재호출하지 않습니다.
+When the payer did not pay — because of a block, a rejected approval or a timeout, for example — the client extension returns an `isError: true` result (including `_meta["…/decision"]`) to the host and does not call again.
 
-### 5.5 x402 호환 흐름
+### 5.5 x402-compatible flow
 
-확장을 광고하지 않은 x402 v2 MCP 클라이언트는 `isError: true` 결과의 `structuredContent`에서 PaymentRequired를 읽습니다. 지원하는 scheme(`hsp-mandate`)으로 결제한 뒤 `_meta["x402/payment"]`에 PaymentPayload를 넣어 재호출합니다. 서버는 `_meta["x402/payment"]`와 `_meta["org.hsp2026/mandatepay/payment"]`를 모두 받아야 합니다(MUST). 응답 `_meta`에는 `x402/payment-response`가 붙습니다.
+An x402 v2 MCP client that does not advertise the extension reads PaymentRequired from `structuredContent` of the `isError: true` result. It pays with a supported scheme (`hsp-mandate`) and calls again with the PaymentPayload in `_meta["x402/payment"]`. The server MUST accept both `_meta["x402/payment"]` and `_meta["org.hsp2026/mandatepay/payment"]`. The response `_meta` carries `x402/payment-response`.
 
-### 5.6 delegated 흐름 (결제 확장이 없는 호스트)
+### 5.6 delegated flow (hosts without the payment extension)
 
-Claude Desktop·Claude Code처럼 결제 기능이 없는 호스트는 사용자 토큰(`Authorization: Bearer …`)으로 연결합니다. 서버는 토큰 사용자의 보관 지갑으로 결제를 요청하고, **가드가 같은 정책으로 검사**합니다.
+Hosts without payment capability, such as Claude Desktop and Claude Code, connect with a user token (`Authorization: Bearer …`). The server requests the payment from the token user's custodial wallet, and **the guard checks it against the same policy**.
 
-- 도구 목록은 사용자가 설치한 스킬(`market_install`)과 지갑 도구로 한정할 수 있습니다(SHOULD).
-- 사람 승인이 필요하면,
-  - 클라이언트가 URL 모드 elicitation을 지원하면 승인 페이지 URL을 elicitation으로 보내고 승인을 기다립니다.
-  - 지원하지 않으면 즉시 `approval_required` 오류를 돌려줍니다. `_meta["…/status"]`에 `{callId, approvalId, approvalUrl, resume: "payment_status"}`가 들어갑니다. 승인 뒤 `payment_status(call_id)`로 결과를 받습니다.
-- 결제는 됐지만 결과를 받아가지 않은 건은 일정 시간 뒤 자동 환불합니다(MUST).
-- 승인을 기다리던 결제자가 대기를 끝내면, 남아 있는 승인 요청을 취소해야 합니다(MUST). 그래야 뒤늦은 승인이 아무도 받지 않는 결제를 실행하지 않습니다.
+- The tool list SHOULD be limited to the skills the user has installed (`market_install`) and the wallet tools.
+- When human approval is required:
+  - If the client supports URL-mode elicitation, the server sends the approval page URL as an elicitation and waits for approval.
+  - Otherwise, the server immediately returns an `approval_required` error, with `{callId, approvalId, approvalUrl, resume: "payment_status"}` in `_meta["…/status"]`. After approval, the client fetches the result with `payment_status(call_id)`.
+- A call that was paid for but whose result is never collected MUST be refunded automatically after a set time.
+- When a payer that was waiting for approval stops waiting, it MUST cancel the outstanding approval request, so that a late approval cannot execute a payment whose result no one will collect.
 
-### 5.7 결과 `_meta` 키
+### 5.7 Result `_meta` keys
 
-| 키 | 위치 | 내용 |
+| Key | Location | Content |
 |---|---|---|
 | `org.hsp2026/mandatepay/pricing` | Tool | PricingInfo |
-| `org.hsp2026/mandatepay/payment` | tools/call 요청 | PaymentPayload |
-| `org.hsp2026/mandatepay/max-price` | tools/call 요청 | 클라이언트 가격 상한(USD 문자열) |
-| `org.hsp2026/mandatepay/receipt` | 결과 | Receipt |
-| `org.hsp2026/mandatepay/decision` | 결과 | PolicyDecision |
-| `org.hsp2026/mandatepay/refund` | 결과 | 환불 영수증 |
-| `org.hsp2026/mandatepay/status` | 결과 | `{mode, code, callId, approvalId, approvalUrl, invocationId}` |
-| `x402/payment`, `x402/payment-response` | 요청 / 결과 | x402 v2 호환 키 |
+| `org.hsp2026/mandatepay/payment` | tools/call request | PaymentPayload |
+| `org.hsp2026/mandatepay/max-price` | tools/call request | Client price cap (USD string) |
+| `org.hsp2026/mandatepay/receipt` | Result | Receipt |
+| `org.hsp2026/mandatepay/decision` | Result | PolicyDecision |
+| `org.hsp2026/mandatepay/refund` | Result | Refund receipt |
+| `org.hsp2026/mandatepay/status` | Result | `{mode, code, callId, approvalId, approvalUrl, invocationId}` |
+| `x402/payment`, `x402/payment-response` | Request / Result | x402 v2-compatible keys |
 
-### 5.8 실패와 환불
+### 5.8 Failures and refunds
 
-- 실행 실패: `isError: true`, `structuredContent.error = "execution_failed"`, `_meta`에 원 결제 영수증과 환불 영수증. 환불은 가드가 원거래의 결제자·금액과 대조한 뒤 실행합니다.
-- 결제 증명 오류: `payment_invalid` / `payment_pending` / `payment_expired`.
-- 인자 불일치: `input_mismatch`. 결제는 그대로 남고, 올바른 인자로 다시 호출하면 실행됩니다.
+- Execution failure: `isError: true`, `structuredContent.error = "execution_failed"`, with the original payment receipt and the refund receipt in `_meta`. The guard executes the refund only after matching it against the payer and amount of the original transaction.
+- Payment proof errors: `payment_invalid` / `payment_pending` / `payment_expired`.
+- Argument mismatch: `input_mismatch`. The payment remains intact; calling again with the correct arguments executes it.
 
-## 6. OpenAI 호환 API 바인딩 (API)
+## 6. OpenAI-compatible API binding (API)
 
-### 6.1 엔드포인트와 모델 ID
+### 6.1 Endpoints and model IDs
 
-| 엔드포인트 | 설명 |
+| Endpoint | Description |
 |---|---|
-| `GET /v1/models` | 모델 목록. 각 항목에 `mandatepay` 확장(가격, 대응 MCP 도구) |
-| `POST /v1/chat/completions` | OpenAI Chat Completions. `stream: true` 지원 |
+| `GET /v1/models` | Model list. Each entry carries the `mandatepay` extension (price, corresponding MCP tool) |
+| `POST /v1/chat/completions` | OpenAI Chat Completions. Supports `stream: true` |
 
-| 모델 ID | 의미 | 결제 |
+| Model ID | Meaning | Payment |
 |---|---|---|
-| `skill/<agent_id>` | 스킬 1회 호출 | 인증 없음 → x402 HTTP / Bearer → delegated |
-| `agent-market/auto` | gemma4 사용자 에이전트. 필요한 스킬을 MCP + MandatePay로 스스로 구매 | Bearer 필수. 예산(`budget_usd` 또는 대화 세션 예산) 안에서 결제 |
+| `skill/<agent_id>` | A single skill call | No authentication → x402 HTTP / Bearer → delegated |
+| `delego/auto` (alias `agent-market/auto`) | Delego. Autonomously delegates the required work to AgentPort agents over A2A + x402 | Bearer required. Pays within the budget (`budget_usd` or the conversation budget) |
 
-### 6.2 요청 확장
+### 6.2 Request extension
 
 ```json
 {
-  "model": "agent-market/auto",
-  "messages": [{"role": "user", "content": "'안녕하세요'를 영어로 번역해줘"}],
+  "model": "delego/auto",
+  "messages": [{"role": "user", "content": "Translate 'Bonjour' into English"}],
   "stream": true,
   "mandatepay": {"budget_usd": "0.50", "max_price_usd": "0.10", "session_id": null, "approval_wait_sec": 180}
 }
 ```
 
-| 필드 | 대상 | 설명 |
+| Field | Applies to | Description |
 |---|---|---|
-| `input` | skill | 스킬 입력 JSON. 없으면 마지막 user 메시지(JSON이면 그대로, 텍스트면 주 입력 필드)를 사용 |
-| `max_price_usd` | 공통 | 호출 1회 가격 상한 |
-| `budget_usd` | agent | 요청 단위 예산(가드 예산 범위로 생성) |
-| `session_id` | agent | 대화 세션의 예산·기록을 사용 |
-| `approval_wait_sec` | 공통 | 사람 승인을 기다릴 시간 |
+| `input` | skill | Skill input JSON. If absent, the last user message is used (as-is if it is JSON; as the primary input field if it is text) |
+| `max_price_usd` | all | Price cap per call |
+| `budget_usd` | agent | Per-request budget (created as a guard budget scope) |
+| `session_id` | agent | Uses the budget and history of the conversation session |
+| `approval_wait_sec` | all | How long to wait for human approval |
 
-### 6.3 x402 HTTP 흐름 (`skill/*`, 인증 없음)
+### 6.3 x402 HTTP flow (`skill/*`, no authentication)
 
-1. 결제 증명 없이 요청하면 `402`를 받습니다.
-   - 헤더 `PAYMENT-REQUIRED: base64(PaymentRequired)`
-   - 본문은 OpenAI 오류 객체입니다. `{"error": {"code": "payment_required", "type": "payment_error", …}, "mandatepay": {"paymentRequired": {…}}}`
-2. 결제자가 결제합니다.
-3. 같은 요청을 다시 보내면서 `PAYMENT-SIGNATURE: base64(PaymentPayload)`를 붙입니다. 결제 ID만 보내는 축약형 `X-HSP-Payment: <paymentId>`도 됩니다.
-4. `200` `chat.completion`을 받습니다. 헤더 `PAYMENT-RESPONSE: base64(SettlementResponse)`와 본문 `mandatepay.receipts[]`가 붙습니다.
+1. A request without payment proof receives `402`.
+   - Header `PAYMENT-REQUIRED: base64(PaymentRequired)`
+   - The body is an OpenAI error object: `{"error": {"code": "payment_required", "type": "payment_error", …}, "mandatepay": {"paymentRequired": {…}}}`
+2. The payer pays.
+3. The client resends the same request with `PAYMENT-SIGNATURE: base64(PaymentPayload)`. The short form `X-HSP-Payment: <paymentId>`, which carries only the payment ID, is also accepted.
+4. The client receives `200` with a `chat.completion`, carrying the header `PAYMENT-RESPONSE: base64(SettlementResponse)` and `mandatepay.receipts[]` in the body.
 
 ```json
 {"id": "chatcmpl-…", "object": "chat.completion", "model": "skill/translator-lite",
@@ -350,104 +350,156 @@ Claude Desktop·Claude Code처럼 결제 기능이 없는 호스트는 사용자
                 "totalUsd": "0.0044", "settlement": {"success": true, "transaction": "0x…"}}}
 ```
 
-### 6.4 에이전트 모델 스트리밍
+### 6.4 Agent model streaming
 
-`stream: true`이면 표준 `chat.completion.chunk` SSE를 보냅니다.
+With `stream: true`, the server sends standard `chat.completion.chunk` SSE.
 
-- 답변 텍스트는 `choices[0].delta.content`로 옵니다.
-- 에이전트 활동은 같은 청크의 확장 필드 `mandatepay.event`로 옵니다.
-- 마지막 청크(`finish_reason: "stop"`)에는 `mandatepay.summary`(영수증·합계·예산)가 붙습니다.
-- 표준 OpenAI SDK는 확장 필드를 무시하므로 그대로 동작합니다.
+- Answer text arrives in `choices[0].delta.content`.
+- Agent activity arrives in the extension field `mandatepay.event` of the same chunks.
+- The last chunk (`finish_reason: "stop"`) carries `mandatepay.summary` (receipts, total, budget).
+- Standard OpenAI SDKs ignore extension fields, so they work unchanged.
 
-| event.type | 내용 |
+| event.type | Content |
 |---|---|
-| `run` | 실행 ID, 세션 ID, 프로토콜(`MCP + MandatePay`), LLM API |
-| `mcp` | MCP 메시지 요약(방향, 메서드, 페이로드) — 프로토콜 인스펙터용 |
-| `llm` | LLM 단계(OpenAI Chat Completions 호출, 도구 호출 결정) |
-| `tool_call` | 스킬 구매 시작(도구, 인자, 가격) |
-| `payment` | 결제 단계: `mandate` → `guard` → `sign` → `hsp` → `result` |
-| `approval_required` | 사람 승인 필요(승인 ID, 금액) |
-| `tool_result` | 스킬 결과(상태, 결과, 영수증, 가드 판단, 환불) |
-| `spend`, `budget` | 이번 답변의 지출 합계, 세션 예산 |
+| `run` | Run ID, session ID, protocol (`MCP + MandatePay`), LLM API |
+| `mcp` | MCP message summary (direction, method, payload) — for the protocol inspector |
+| `llm` | LLM step (OpenAI Chat Completions call, tool-call decision) |
+| `tool_call` | Skill purchase started (tool, arguments, price) |
+| `payment` | Payment steps: `mandate` → `guard` → `sign` → `hsp` → `result` |
+| `approval_required` | Human approval required (approval ID, amount) |
+| `tool_result` | Skill result (status, result, receipt, guard decision, refund) |
+| `spend`, `budget` | Total spent on this answer; session budget |
 
-### 6.5 오류
+### 6.5 Errors
 
-오류는 OpenAI 오류 형식 `{"error": {"message", "type", "param", "code"}}`을 따르고, `code`는 4.6의 코드입니다. 상세는 `mandatepay`(가드 판단, 환불, 재개 정보)에 실립니다.
+Errors follow the OpenAI error format `{"error": {"message", "type", "param", "code"}}`, where `code` is one of the codes in 4.6. Details are carried in `mandatepay` (guard decision, refund, resume information).
 
-### 6.6 OpenAI SDK에서 쓰기
+### 6.6 Using the OpenAI SDK
 
 ```python
 import httpx
 from openai import AsyncOpenAI
-from hspkit.mandatepay.client import GuardPayer          # 또는 LocalKeyPayer
+from hspkit.mandatepay.client import GuardPayer          # or LocalKeyPayer
 from hspkit.mandatepay.openai_binding import MandatePayTransport
 
 payer = GuardPayer(guard_client, wallet_id, approval_wait_sec=60)
-http = httpx.AsyncClient(transport=MandatePayTransport(payer))      # 402 → 결제 → 재요청을 전송 계층에서 처리
+http = httpx.AsyncClient(transport=MandatePayTransport(payer))      # the transport layer handles 402 → pay → retry
 client = AsyncOpenAI(base_url="http://localhost:4100/v1", api_key="-", http_client=http)
 r = await client.chat.completions.create(model="skill/translator-lite",
-                                         messages=[{"role": "user", "content": '{"text": "안녕하세요", "target_lang": "en"}'}])
+                                         messages=[{"role": "user", "content": '{"text": "Bonjour", "target_lang": "en"}'}])
 print(r.choices[0].message.content, r.model_extra["mandatepay"]["receipts"][0]["txHash"])
 ```
 
-## 7. 보안 고려사항
+## 7. A2A binding (Agent)
 
-- **키 분리**: MCP 서버, LLM, MCP 클라이언트는 지갑 키를 보지 않습니다. 서명은 가드(보관 지갑) 또는 로컬 결제자만 합니다.
-- **가맹점 인증**: 결제자는 Cart Mandate의 ES256K JWT를 고정된 가맹점 공개키로 검증하고, `cart_hash`가 주문 내용과 같은지 확인합니다. 수신 주소는 가맹점 디렉터리의 주소와 같아야 합니다.
-- **만료·유효기간**: Cart TTL 상한, 서명 유효기간 상한(기본 300초)을 둡니다.
-- **재사용 방지**: Payment Mandate의 nonce는 mandate 해시입니다. 결제 ID는 1회성이며 인자 해시에 묶입니다.
-- **LLM 통제**: LLM은 결제 여부를 결정할 수 없습니다. 답변의 결제 금액·이미지 URL은 실제 영수증과 결과로만 만듭니다.
-- **사람 승인**: 승인은 대화창 밖(승인 페이지, URL elicitation)에서 이뤄집니다.
-- **위임 토큰**: 위임 결제는 토큰 사용자 지갑의 정책·예산 안에서만 일어납니다. 토큰을 폐기하면 즉시 멈춥니다.
-- **환불 검증**: 환불·정산 이체도 가드가 원거래(흐름 ID, 결제자, 금액)와 대조한 뒤 서명합니다.
+This binding adds payment to A2A (Agent2Agent) 0.3 JSON-RPC 2.0 agents. Payment status keys and the flow follow the A2A x402 extension (`https://github.com/google-agentic-commerce/a2a-x402/blob/main/spec/v0.1`), and the payment objects are this standard's x402 v2 `PaymentRequired` (4.2) and `PaymentPayload` (4.3), used unchanged (scheme `hsp-mandate`). A2A delegation is therefore governed by the same wallet and the same guard policy as the MCP and OpenAI bindings.
 
-## 8. 적합성 체크리스트
+### 7.1 Agent Card and registry
 
-**서버(가맹점)**
+- A paid agent declares the x402 extension with `required: true` in `capabilities.extensions` of its Agent Card (`…/.well-known/agent-card.json`) and lists `hsp-mandate` in `params.schemes`.
+- Pre-call price disclosure: the `params` of the `urn:agentport:pricing:v1` extension carry `priceList`, `pricing` (4.1 PricingInfo), `inputSchema` and `sampleInput`.
+- The registry `GET /a2a/agents` returns the cards of the registered agents. The client reads the cards and chooses the agent to delegate to.
+- The client puts the x402 extension URI in the `X-A2A-Extensions` request header, and the server signals activation with the same header.
 
-- [ ] `capabilities.extensions["org.hsp2026/mandatepay"]`를 광고한다 (MUST)
-- [ ] 유료 도구에 `_meta` PricingInfo를 싣는다 (SHOULD)
-- [ ] 확장을 광고한 클라이언트에만 확장 전용 결과를 보낸다 (MUST)
-- [ ] 그 밖의 클라이언트에는 x402 v2 `isError` 형식을 쓴다 (MUST)
-- [ ] `_meta["…/payment"]`와 `_meta["x402/payment"]`를 모두 받는다 (MUST)
-- [ ] 결제 상태, 인자 해시 일치, 결제 1회성을 확인한 뒤 실행한다 (MUST)
-- [ ] 성공 결과에 Receipt와 `x402/payment-response`를 붙인다 (MUST)
-- [ ] 실행 실패 시 자동 환불하고 환불 영수증을 붙인다 (MUST)
-- [ ] 결제 후 결과 미수령 건을 자동 환불한다 (MUST)
+### 7.2 Flow
 
-**클라이언트(결제자)**
-
-- [ ] 결제할 수 있을 때만 확장을 광고한다 (MUST)
-- [ ] 결제 서명 전에 정책 검사를 한다(가드 또는 로컬 정책) (MUST)
-- [ ] 가맹점 서명과 수신 주소를 검증한다 (MUST)
-- [ ] 결제 후 같은 도구·같은 인자로 재호출한다 (MUST)
-- [ ] 차단 시 재시도하지 않고 사유를 호스트에 돌려준다 (SHOULD)
-- [ ] 승인 대기를 포기하면 대기 중인 승인 요청을 취소한다 (MUST)
-
-## 9. x402 v2 MCP 전송과의 관계
-
-| 항목 | x402 v2 MCP 전송 | MandatePay |
+| Step | Message | Task state · `status.message.metadata` |
 |---|---|---|
-| 결제 요구 | `isError` 결과 + PaymentRequired | 같음(x402 모드) + 확장 전용 결과(native 모드) |
-| 결제 증명 | `_meta["x402/payment"]` | 같은 키 + `_meta["org.hsp2026/mandatepay/payment"]` |
-| 정산 응답 | `_meta["x402/payment-response"]` | 같음 + HSP Receipt |
-| 능력 협상 | 없음 | MCP 공식 확장(`capabilities.extensions`) |
-| 호출 전 가격 공개 | 정의 없음 | Tool `_meta` PricingInfo |
-| 가맹점 서명 주문서 | 없음 | HSP Cart Mandate(ES256K JWT, 인자 해시 결합) |
-| 정책·사람 승인 | 정의 없음 | 가드 판단(`decision`), URL elicitation / `payment_status` 재개 |
-| 환불 | 정의 없음 | 실행 실패·미수령 자동 환불 |
-| OpenAI API | 해당 없음 | `/v1/models` 가격, 402 헤더, `mandatepay` 확장 필드, 스트리밍 결제 이벤트 |
+| 1 | Client `message/send` (DataPart input, no payment information) | — |
+| 2 | Server responds with a Task | `input-required` · `x402.payment.status = payment-required` · `x402.payment.required` = PaymentRequired |
+| 3 | Client pays | Policy check (guard or local policy) → EIP-712 signature of the Payment Mandate → HSP execution (`hsp-payment`) or forwarding of the signature (`signed-mandate`) |
+| 4 | Client `message/send` (same `taskId`) | `x402.payment.status = payment-submitted` · `x402.payment.payload` = PaymentPayload |
+| 5 | Server verifies the payment and executes | `completed` · result artifact (DataPart; FilePart for images) · `payment-completed` · `x402.payment.receipts` (SettlementResponse) · `org.hsp2026/mandatepay/receipt` (Receipt) |
 
-## 10. 참조 구현
+- If the client decides not to pay, it sends `payment-rejected` on the same task, and the server closes the task as `canceled`. The order expires unpaid.
+- A payment verification failure results in `failed` + `payment-failed` + `x402.payment.error` (an error code from 4.6). If execution fails after payment, the result is `failed` + `payment-completed`, with the receipt and the refund (`org.hsp2026/mandatepay/refund`) attached.
+- The input is fixed to the task at step 2 (the Cart Mandate is bound to the input hash). Step 4 sends only the payment proof.
+- `tasks/get` returns the latest state again; only tasks in the `input-required` state can be canceled with `tasks/cancel`.
 
-| 위치 | 내용 |
+### 7.3 Delegation agents acting on behalf of the user
+
+An agent that delegates work on behalf of the user (reference implementation: Delego) observes the following.
+
+- It MUST sign payments only within the spend policy set by the user, and MUST keep a budget scope for each conversation (or each received request).
+- When an external agent calls this agent over A2A, it SHOULD treat the call as a separate payment path (`a2a`), so that the user can set allow, human approval or deny for it separately.
+- For a payment that requires human approval, it MUST keep the task in `working` and MUST accept the approval only in the user's own UI.
+- It MUST compute any payment amounts stated in its answers solely from the receipts it has received.
+
+### 7.4 Errors (JSON-RPC)
+
+| Code | Meaning |
 |---|---|
-| `hspkit/mandatepay/spec.py` | 상수, 객체 생성·검증, 오류 코드 |
-| `hspkit/mandatepay/server.py` | `MandatePayServer` — MCP 서버 확장(도구 호출 가로채기, 방식 결정, 결과 표현) |
-| `hspkit/mandatepay/client.py` | `MandatePayClient` — MCP 클라이언트 확장(결제 요구 결과 처리) · `GuardPayer` · `LocalKeyPayer` |
-| `hspkit/mandatepay/openai_binding.py` | OpenAI 오류·completion·chunk·SSE, `MandatePayTransport`(OpenAI SDK용) |
-| `hspkit/mandatepay/settle.py` | `signed-mandate` 중계 |
-| Agent Market `/mcp` | MandatePay MCP 서버(Streamable HTTP). Claude Desktop용 stdio 프록시 `python -m agent_market.mcp_server` |
-| Agent Market `/v1` | OpenAI 호환 API(`skill/*`, `agent-market/auto`) |
-| Agent Market `/chat` | 데모 채팅. OpenAI 스트리밍 API로 에이전트를 부르고, 에이전트는 MCP + MandatePay로 스킬을 구매 |
-| `agent-market/backend/tests/test_mandatepay.py` | native·로컬 서명 중계·x402 호환·위임·승인 재개·OpenAI 402·스트리밍·미수령 환불 테스트 |
+| `-32602` | Invalid input (input schema violation or missing required field, missing payment proof) |
+| `-32001` | Task not found |
+| `-32002` | Task cannot be canceled |
+| `-32004` | Unsupported operation (streaming or push, a message sent to a finished task) |
+| `-32000` | Authentication required (Bearer token for the delegation agent) |
+
+## 8. Security considerations
+
+- **Key isolation**: The MCP server, the LLM and the MCP client never see wallet keys. Only the guard (custodial wallet) or a local payer signs.
+- **Merchant authentication**: The payer verifies the Cart Mandate's ES256K JWT against the pinned merchant public key and checks that `cart_hash` matches the order contents. The payee address must match the address in the merchant directory.
+- **Expiry and validity period**: Upper bounds apply to the Cart TTL and to the signature validity period (300 seconds by default).
+- **Replay protection**: The Payment Mandate nonce is the mandate hash. Payment IDs are single-use and bound to the arguments hash.
+- **LLM control**: The LLM cannot decide whether to pay. Payment amounts and image URLs in answers are built only from actual receipts and results.
+- **Human approval**: Approval happens outside the chat window (approval page, URL elicitation).
+- **Delegation tokens**: Delegated payments happen only within the policy and budget of the token user's wallet. Revoking the token stops them immediately.
+- **Refund verification**: The guard signs refunds and settlement transfers, too, only after matching them against the original transaction (flow ID, payer, amount).
+
+## 9. Conformance checklist
+
+**Server (merchant)**
+
+- [ ] Advertises `capabilities.extensions["org.hsp2026/mandatepay"]` (MUST)
+- [ ] Includes PricingInfo in the `_meta` of paid tools (SHOULD)
+- [ ] Sends extension-specific results only to clients that advertised the extension (MUST)
+- [ ] Uses the x402 v2 `isError` format for all other clients (MUST)
+- [ ] Accepts both `_meta["…/payment"]` and `_meta["x402/payment"]` (MUST)
+- [ ] Executes only after checking the payment status, the arguments-hash match and single use of the payment (MUST)
+- [ ] Attaches the Receipt and `x402/payment-response` to successful results (MUST)
+- [ ] Refunds automatically on execution failure and attaches the refund receipt (MUST)
+- [ ] Automatically refunds paid calls whose results are never collected (MUST)
+- [ ] A2A: Declares the x402 extension as `required` in the Agent Card and follows the order `payment-required` → `payment-submitted` → `completed` (MUST)
+
+**Client (payer)**
+
+- [ ] Advertises the extension only when it can pay (MUST)
+- [ ] Performs a policy check (guard or local policy) before signing a payment (MUST)
+- [ ] Verifies the merchant signature and the payee address (MUST)
+- [ ] After paying, calls again with the same tool and the same arguments (MUST)
+- [ ] When blocked, does not retry and returns the reason to the host (SHOULD)
+- [ ] Cancels the pending approval request when it gives up waiting for approval (MUST)
+- [ ] A2A: Sends `payment-submitted` with the same `taskId` after paying, or `payment-rejected` when not paying (MUST)
+
+## 10. Relationship to the x402 v2 MCP transport
+
+| Aspect | x402 v2 MCP transport | MandatePay |
+|---|---|---|
+| Payment requirement | `isError` result + PaymentRequired | Same (x402 mode) + extension-specific result (native mode) |
+| Payment proof | `_meta["x402/payment"]` | Same key + `_meta["org.hsp2026/mandatepay/payment"]` |
+| Settlement response | `_meta["x402/payment-response"]` | Same + HSP Receipt |
+| Capability negotiation | None | Official MCP extension (`capabilities.extensions`) |
+| Pre-call price disclosure | Not defined | Tool `_meta` PricingInfo |
+| Merchant-signed order | None | HSP Cart Mandate (ES256K JWT, bound to the arguments hash) |
+| Policy and human approval | Not defined | Guard decision (`decision`), URL elicitation / resume via `payment_status` |
+| Refunds | Not defined | Automatic refund on execution failure or uncollected result |
+| OpenAI API | Not applicable | `/v1/models` pricing, 402 headers, `mandatepay` extension field, streaming payment events |
+| A2A | Not applicable | The same PaymentRequired, PaymentPayload and SettlementResponse in the A2A x402 extension keys (`x402.payment.*`) |
+
+## 11. Reference implementation
+
+| Location | Contents |
+|---|---|
+| `hspkit/mandatepay/spec.py` | Constants, object construction and validation, error codes |
+| `hspkit/mandatepay/server.py` | `MandatePayServer` — MCP server extension (intercepts tool calls, selects the mode, shapes results) |
+| `hspkit/mandatepay/client.py` | `MandatePayClient` — MCP client extension (handles payment-required results) · `GuardPayer` · `LocalKeyPayer` |
+| `hspkit/mandatepay/openai_binding.py` | OpenAI errors, completions, chunks and SSE; `MandatePayTransport` (for the OpenAI SDK) |
+| `hspkit/mandatepay/settle.py` | `signed-mandate` relay |
+| `agent_market/a2a.py` · `a2a_agentport.py` | A2A protocol and client (x402 payment round trip) · AgentPort A2A gateway (registry, per-agent cards and JSON-RPC) |
+| `agent_market/delego.py` · `agent.py` | Delego — the user agent that delegates over A2A, and Delego's own A2A server (`/a2a/delego`) |
+| AgentPort `/a2a/agents` | A2A registry. Per-agent `/a2a/agents/<id>` (JSON-RPC) and Agent Card |
+| AgentPort `/mcp` | MandatePay MCP server (Streamable HTTP). stdio proxy for Claude Desktop: `python -m agent_market.mcp_server` |
+| AgentPort `/v1` | OpenAI-compatible API (`skill/*`, `delego/auto`) |
+| Delego `/delego` | Delegation AI service. Clients call Delego through the OpenAI streaming API, and Delego delegates to AgentPort agents over A2A + x402 |
+| `agent-market/backend/tests/test_mandatepay.py` | Tests for native mode, local-signature relay, x402 compatibility, delegation, approval resume, OpenAI 402, streaming and refunds of uncollected results |
+| `agent-market/backend/tests/test_a2a.py` | Tests for the A2A registry and cards, the x402 payment round trip, task termination on guard denial, and the Delego A2A server |

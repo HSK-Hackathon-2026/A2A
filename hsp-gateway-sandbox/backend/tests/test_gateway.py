@@ -163,6 +163,20 @@ def test_sandbox_merchant_rotation(stack):
     assert rot["app_key"] == first["data"]["app_key"] and rot["app_secret"] != first["data"]["app_secret"]
 
 
+def test_sandbox_merchant_rename_keeps_the_app_key(stack):
+    gw, recv = stack
+    _, pub = es256k.generate_keypair()
+    old = httpx.post(f"{gw.url}/sandbox/merchants", json={"merchant_name": "Old Shop Name", "public_key_pem": pub}).json()
+    other = httpx.post(f"{gw.url}/sandbox/merchants", json={"merchant_name": "Taken Name", "public_key_pem": pub}).json()
+    key = old["data"]["app_key"]
+    r = httpx.put(f"{gw.url}/sandbox/merchants/{key}", json={"merchant_name": "New Shop Name"})
+    assert r.status_code == 200 and r.json()["merchant_name"] == "New Shop Name" and r.json()["app_key"] == key
+    names = {m["merchant_name"] for m in httpx.get(f"{gw.url}/sandbox/merchants").json()}
+    assert "New Shop Name" in names and "Old Shop Name" not in names
+    taken = httpx.put(f"{gw.url}/sandbox/merchants/{key}", json={"merchant_name": "Taken Name"})
+    assert taken.status_code == 409 and other["code"] == 0
+
+
 def test_insufficient_balance_and_simulated_failure(stack):
     gw, recv = stack
 

@@ -44,6 +44,7 @@ class MerchantIn(BaseModel):
 class MerchantPatch(BaseModel):
     webhook_url: str | None = None
     pay_to: list[str] | None = None
+    merchant_name: str | None = None  # sandbox: rename the merchant, keeping its app_key and credentials
 
 class FaucetIn(BaseModel):
     address: str
@@ -241,7 +242,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
 
     @app.put("/sandbox/merchants/{app_key}")
     async def sandbox_merchant_update(app_key: str, patch: MerchantPatch) -> JSONResponse:
-        return JSONResponse(gw.update_merchant(app_key, patch.webhook_url, patch.pay_to))
+        return JSONResponse(gw.update_merchant(app_key, patch.webhook_url, patch.pay_to, patch.merchant_name))
 
 
     @app.post("/sandbox/faucet")

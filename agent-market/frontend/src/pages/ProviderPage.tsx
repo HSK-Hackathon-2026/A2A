@@ -1,4 +1,4 @@
-// 공급자·정산: my agents (status toggle), market ledger, on-chain settlement payouts.
+// Providers & settlement: my agents (status toggle), market ledger, on-chain settlement payouts.
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api, errorMessage } from "../api";
@@ -32,7 +32,7 @@ function MyAgentRow({ agent, onChanged }: { agent: AgentDetail; onChanged: () =>
     setBusy(true);
     try {
       await api.patchAgent(agent.id, { status: on ? "active" : "disabled" });
-      toast.success(on ? `${agent.name} 판매를 재개했습니다` : `${agent.name} 판매를 중지했습니다 (마켓에서 숨김)`);
+      toast.success(on ? `${agent.name} is live again` : `${agent.name} paused (hidden from the market)`);
       onChanged();
     } catch (e) {
       toast.error(errorMessage(e));
@@ -59,8 +59,8 @@ function MyAgentRow({ agent, onChanged }: { agent: AgentDetail; onChanged: () =>
       </td>
       <td>
         <span className="toggle-cell">
-          <Toggle checked={active} onChange={toggle} disabled={busy} label={`${agent.name} 판매 상태`} />
-          <span className={active ? "success-text small" : "muted small"}>{active ? "판매 중" : "중지"}</span>
+          <Toggle checked={active} onChange={toggle} disabled={busy} label={`${agent.name} listing status`} />
+          <span className={active ? "success-text small" : "muted small"}>{active ? "Live" : "Paused"}</span>
         </span>
       </td>
     </tr>
@@ -68,22 +68,22 @@ function MyAgentRow({ agent, onChanged }: { agent: AgentDetail; onChanged: () =>
 }
 
 function SettlementTable({ rows }: { rows: Settlement[] }) {
-  if (!rows.length) return <EmptyState compact icon="🏦" title="아직 정산 기록이 없습니다" description="‘정산 실행’을 누르면 미정산 매출이 공급자 지갑으로 온체인 지급됩니다." />;
+  if (!rows.length) return <EmptyState compact icon="🏦" title="No settlements yet" description="Press ‘Run settlement’ to pay unsettled revenue out on chain to provider wallets." />;
   return (
     <div className="table-wrap">
       <table className="table">
         <thead>
           <tr>
-            <th scope="col">시각</th>
-            <th scope="col">공급자</th>
+            <th scope="col">Time</th>
+            <th scope="col">Provider</th>
             <th scope="col" className="num">
-              지급액
+              Payout
             </th>
             <th scope="col" className="num">
-              건수
+              Calls
             </th>
-            <th scope="col">상태</th>
-            <th scope="col">트랜잭션</th>
+            <th scope="col">Status</th>
+            <th scope="col">Transaction</th>
           </tr>
         </thead>
         <tbody>
@@ -99,7 +99,7 @@ function SettlementTable({ rows }: { rows: Settlement[] }) {
                 <SettlementBadge status={s.status} />
                 {s.error && <span className="danger-text small"> {s.error}</span>}
               </td>
-              <td>{s.tx_hash ? <TxHash hash={s.tx_hash} label="정산 트랜잭션" /> : <span className="muted">—</span>}</td>
+              <td>{s.tx_hash ? <TxHash hash={s.tx_hash} label="Settlement transaction" /> : <span className="muted">—</span>}</td>
             </tr>
           ))}
         </tbody>
@@ -451,7 +451,7 @@ function DisputeQueue({ refreshKey, onChanged }: { refreshKey: number; onChanged
 }
 
 export default function ProviderPage() {
-  useDocumentTitle("공급자·정산");
+  useDocumentTitle("Providers & settlement");
   const { user, loading, isAdmin } = useAuth();
   const toast = useToast();
   const navigate = useNavigate();
@@ -479,8 +479,8 @@ export default function ProviderPage() {
     try {
       const r = await api.runSettlement();
       setSettleResult(r);
-      if (r.length === 0) toast.info("지급할 미정산 금액이 없습니다 (공급자별 $0.01 이상부터 지급)");
-      else toast.success(`${r.length}개 공급자에게 정산을 실행했습니다`);
+      if (r.length === 0) toast.info("Nothing to pay out (payouts start at $0.01 per provider)");
+      else toast.success(`Ran settlement for ${r.length} ${r.length === 1 ? "provider" : "providers"}`);
       void ledger.reload();
       void dash.reload();
       void payouts.reload();
@@ -501,24 +501,24 @@ export default function ProviderPage() {
     <div className="container page provider-page">
       <header className="page-head">
         <div>
-          <h1>공급자·정산</h1>
+          <h1>Providers & settlement</h1>
           <p className="page-sub">
-            호출 매출은 마켓 treasury 에 HSP 로 입금되고, 수수료 10% 를 뺀 순매출이 공급자 정산 지갑으로 온체인 지급됩니다. 지급도 지출 가드 정책(등록된
-            정산 주소만 허용)을 통과해야 서명됩니다.
+            Call revenue is paid into the market treasury over HSP, and net revenue after the 10% fee is paid out on chain to each
+            provider's payout wallet. Payouts, too, are signed only after passing the Spend Guard policy (registered payout addresses only).
           </p>
         </div>
         <div className="page-head-actions">
           {isAdmin ? (
             <Button onClick={settle} loading={settling} icon="🏦" size="lg">
-              정산 실행
+              Run settlement
             </Button>
           ) : (
             <p className="small muted settle-note">
-              정산 실행은 운영자(admin) 계정만 할 수 있습니다.
+              Only the operator (admin) account can run settlement.
               {!user && (
                 <>
                   {" "}
-                  <Link to="/login?next=/provider">로그인</Link>
+                  <Link to="/login?next=/provider">Sign in</Link>
                 </>
               )}
             </p>
@@ -526,28 +526,28 @@ export default function ProviderPage() {
         </div>
       </header>
 
-      <section className="kpi-strip kpi-strip-flat" aria-label="정산 요약">
-        <Stat label="정산 대상 호출" value={totals ? formatCount(totals.calls) : "—"} />
-        <Stat label="총 결제액 (gross)" value={totals ? <Money value={totals.gross} /> : "—"} />
-        <Stat label="플랫폼 수수료" value={totals ? <Money value={totals.fees} /> : "—"} />
-        <Stat label="미정산 순매출" value={totals ? <Money value={totals.unsettled} /> : "—"} tone="accent" />
+      <section className="kpi-strip kpi-strip-flat" aria-label="Settlement summary">
+        <Stat label="Billable calls" value={totals ? formatCount(totals.calls) : "—"} />
+        <Stat label="Gross payments" value={totals ? <Money value={totals.gross} /> : "—"} />
+        <Stat label="Platform fees" value={totals ? <Money value={totals.fees} /> : "—"} />
+        <Stat label="Unsettled net revenue" value={totals ? <Money value={totals.unsettled} /> : "—"} tone="accent" />
       </section>
 
       {settleResult && (
-        <Card className="settle-result" title="온체인 정산 지급 결과" actions={<Button size="sm" variant="ghost" onClick={() => setSettleResult(null)}>닫기</Button>}>
+        <Card className="settle-result" title="On-chain settlement payouts" actions={<Button size="sm" variant="ghost" onClick={() => setSettleResult(null)}>Close</Button>}>
           {settleResult.length === 0 ? (
-            <p className="muted">지급할 미정산 금액이 없습니다.</p>
+            <p className="muted">Nothing to pay out.</p>
           ) : (
             <ul className="settle-list">
               {settleResult.map((s) => (
                 <li key={s.id} className={`settle-item is-${s.status}`}>
                   <div>
                     <strong>{s.provider_name ?? s.provider_id}</strong>
-                    <span className="muted small"> · {s.entries ?? 0}건</span>
+                    <span className="muted small"> · {s.entries ?? 0} {s.entries === 1 ? "call" : "calls"}</span>
                   </div>
                   <Money value={s.amount} strong />
                   <SettlementBadge status={s.status} />
-                  {s.tx_hash ? <TxHash hash={s.tx_hash} label="정산 트랜잭션" /> : <span className="danger-text small">{s.error ?? "—"}</span>}
+                  {s.tx_hash ? <TxHash hash={s.tx_hash} label="Settlement transaction" /> : <span className="danger-text small">{s.error ?? "—"}</span>}
                 </li>
               ))}
             </ul>
@@ -559,11 +559,11 @@ export default function ProviderPage() {
       {isAdmin && <DisputeQueue refreshKey={adminTick} onChanged={adminChanged} />}
 
       <Card
-        title="내 에이전트"
-        subtitle="판매 상태를 끄면 마켓 목록과 호출에서 제외됩니다."
+        title="My agents"
+        subtitle="Pausing an agent hides it from the market list and stops calls to it."
         actions={
           <LinkButton to="/publish" size="sm" icon="＋">
-            새 에이전트 등록
+            Publish new agent
           </LinkButton>
         }
       >
@@ -573,9 +573,9 @@ export default function ProviderPage() {
           <EmptyState
             compact
             icon="🔐"
-            title="로그인하면 내 에이전트와 매출을 볼 수 있습니다"
-            description="데모 공급자 계정: provider / provider1234"
-            action={<LinkButton to="/login?next=/provider">로그인</LinkButton>}
+            title="Sign in to see your agents and revenue"
+            description="Demo provider account: provider / provider1234"
+            action={<LinkButton to="/login?next=/provider">Sign in</LinkButton>}
           />
         ) : dash.loading && !dash.data ? (
           <PageLoader />
@@ -587,22 +587,22 @@ export default function ProviderPage() {
               <table className="table">
                 <thead>
                   <tr>
-                    <th scope="col">에이전트</th>
-                    <th scope="col">유형</th>
-                    <th scope="col">가격</th>
+                    <th scope="col">Agent</th>
+                    <th scope="col">Type</th>
+                    <th scope="col">Price</th>
                     <th scope="col" className="num">
-                      호출
+                      Calls
                     </th>
                     <th scope="col" className="num">
-                      성공률
+                      Success rate
                     </th>
                     <th scope="col" className="num">
-                      평균
+                      Avg. time
                     </th>
                     <th scope="col" className="num">
-                      매출(단가 기준)
+                      Revenue (base price)
                     </th>
-                    <th scope="col">판매</th>
+                    <th scope="col">Listing</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -615,16 +615,16 @@ export default function ProviderPage() {
             {dash.data.ledger.map((l) => (
               <div key={l.provider_id} className="my-ledger">
                 <span>
-                  <strong>{l.provider_name}</strong> 정산 지갑 <Hash value={l.payout_address} label="정산 주소" />
+                  <strong>{l.provider_name}</strong> payout wallet <Hash value={l.payout_address} label="Payout address" />
                 </span>
                 <span>
-                  미정산 <Money value={l.unsettled} strong />
+                  Unsettled <Money value={l.unsettled} strong />
                 </span>
                 <span>
-                  정산 완료 <Money value={l.settled} />
+                  Settled <Money value={l.settled} />
                 </span>
                 <span className="muted small">
-                  {l.calls}건 · 수수료 <Money value={l.fees} />
+                  {l.calls} {l.calls === 1 ? "call" : "calls"} · fees <Money value={l.fees} />
                 </span>
               </div>
             ))}
@@ -633,9 +633,9 @@ export default function ProviderPage() {
           <EmptyState
             compact
             icon="🛠️"
-            title="아직 등록한 에이전트가 없습니다"
-            description="Python 코드나 API 엔드포인트로 첫 에이전트를 등록해 보세요."
-            action={<LinkButton to="/publish">에이전트 등록</LinkButton>}
+            title="No agents published yet"
+            description="Publish your first agent from Python code or an API endpoint."
+            action={<LinkButton to="/publish">Publish agent</LinkButton>}
           />
         )}
       </Card>
@@ -657,16 +657,16 @@ export default function ProviderPage() {
       )}
 
       <Card
-        title="공급자별 원장"
-        subtitle={ledger.data?.scope === "all" ? "모든 공급자의 매출·수수료·정산 현황 (운영자 보기)" : "내가 운영하는 공급자의 매출·수수료·정산 현황"}
+        title="Ledger by provider"
+        subtitle={ledger.data?.scope === "all" ? "Revenue, fees and settlement for every provider (operator view)" : "Revenue, fees and settlement for the providers you run"}
       >
         {!user && !loading ? (
           <EmptyState
             compact
             icon="🔒"
-            title="로그인이 필요합니다"
-            description="원장은 로그인한 공급자에게 자기 매출만, 운영자에게 전체가 보입니다."
-            action={<LinkButton to="/login?next=/provider">로그인</LinkButton>}
+            title="Sign-in required"
+            description="Signed-in providers see only their own revenue; the operator sees everything."
+            action={<LinkButton to="/login?next=/provider">Sign in</LinkButton>}
           />
         ) : ledger.loading && !ledger.data ? (
           <PageLoader />
@@ -677,25 +677,25 @@ export default function ProviderPage() {
             <table className="table">
               <thead>
                 <tr>
-                  <th scope="col">공급자</th>
-                  <th scope="col">정산 지갑</th>
+                  <th scope="col">Provider</th>
+                  <th scope="col">Payout wallet</th>
                   <th scope="col" className="num">
-                    호출
+                    Calls
                   </th>
                   <th scope="col" className="num">
-                    결제액
+                    Gross
                   </th>
                   <th scope="col" className="num">
-                    수수료
+                    Fees
                   </th>
                   <th scope="col" className="num">
-                    순매출
+                    Net
                   </th>
                   <th scope="col" className="num">
-                    미정산
+                    Unsettled
                   </th>
                   <th scope="col" className="num">
-                    정산 완료
+                    Settled
                   </th>
                 </tr>
               </thead>
@@ -704,7 +704,7 @@ export default function ProviderPage() {
                   <tr key={p.provider_id}>
                     <th scope="row">{p.provider_name ?? p.provider_id}</th>
                     <td>
-                      <Hash value={p.payout_address} label="정산 주소" />
+                      <Hash value={p.payout_address} label="Payout address" />
                     </td>
                     <td className="num">{formatCount(p.calls)}</td>
                     <td className="num">
@@ -728,15 +728,15 @@ export default function ProviderPage() {
             </table>
           </div>
         ) : (
-          <EmptyState compact icon="📒" title="아직 원장 기록이 없습니다" description="유료 호출이 성공하면 공급자별 매출이 쌓입니다." />
+          <EmptyState compact icon="📒" title="No ledger entries yet" description="Revenue builds up per provider as paid calls succeed." />
         )}
       </Card>
 
-      <Card title="정산 기록" subtitle="treasury → 공급자 정산 지갑 온체인 지급 내역">
+      <Card title="Settlement history" subtitle="On-chain payouts from the treasury to provider payout wallets">
         {ledger.data ? (
           <SettlementTable rows={ledger.data.settlements} />
         ) : !user && !loading ? (
-          <p className="muted small">로그인하면 내 공급자의 정산 기록이 보입니다.</p>
+          <p className="muted small">Sign in to see your providers' settlement history.</p>
         ) : ledger.error ? (
           <Alert tone="danger">{ledger.error}</Alert>
         ) : (

@@ -1,7 +1,9 @@
-// Typed client for the Agent Market backend. Same-origin requests (Vite proxies /api in dev,
+// Typed client for the AgentPort · Delego backend. Same-origin requests (Vite proxies /api in dev,
 // the backend serves the built SPA in production). The HttpOnly `am_session` cookie is the
 // primary credential; the login token is kept as a Bearer fallback.
 import type {
+  A2aAgentCard,
+  A2aRegistry,
   AgentDetail,
   AgentRegistration,
   AgentReviews,
@@ -21,10 +23,12 @@ import type {
   ChatSession,
   ChatSessionDetail,
   CodeTestResult,
+  DelegoHistory,
   DecisionQuery,
   Dispute,
   DisputeAction,
   DisputeActionResult,
+  FaucetResult,
   GuardDecision,
   GuardOverview,
   InstalledAgent,
@@ -143,9 +147,9 @@ export function detailMessage(detail: unknown, status: number): string {
     if (typeof detail.error === "string") return detail.error;
     if (typeof detail.detail === "string") return detail.detail;
   }
-  if (status === 401) return "로그인이 필요합니다";
-  if (status >= 500) return `서버 오류 (HTTP ${status})`;
-  return `요청 실패 (HTTP ${status})`;
+  if (status === 401) return "Please sign in";
+  if (status >= 500) return `Server error (HTTP ${status})`;
+  return `Request failed (HTTP ${status})`;
 }
 
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -242,7 +246,7 @@ export const api = {
 
   // wallet & embedded spend guard (only the signed-in user's wallet; policy changes and approvals are human-only)
   wallet: () => get<WalletResponse>("/api/v1/me/wallet"),
-  faucet: () => post<unknown>("/api/v1/me/faucet"),
+  faucet: () => post<FaucetResult>("/api/v1/me/faucet"),
   guard: (signal?: AbortSignal) => get<GuardOverview>("/api/v1/me/guard", { signal }),
   decisions: (query: DecisionQuery = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
@@ -257,7 +261,7 @@ export const api = {
   },
   decision: (id: string, signal?: AbortSignal) => get<GuardDecision>(`/api/v1/me/decisions/${enc(id)}`, { signal }),
   setPolicy: (body: PolicyUpdate) => put<Wallet>("/api/v1/me/policy", body),
-  /** 지출 정책 페이지: catalogue, channels, current policy, model availability */
+  /** Spend policy page: catalogue, channels, current policy, model availability */
   policyStudio: (signal?: AbortSignal) => get<PolicyStudio>("/api/v1/me/policy/studio", { signal }),
   /** Natural language → validated policy draft (human-only; never applied by itself) */
   draftPolicy: (text: string, base?: SpendPolicy, useLlm = true) =>
@@ -328,6 +332,12 @@ export const api = {
     post<{ run_id: string; session_id: string }>(`/api/v1/chat/sessions/${enc(id)}/messages`, { text }),
   chatRun: (runId: string, after: number, signal?: AbortSignal) =>
     get<ChatRun>(`/api/v1/chat/runs/${enc(runId)}?after=${after}`, { signal }),
+
+  // A2A: AgentPort registry and Agent Cards, Delego history
+  a2aRegistry: (signal?: AbortSignal) => get<A2aRegistry>("/a2a/agents", { signal }),
+  agentCard: (id: string) => get<A2aAgentCard>(`/a2a/agents/${enc(id)}/.well-known/agent-card.json`),
+  delegoCard: () => get<A2aAgentCard>("/a2a/delego/.well-known/agent-card.json"),
+  delegoHistory: (limit = 100, signal?: AbortSignal) => get<DelegoHistory>(`/api/v1/delego/history?limit=${limit}`, { signal }),
 };
 
 // ------------------------------------------------------------------ OpenAI-compatible streaming (MandatePay)
@@ -387,7 +397,7 @@ export async function streamChatCompletion(
     }
     throw openAiError(res.status, data);
   }
-  if (!res.body) throw new Error("응답 스트림을 읽을 수 없습니다 (ReadableStream 미지원)");
+  if (!res.body) throw new Error("Can't read the response stream (ReadableStream not supported)");
 
   let done = false;
   const parser = new SseParser(

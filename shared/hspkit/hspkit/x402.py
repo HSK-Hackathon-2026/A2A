@@ -10,7 +10,7 @@ Consumer side — ``PayingClient``
     Calls a paid endpoint, and on 402 asks the Spend Guard to evaluate/sign/submit the
     Payment Mandate (agents never touch keys), then retries with the payment header.
     Every step is emitted as an event so UIs can render
-    ``Cart Mandate → 정책 검사 → 지갑 서명 → HSP Gateway → 결과``.
+    ``Cart Mandate → policy check → wallet signature → HSP Gateway → result``.
 """
 from __future__ import annotations
 
@@ -318,16 +318,16 @@ class PayingClient:
             accept = (req.get("accepts") or [{}])[0]
             extra = accept.get("extra") or {}
             amount = accept.get("amount", "0")
-            await self._emit(events, "mandate", "done", "Cart Mandate 수신 (HTTP 402)",
+            await self._emit(events, "mandate", "done", "Cart Mandate received (HTTP 402)",
                              merchant=extra.get("merchant_name"), amount=amount, token=accept.get("asset"),
                              network=accept.get("network"), pay_to=accept.get("pay_to"),
                              flow_id=extra.get("flow_id"), cart_mandate_id=extra.get("cart_mandate_id"),
                              cart_expiry=extra.get("cart_expiry"), items=extra.get("items"), label=label)
             if max_price_usd is not None and to_decimal(amount) > to_decimal(max_price_usd):
-                await self._emit(events, "guard", "blocked", "클라이언트 가격 상한 초과",
-                                 detail=f"${fmt_amount(amount)} > 상한 ${fmt_amount(max_price_usd)}")
+                await self._emit(events, "guard", "blocked", "Client price cap exceeded",
+                                 detail=f"${fmt_amount(amount)} > cap ${fmt_amount(max_price_usd)}")
                 raise PriceExceeded(amount, max_price_usd)
-            await self._emit(events, "guard", "running", "지출 정책 가드 검사 중")
+            await self._emit(events, "guard", "running", "Checking the spend policy")
             try:
                 auth = await self.guard.authorize(
                     self.wallet_id, extra["flow_id"], scope_id=self.scope_id, purpose=self.purpose,
@@ -336,26 +336,26 @@ class PayingClient:
                 )
             except PaymentBlocked as e:
                 d = e.decision
-                await self._emit(events, "guard", "blocked", "정책 위반 — 서명 차단", detail=d.get("summary"),
+                await self._emit(events, "guard", "blocked", "Policy violation — not signed", detail=d.get("summary"),
                                  decision_id=d.get("decision_id"), violations=d.get("violations"))
                 raise
             except ApprovalPending as e:
                 d = e.decision
-                await self._emit(events, "guard", "approval", "사람 승인 대기", detail=d.get("summary"),
+                await self._emit(events, "guard", "approval", "Waiting for human approval", detail=d.get("summary"),
                                  decision_id=d.get("decision_id"), approval_id=d.get("approval_id"))
                 if approval_wait_sec <= 0:
                     raise
                 auth = await self._wait_approval(d, approval_wait_sec, events)
-            await self._emit(events, "guard", "done", "정책 검사 통과", detail=auth.get("summary"),
+            await self._emit(events, "guard", "done", "Policy check passed", detail=auth.get("summary"),
                              decision_id=auth.get("decision_id"), checks=auth.get("checks"))
-            await self._emit(events, "sign", "done", "Payment Mandate 지갑 서명 (EIP-712)",
+            await self._emit(events, "sign", "done", "Payment Mandate signed by the wallet (EIP-712)",
                              payer=auth.get("payer"), mandate_hash=auth.get("mandate_hash"),
                              signature=(auth.get("signature") or "")[:20] + "…")
             pay = auth.get("payment") or {}
             if pay.get("status") == "payment-failed":
-                await self._emit(events, "hsp", "failed", "HSP 결제 실패", detail=pay.get("status_reason"))
+                await self._emit(events, "hsp", "failed", "HSP payment failed", detail=pay.get("status_reason"))
                 raise PaymentFailed(pay.get("status_reason") or "payment failed")
-            await self._emit(events, "hsp", "done", "HSP Gateway 검증·온체인 실행",
+            await self._emit(events, "hsp", "done", "HSP Gateway verified and executed on chain",
                              hsp_status=pay.get("status"), tx_hash=pay.get("tx_signature"), flow_id=extra.get("flow_id"),
                              block_number=pay.get("block_number"))
             pid = (req.get("retry") or {}).get("value") or req.get("payment_id")
@@ -371,7 +371,7 @@ class PayingClient:
                 break
             receipt = (body2 or {}).get("receipt") if isinstance(body2, dict) else None
             await self._emit(events, "result", "done" if r2.status_code < 400 else "failed",
-                             "결과 수신" if r2.status_code < 400 else f"결과 실패 ({r2.status_code})",
+                             "Result received" if r2.status_code < 400 else f"Result failed ({r2.status_code})",
                              http_status=r2.status_code, tx_hash=(receipt or {}).get("tx_hash") or pay.get("tx_signature"))
             return PaidResult(r2.status_code, body2, paid=True,
                               receipt=receipt or {"amount": amount, "tx_hash": pay.get("tx_signature"),
@@ -387,20 +387,20 @@ class PayingClient:
             if d.get("execution_status") == "executed":
                 return d
             if d.get("result") in ("deny", "rejected") or d.get("execution_status") in ("rejected", "failed"):
-                await self._emit(events, "guard", "blocked", "승인 거절", detail=d.get("summary"))
+                await self._emit(events, "guard", "blocked", "Approval rejected", detail=d.get("summary"))
                 raise PaymentBlocked(d.get("summary", "rejected"), 403, d)
             await asyncio.sleep(1.0)
         # give up: withdraw the pending approval so a late approval cannot execute an orphan payment
         cur: dict[str, Any] = pending
         if pending.get("approval_id"):
             try:
-                cur = await self.guard.reject(pending["approval_id"], f"승인 대기 시간 초과({int(wait)}초) — 호출을 취소함")
+                cur = await self.guard.reject(pending["approval_id"], f"Approval timed out ({int(wait)}s) — the call was cancelled")
             except GuardError:
                 cur = await self.guard.get_decision(decision_id)
                 if cur.get("execution_status") == "executed":
                     return cur
-        await self._emit(events, "guard", "blocked", "승인 대기 시간 초과 — 승인 요청 취소",
-                         detail=f"{int(wait)}초 안에 승인되지 않아 서명하지 않았습니다")
+        await self._emit(events, "guard", "blocked", "Approval timed out — request withdrawn",
+                         detail=f"Not approved within {int(wait)}s, so nothing was signed")
         raise ApprovalPending("approval timeout", 202, {**cur, "decision_id": decision_id,
                                                          "approval_id": pending.get("approval_id")})
 

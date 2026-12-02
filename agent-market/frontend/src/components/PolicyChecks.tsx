@@ -5,7 +5,7 @@ import type { PolicyCheck } from "../types";
 export function ViolationList({ violations }: { violations: PolicyCheck[] }) {
   if (!violations.length) return null;
   return (
-    <ul className="violations" aria-label="정책 위반 항목">
+    <ul className="violations" aria-label="Policy violations">
       {violations.map((v, i) => {
         const approval = v.severity === "approval";
         return (
@@ -13,7 +13,7 @@ export function ViolationList({ violations }: { violations: PolicyCheck[] }) {
             <code className="violation-code">{v.code}</code>
             <div className="violation-text">
               <strong>{v.name}</strong>
-              {approval && <span className="violation-tag">승인 필요</span>}
+              {approval && <span className="violation-tag">Needs approval</span>}
               <span className="violation-detail">{v.detail}</span>
             </div>
           </li>
@@ -31,7 +31,7 @@ export function CheckList({ checks, defaultOpen = false }: { checks: PolicyCheck
   return (
     <div className="checks">
       <button type="button" className="link-btn" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        {open ? "▾" : "▸"} 정책 규칙 {checks.length}개 중 {passed}개 통과 {open ? "접기" : "자세히"}
+        {open ? "▾" : "▸"} {passed} of {checks.length} policy rules passed · {open ? "Hide" : "Details"}
       </button>
       {open && (
         <ul className="check-grid">

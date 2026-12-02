@@ -1,4 +1,4 @@
-// Signing pipeline of one guard decision (요청 → 정책 검사 → 서명 → 제출 → 온체인)
+// Signing pipeline of one guard decision (request → policy check → signature → submission → on-chain)
 // and the HSP payment lifecycle track (required → … → finalized).
 import type { GuardDecision, PaymentHistoryEntry } from "../../types";
 import { cx } from "../ui";
@@ -17,7 +17,7 @@ const STEP_ICON: Record<StepState, string> = {
 export function GuardPipeline({ decision }: { decision: GuardDecision }) {
   const steps = guardSteps(decision);
   return (
-    <ol className="g-pipe" aria-label="가드 처리 단계: 요청, 정책 검사, 서명, 제출, 온체인">
+    <ol className="g-pipe" aria-label="Guard steps: request, policy check, signature, submission, on-chain">
       {steps.map((s, i) => (
         <li key={s.key} className={cx("g-pipe-step", `is-${s.state}`)}>
           <span className="g-pipe-icon" aria-hidden="true">
@@ -31,7 +31,7 @@ export function GuardPipeline({ decision }: { decision: GuardDecision }) {
               {s.title}
             </span>
             <span className="g-pipe-sub">{s.sub}</span>
-            <span className="sr-only">상태: {STEP_STATE_TEXT[s.state]}</span>
+            <span className="sr-only">Status: {STEP_STATE_TEXT[s.state]}</span>
           </span>
         </li>
       ))}
@@ -51,7 +51,7 @@ export function HspStatusTrack({ status, history }: { status: string; history?: 
   }
   const last = PAYMENT_FLOW.length - 1;
   return (
-    <ol className="g-track" aria-label={`HSP 결제 상태: ${labelOf(PAYMENT_STATUS_LABEL, status)}`}>
+    <ol className="g-track" aria-label={`HSP payment status: ${labelOf(PAYMENT_STATUS_LABEL, status)}`}>
       {PAYMENT_FLOW.map((s, i) => {
         let st: TrackState = "todo";
         if (i < reached) st = "done";
@@ -60,7 +60,7 @@ export function HspStatusTrack({ status, history }: { status: string; history?: 
         return (
           <li key={s} className={cx("g-track-step", `is-${st}`)} title={`${labelOf(PAYMENT_STATUS_LABEL, s)} (${s})`}>
             <span className="g-track-dot" aria-hidden="true" />
-            <span className="g-track-label">{st === "fail" ? "실패" : PAYMENT_SHORT[s]}</span>
+            <span className="g-track-label">{st === "fail" ? "Failed" : PAYMENT_SHORT[s]}</span>
           </li>
         );
       })}

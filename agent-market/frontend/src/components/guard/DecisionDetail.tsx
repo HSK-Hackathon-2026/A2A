@@ -1,6 +1,7 @@
 // One guard decision in full: why it was allowed / blocked / parked, what was signed and what happened on-chain.
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
+import { delegoChat } from "../../lib/service";
 import { api } from "../../api";
 import { formatDateTime, timeAgo } from "../../lib/format";
 import { usePolling } from "../../lib/hooks";
@@ -76,52 +77,53 @@ function StateBanner({ d, onNavigate }: { d: GuardDecision; onNavigate?: () => v
     const all = vs.length ? vs : violationsOf(d);
     tone = "danger";
     icon = "⛔";
-    title = "서명 단계에서 차단 — 서명 없음";
+    title = "Blocked at signing — not signed";
     text = (
       <>
-        정책 위반 {all.length}건. 보관 키를 꺼내지 않았고 {d.kind === "transfer" ? "이체 승인(EIP-3009)" : "Payment Mandate(EIP-712)"}에 서명하지
-        않았습니다. {d.kind === "transfer" ? "체인" : "HSP Gateway"}에는 아무것도 제출되지 않았습니다.
+        Policy violations: {all.length}. The custodied key was not used and the{" "}
+        {d.kind === "transfer" ? "transfer authorization (EIP-3009)" : "Payment Mandate (EIP-712)"} was not signed. Nothing was submitted to{" "}
+        {d.kind === "transfer" ? "the chain" : "HSP Gateway"}.
       </>
     );
     extra = all.length > 0 && <ViolationChips violations={all} max={8} />;
   } else if (isAwaitingApproval(d)) {
     tone = "warning";
     icon = "✋";
-    title = "사람 승인 대기 — 아직 서명하지 않음";
-    text = "승인 기준을 넘는 결제입니다. 사람이 승인하면 가드가 정책을 다시 검사한 뒤 서명·제출합니다. 대화 에이전트는 승인할 수 없습니다.";
+    title = "Waiting for human approval — not signed yet";
+    text = "This payment is over the approval threshold. Once a person approves, the guard re-checks the policy, then signs and submits. The chat agent cannot approve it.";
     extra = d.approval_id && (
       <Link className="ext-link" to={guardLink({ tab: "approvals", approval: d.approval_id })} onClick={onNavigate}>
-        승인 탭에서 처리 →
+        Handle it in the Approvals tab →
       </Link>
     );
   } else if (d.execution_status === "rejected") {
     tone = "neutral";
     icon = "🚫";
-    title = "사람이 거절 — 서명 없음";
-    text = "승인 요청이 거절되어 지갑 키를 사용하지 않았고 아무것도 제출하지 않았습니다.";
+    title = "Rejected by a person — not signed";
+    text = "The approval request was rejected, so the wallet key was not used and nothing was submitted.";
   } else if (d.execution_status === "expired") {
     tone = "neutral";
     icon = "⌛";
-    title = "승인 대기 시간 초과 — 서명 없음";
-    text = "정해진 시간 안에 승인되지 않아 결제하지 않았습니다.";
+    title = "Approval timed out — not signed";
+    text = "It was not approved in time, so no payment was made.";
   } else if (d.execution_status === "failed") {
     tone = "danger";
     icon = "⚠️";
-    title = "정책은 통과했지만 실행 실패";
-    text = d.error ?? "Gateway 또는 체인에서 실행되지 않았습니다. 예약된 지출 한도는 해제됩니다.";
+    title = "Passed the policy, but execution failed";
+    text = d.error ?? "It was not executed by the Gateway or on chain. The reserved spend is released.";
   } else if (d.execution_status === "executing") {
     tone = "info";
     icon = "⏳";
-    title = "정책 통과 — 서명·제출 진행 중";
+    title = "Policy passed — signing and submitting…";
   } else if (d.result === "allow") {
     tone = "success";
     icon = "✅";
-    title = d.signature ? "정책 통과 — 보관 키로 서명해 제출" : "정책 통과";
-    text = d.approval_id ? "사람 승인을 거친 뒤 서명했습니다." : null;
+    title = d.signature ? "Policy passed — signed with the custodied key and submitted" : "Policy passed";
+    text = d.approval_id ? "Signed after human approval." : null;
   } else {
     tone = "info";
     icon = "ℹ️";
-    title = labelOf({ deny: "차단", approval_required: "승인 필요" }, d.result, "가드 판단");
+    title = labelOf({ deny: "Blocked", approval_required: "Approval required" }, d.result, "Guard decision");
   }
 
   return (
@@ -133,7 +135,7 @@ function StateBanner({ d, onNavigate }: { d: GuardDecision; onNavigate?: () => v
         <p className="g-banner-title">{title}</p>
         {text && <p className="g-banner-text">{text}</p>}
         {extra}
-        {summary && <p className="g-banner-summary">가드 요약 · {summary}</p>}
+        {summary && <p className="g-banner-summary">Guard summary · {summary}</p>}
       </div>
     </div>
   );
@@ -141,7 +143,7 @@ function StateBanner({ d, onNavigate }: { d: GuardDecision; onNavigate?: () => v
 
 function HistoryList({ history }: { history: PaymentHistoryEntry[] }) {
   return (
-    <ol className="g-timeline" aria-label="HSP 결제 상태 이력">
+    <ol className="g-timeline" aria-label="HSP payment status history">
       {history.map((h, i) => (
         <li key={`${h.status}-${i}`} className={h.status === "payment-failed" ? "is-fail" : undefined}>
           <span className="g-tl-dot" aria-hidden="true" />
@@ -158,7 +160,7 @@ function ExecutionSection({ d, links }: { d: GuardDecision; links: Links }) {
   const p = d.payment ?? null;
   if (!d.signature && !p && !d.tx_hash && !d.error) return null;
   return (
-    <Section title={d.kind === "transfer" ? "온체인 이체" : "HSP 결제"} meta={<ExecBadge status={d.execution_status} />}>
+    <Section title={d.kind === "transfer" ? "On-chain transfer" : "HSP payment"} meta={<ExecBadge status={d.execution_status} />}>
       {isGatewayPayment(p) && (
         <>
           <div className="g-inline">
@@ -167,20 +169,20 @@ function ExecutionSection({ d, links }: { d: GuardDecision; links: Links }) {
           </div>
           <HspStatusTrack status={p.status ?? ""} history={p.history} />
           <dl className="kv-grid kv-compact">
-            <KV label="tx 해시">
-              <Hash value={p.tx_signature ?? d.tx_hash} href={links.flowUrl(d.flow_id)} label="트랜잭션" head={10} tail={6} />
+            <KV label="tx hash">
+              <Hash value={p.tx_signature ?? d.tx_hash} href={links.flowUrl(d.flow_id)} label="Transaction" head={10} tail={6} />
             </KV>
-            {p.block_number != null && <KV label="블록">#{p.block_number}</KV>}
+            {p.block_number != null && <KV label="Block">#{p.block_number}</KV>}
             {(p.pay_amount || p.order_amount) && (
-              <KV label="결제 금액">
+              <KV label="Payment amount">
                 <Money value={p.pay_amount ?? p.order_amount} /> <span className="muted">{p.token ?? d.token ?? ""}</span>
               </KV>
             )}
-            {p.completed_at && <KV label="최종 확정">{formatDateTime(p.completed_at)}</KV>}
+            {p.completed_at && <KV label="Finalized">{formatDateTime(p.completed_at)}</KV>}
           </dl>
           {d.flow_id && (
             <a className="ext-link" href={links.flowUrl(d.flow_id)} target="_blank" rel="noopener noreferrer">
-              HSP Gateway 탐색기에서 결제 흐름 보기 <span aria-hidden="true">↗</span>
+              View the payment flow in the HSP Gateway explorer <span aria-hidden="true">↗</span>
             </a>
           )}
           {p.history && p.history.length > 0 && <HistoryList history={p.history} />}
@@ -190,36 +192,40 @@ function ExecutionSection({ d, links }: { d: GuardDecision; links: Links }) {
         <>
           <div className="g-inline">
             <TxStatusBadge status={p.status} />
-            {typeof p.confirmations === "number" && p.confirmations > 0 && <span className="muted small">{p.confirmations} 확인</span>}
+            {typeof p.confirmations === "number" && p.confirmations > 0 && (
+              <span className="muted small">
+                {p.confirmations} {p.confirmations === 1 ? "confirmation" : "confirmations"}
+              </span>
+            )}
           </div>
           <dl className="kv-grid kv-compact">
-            <KV label="tx 해시">
-              <Hash value={p.hash} href={links.txUrl(p.hash)} label="트랜잭션" head={10} tail={6} />
+            <KV label="tx hash">
+              <Hash value={p.hash} href={links.txUrl(p.hash)} label="Transaction" head={10} tail={6} />
             </KV>
-            {p.block_number != null && <KV label="블록">#{p.block_number}</KV>}
-            <KV label="금액">
+            {p.block_number != null && <KV label="Block">#{p.block_number}</KV>}
+            <KV label="Amount">
               {p.value ?? "—"} {p.coin ?? ""}
             </KV>
-            <KV label="보낸 주소">
-              <Hash value={p.from_addr} label="보낸 주소" />
+            <KV label="From address">
+              <Hash value={p.from_addr} label="From address" />
             </KV>
-            <KV label="받는 주소">
-              <Hash value={p.to_addr} label="받는 주소" />
+            <KV label="To address">
+              <Hash value={p.to_addr} label="To address" />
             </KV>
-            {p.fail_reason && <KV label="실패 사유">{p.fail_reason}</KV>}
+            {p.fail_reason && <KV label="Failure reason">{p.fail_reason}</KV>}
           </dl>
         </>
       )}
       {!p && d.tx_hash && (
         <dl className="kv-grid kv-compact">
-          <KV label="tx 해시">
-            <Hash value={d.tx_hash} href={links.flowUrl(d.flow_id)} label="트랜잭션" head={10} tail={6} />
+          <KV label="tx hash">
+            <Hash value={d.tx_hash} href={links.flowUrl(d.flow_id)} label="Transaction" head={10} tail={6} />
           </KV>
         </dl>
       )}
-      {!p && !d.tx_hash && d.signature && !d.error && <Spinner size={12} label="결제 상태를 기다리는 중…" />}
+      {!p && !d.tx_hash && d.signature && !d.error && <Spinner size={12} label="Waiting for payment status…" />}
       {d.error && (
-        <Alert tone="danger" title="실행 오류">
+        <Alert tone="danger" title="Execution error">
           {d.error}
         </Alert>
       )}
@@ -284,21 +290,21 @@ export function DecisionDetail({ decision: d, gatewayUrl, onNavigate }: { decisi
       <GuardPipeline decision={d} />
 
       <div className="g-dd-grid">
-        <Section title="정책 검사" meta={checks.length ? `${checks.filter((c) => c.ok).length}/${checks.length} 통과` : undefined} className="g-dd-checks">
+        <Section title="Policy checks" meta={checks.length ? `${checks.filter((c) => c.ok).length}/${checks.length} passed` : undefined} className="g-dd-checks">
           <GuardCheckList checks={checks} />
         </Section>
 
         <div className="g-dd-side">
-          <Section title={d.kind === "transfer" ? "이체 요청" : "결제 의도 (Cart Mandate)"}>
+          <Section title={d.kind === "transfer" ? "Transfer request" : "Payment intent (Cart Mandate)"}>
             <dl className="kv-grid kv-compact">
-              <KV label="가맹점">{d.merchant_name ?? "—"}</KV>
-              <KV label="금액">
+              <KV label="Merchant">{d.merchant_name ?? "—"}</KV>
+              <KV label="Amount">
                 <Money value={d.amount_usd} strong /> <span className="muted">{d.token ?? ""}</span>
               </KV>
-              <KV label="수신 주소 (pay_to)">
-                <Hash value={d.pay_to} label="수신 주소" head={8} tail={6} />
+              <KV label="Recipient address (pay_to)">
+                <Hash value={d.pay_to} label="Recipient address" head={8} tail={6} />
               </KV>
-              <KV label="토큰 · 네트워크">
+              <KV label="Token · network">
                 {d.token ?? "—"} · {d.network ?? "—"}
               </KV>
               <KV label="Cart Mandate">
@@ -307,32 +313,32 @@ export function DecisionDetail({ decision: d, gatewayUrl, onNavigate }: { decisi
               <KV label="HSP flow">
                 <Hash value={d.flow_id} href={d.flow_id ? links.flowUrl(d.flow_id) : undefined} label="flow ID" head={10} tail={4} />
               </KV>
-              <KV label="대화 세션">
+              <KV label="Conversation">
                 {d.session_id ? (
-                  <Link to={`/chat/${encodeURIComponent(d.session_id)}`} onClick={onNavigate}>
-                    {d.session_title || "대화 열기"}
+                  <Link to={delegoChat(d.session_id)} onClick={onNavigate}>
+                    {d.session_title || "Open conversation"}
                   </Link>
                 ) : (
                   <span className="muted">—</span>
                 )}
               </KV>
-              <KV label="예산 범위 (scope)">{d.scope_id ? <code className="mono-sm">{d.scope_id}</code> : <span className="muted">—</span>}</KV>
-              <KV label="채널">{channelLabelOf(d)}</KV>
-              <KV label="에이전트">{d.agent ? <code className="mono-sm">{d.agent}</code> : <span className="muted">—</span>}</KV>
-              <KV label="용도">{d.purpose ? labelOf(PURPOSE_LABEL, d.purpose) : <span className="muted">—</span>}</KV>
-              {label && <KV label="요청 스킬">{label}</KV>}
+              <KV label="Budget scope">{d.scope_id ? <code className="mono-sm">{d.scope_id}</code> : <span className="muted">—</span>}</KV>
+              <KV label="Channel">{channelLabelOf(d)}</KV>
+              <KV label="Agent">{d.agent ? <code className="mono-sm">{d.agent}</code> : <span className="muted">—</span>}</KV>
+              <KV label="Purpose">{d.purpose ? labelOf(PURPOSE_LABEL, d.purpose) : <span className="muted">—</span>}</KV>
+              {label && <KV label="Requested agent">{label}</KV>}
               {tool && (
-                <KV label="MCP 도구">
+                <KV label="MCP tool">
                   <code className="mono-sm">{tool}</code>
                 </KV>
               )}
               {resource && (
-                <KV label="리소스" className="g-kv-wide">
+                <KV label="Resource" className="g-kv-wide">
                   {renderValue(resource)}
                 </KV>
               )}
               {url && (
-                <KV label="요청 URL" className="g-kv-wide">
+                <KV label="Request URL" className="g-kv-wide">
                   {renderValue(url)}
                 </KV>
               )}
@@ -344,13 +350,13 @@ export function DecisionDetail({ decision: d, gatewayUrl, onNavigate }: { decisi
             </dl>
             {items.length > 0 && (
               <table className="g-items">
-                <caption className="sr-only">카트 항목</caption>
+                <caption className="sr-only">Cart items</caption>
                 <tbody>
                   {items.map((it, i) => (
                     <tr key={`${it.label}-${i}`}>
                       <td>
                         {it.label}
-                        {it.fee && <span className="g-fee-tag">수수료</span>}
+                        {it.fee && <span className="g-fee-tag">Fee</span>}
                       </td>
                       <td className="num">
                         <Money value={it.amount} />
@@ -358,7 +364,7 @@ export function DecisionDetail({ decision: d, gatewayUrl, onNavigate }: { decisi
                     </tr>
                   ))}
                   <tr className="g-items-total">
-                    <td>결제 금액</td>
+                    <td>Total</td>
                     <td className="num">
                       <Money value={d.amount_usd} strong /> {d.token ?? ""}
                     </td>
@@ -368,32 +374,32 @@ export function DecisionDetail({ decision: d, gatewayUrl, onNavigate }: { decisi
             )}
           </Section>
 
-          <Section title={d.kind === "transfer" ? "지갑 서명 (EIP-3009)" : "지갑 서명 (EIP-712)"}>
+          <Section title={d.kind === "transfer" ? "Wallet signature (EIP-3009)" : "Wallet signature (EIP-712)"}>
             {d.signature ? (
               <dl className="kv-grid kv-compact">
-                <KV label="Mandate 해시">
-                  <Hash value={d.mandate_hash} label="Mandate 해시" head={10} tail={6} />
+                <KV label="Mandate hash">
+                  <Hash value={d.mandate_hash} label="Mandate hash" head={10} tail={6} />
                 </KV>
-                <KV label="서명">
-                  <Hash value={d.signature} label="서명" head={10} tail={6} />
+                <KV label="Signature">
+                  <Hash value={d.signature} label="Signature" head={10} tail={6} />
                 </KV>
-                <KV label="서명 지갑">
-                  <Hash value={d.payer} label="서명 지갑 주소" head={8} tail={6} />
+                <KV label="Signing wallet">
+                  <Hash value={d.payer} label="Signing wallet address" head={8} tail={6} />
                 </KV>
               </dl>
             ) : (
               <p className="g-nosig">
-                <span className={cx("g-nosig-tag", !isBlocked(d) && !isAwaitingApproval(d) && "is-pending")}>⊘ 서명 없음</span>
+                <span className={cx("g-nosig-tag", !isBlocked(d) && !isAwaitingApproval(d) && "is-pending")}>⊘ Not signed</span>
                 <span className="muted small">
                   {isBlocked(d)
-                    ? "정책 위반 — 보관 키를 꺼내지 않았습니다"
+                    ? "Policy violation — the custodied key was not used"
                     : d.execution_status === "rejected"
-                      ? "승인 거절 — 키를 사용하지 않았습니다"
+                      ? "Approval rejected — the key was not used"
                       : d.execution_status === "expired"
-                        ? "승인 시간 초과 — 키를 사용하지 않았습니다"
+                        ? "Approval timed out — the key was not used"
                         : isAwaitingApproval(d)
-                          ? "사람 승인 후에 서명합니다"
-                          : "아직 서명 전입니다"}
+                          ? "Signs after human approval"
+                          : "Not signed yet"}
                 </span>
               </p>
             )}
@@ -402,39 +408,39 @@ export function DecisionDetail({ decision: d, gatewayUrl, onNavigate }: { decisi
           <ExecutionSection d={d} links={links} />
 
           {refunds.length > 0 && (
-            <Section title="환불" meta={`${refunds.length}건`}>
+            <Section title="Refunds" meta={`${refunds.length}`}>
               <ul className="g-refunds">
                 {refunds.map((r, i) => (
                   <li key={`${r.tx_hash}-${i}`}>
                     <span className="g-refund-amount">
                       <span aria-hidden="true">↩️</span> <Money value={r.amount_usd} strong />
                     </span>
-                    <Hash value={r.tx_hash} href={r.tx_hash ? links.txUrl(r.tx_hash) : undefined} label="환불 트랜잭션" head={8} tail={6} />
+                    <Hash value={r.tx_hash} href={r.tx_hash ? links.txUrl(r.tx_hash) : undefined} label="Refund transaction" head={8} tail={6} />
                     <span className="muted small">{formatDateTime(r.at)}</span>
                   </li>
                 ))}
               </ul>
-              <p className="muted small">검증된 환불은 일일 한도와 세션 예산에 다시 반영됩니다.</p>
+              <p className="muted small">Verified refunds are credited back to the daily limit and the conversation budget.</p>
             </Section>
           )}
 
-          <Section title="기록">
+          <Section title="Record">
             <dl className="kv-grid kv-compact">
-              <KV label="결정 ID">
-                <Hash value={d.id || d.decision_id} label="결정 ID" head={10} tail={4} />
+              <KV label="Decision ID">
+                <Hash value={d.id || d.decision_id} label="Decision ID" head={10} tail={4} />
               </KV>
-              <KV label="승인 ID">
+              <KV label="Approval ID">
                 {d.approval_id ? (
-                  <Link to={guardLink({ tab: "approvals", approval: d.approval_id })} onClick={onNavigate} title="승인 탭에서 보기">
+                  <Link to={guardLink({ tab: "approvals", approval: d.approval_id })} onClick={onNavigate} title="View in the Approvals tab">
                     <code className="mono-sm">{d.approval_id}</code>
                   </Link>
                 ) : (
                   <span className="muted">—</span>
                 )}
               </KV>
-              <KV label="지갑">{d.wallet_label ?? <span className="muted">—</span>}</KV>
-              <KV label="요청 시각">{formatDateTime(d.created_at)}</KV>
-              {d.updated_at && d.updated_at !== d.created_at && <KV label="최종 갱신">{formatDateTime(d.updated_at)}</KV>}
+              <KV label="Wallet">{d.wallet_label ?? <span className="muted">—</span>}</KV>
+              <KV label="Requested at">{formatDateTime(d.created_at)}</KV>
+              {d.updated_at && d.updated_at !== d.created_at && <KV label="Last updated">{formatDateTime(d.updated_at)}</KV>}
             </dl>
           </Section>
         </div>
@@ -453,7 +459,7 @@ export function DecisionModal({
   id: string | null;
   onClose: () => void;
   gatewayUrl?: string;
-  /** show a "결정 로그에서 보기" link (off on the guard page itself) */
+  /** show a "View in decision log" link (off on the guard page itself) */
   showLogLink?: boolean;
 }) {
   const [live, setLive] = useState(true);
@@ -472,10 +478,10 @@ export function DecisionModal({
       className="modal-wide"
       title={
         <span className="g-modal-title">
-          <span aria-hidden="true">🛡</span> 가드 판단 상세
+          <span aria-hidden="true">🛡</span> Guard decision details
           {d && live && (
             <Badge tone="info" dot>
-              실시간
+              Live
             </Badge>
           )}
         </span>
@@ -484,11 +490,11 @@ export function DecisionModal({
         <>
           {showLogLink && id && (
             <LinkButton variant="ghost" to={guardLink({ tab: "decisions", decision: id })} onClick={onClose}>
-              결정 로그에서 보기
+              View in decision log
             </LinkButton>
           )}
           <Button variant="secondary" onClick={onClose}>
-            닫기
+            Close
           </Button>
         </>
       }
@@ -496,17 +502,17 @@ export function DecisionModal({
       {d ? (
         <DecisionDetail decision={d} gatewayUrl={gatewayUrl} onNavigate={onClose} />
       ) : failed ? (
-        <Alert tone="danger" title="가드 결정을 불러오지 못했습니다">
+        <Alert tone="danger" title="Couldn't load the guard decision">
           <p>{poll.error}</p>
           <div>
             <Button size="sm" variant="secondary" onClick={() => void poll.reload()}>
-              다시 시도
+              Retry
             </Button>
           </div>
         </Alert>
       ) : (
         <div className="g-modal-loading">
-          <Spinner label="가드 결정을 불러오는 중…" />
+          <Spinner label="Loading guard decision…" />
         </div>
       )}
     </Modal>

@@ -41,7 +41,7 @@ export function useCallJob(onFinish?: (job: CallJob) => void) {
         } catch (e) {
           if (!alive.current) return;
           if (failures < MAX_POLL_FAILURES) poll(id, failures + 1);
-          else setError(`호출 상태를 가져오지 못했습니다: ${errorMessage(e)}`);
+          else setError(`Couldn't get the call status: ${errorMessage(e)}`);
         }
       },
       failures ? 1000 : POLL_MS,

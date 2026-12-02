@@ -39,22 +39,22 @@ def validate_endpoint(url: str, own_origin: str | None = None) -> str:
     off for development on one machine."""
     u = urlparse(url)
     if u.scheme not in ("http", "https") or not u.hostname or u.username or u.password:
-        raise HttpAgentError("엔드포인트는 http(s) URL 이어야 합니다")
+        raise HttpAgentError("The endpoint must be an http(s) URL")
     if os.environ.get("AGENT_ENDPOINT_ALLOW_PRIVATE") == "1":
         return url
     if own_origin and _origin(url) == _origin(own_origin):
         ours = urlparse(own_origin).path.rstrip("/") + OWN_PATHS  # the market may be served under a path prefix
         if not u.path.startswith(ours) or ".." in u.path or "%" in u.path or "\\" in u.path:
-            raise HttpAgentError("마켓 자신의 주소는 예제 엔드포인트만 쓸 수 있습니다")
+            raise HttpAgentError("Of the market's own address only the example endpoints may be used")
         return url
     try:
         found = socket.getaddrinfo(u.hostname, _origin(url)[2], type=socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError) as e:
-        raise HttpAgentError("엔드포인트 호스트를 찾을 수 없습니다") from e
+        raise HttpAgentError("The endpoint host could not be found") from e
     for info in found:
         ip = ipaddress.ip_address(info[4][0].split("%")[0])
         if not ip.is_global:
-            raise HttpAgentError("내부·사설 주소는 엔드포인트로 쓸 수 없습니다")
+            raise HttpAgentError("Internal and private addresses cannot be used as an endpoint")
     return url
 
 
@@ -71,13 +71,13 @@ async def call_http_agent(endpoint: str, secret: str | None, *, agent_id: str, i
         async with httpx.AsyncClient(timeout=timeout) as c:
             r = await c.post(endpoint, content=body.encode("utf-8"), headers=headers)
     except httpx.HTTPError as e:
-        raise HttpAgentError(f"엔드포인트 호출 실패: {e}") from e
+        raise HttpAgentError(f"Endpoint call failed: {e}") from e
     if r.status_code >= 400:
-        raise HttpAgentError(f"엔드포인트 오류 HTTP {r.status_code}: {r.text[:200]}")
+        raise HttpAgentError(f"Endpoint error HTTP {r.status_code}: {r.text[:200]}")
     try:
         data = r.json()
     except ValueError as e:
-        raise HttpAgentError("엔드포인트가 JSON 을 반환하지 않았습니다") from e
+        raise HttpAgentError("The endpoint did not return JSON") from e
     if isinstance(data, dict) and "output" in data:
         return data["output"]
     return data

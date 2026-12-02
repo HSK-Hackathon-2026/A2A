@@ -62,7 +62,7 @@ export function CodeEditor({
 export function CodeViewer({ code, maxHeight = 520 }: { code: string; maxHeight?: number }) {
   const lines = useMemo(() => tokenizePython(code), [code]);
   return (
-    <div className="code-view" style={{ maxHeight }} tabIndex={0} aria-label="소스 코드">
+    <div className="code-view" style={{ maxHeight }} tabIndex={0} aria-label="Source code">
       <pre>
         <code>
           {lines.map((line, i) => (

@@ -1,203 +1,203 @@
 # HSP Gateway Sandbox
 
-HashKey Merchant API v2.3.0(HSP)을 로컬에서 그대로 재현하는 게이트웨이입니다. live 자격증명(app_key, IP 허용목록) 없이도 전체 결제 흐름을 시연하고 테스트할 수 있습니다. `HSP_UPSTREAM_URL` 을 주면 실제 HashKey HSP 앞단의 **live 브리지**가 됩니다. HSP API를 고정 IP 하나로 HashKey에 전달하고, 환불·정산은 자체 relayer로 HashKey Chain에 보냅니다([아래](#live-브리지--실제-hsp-연동-hsp_upstream_url)).
+A gateway that reproduces the HashKey Merchant API v2.3.0 (HSP) locally. You can demo and test the whole payment flow without live credentials (app_key, IP allow list). Give it `HSP_UPSTREAM_URL` and it becomes a **live bridge** in front of the real HashKey HSP: it forwards the HSP API to HashKey through a single fixed IP, and sends refunds and settlements to HashKey Chain with its own relayer ([below](#live-bridge--real-hsp-integration-hsp_upstream_url)).
 
-체인은 두 가지 모드가 있습니다.
+The chain has two modes.
 
-| `CHAIN_MODE` | 잔액·전송 | 용도 |
+| `CHAIN_MODE` | Balances and transfers | Use |
 |---|---|---|
-| `simulated` (기본) | SQLite 시뮬레이션 체인(1초 블록, 가짜 tx 해시, faucet 발행) | 오프라인 데모·자동 테스트 |
-| `hashkey-testnet` | **HashKey Chain 테스트넷(chain id 133)의 실제 USDC 컨트랙트**로 결제·환불·정산 실행 | 실거래 검증 |
+| `simulated` (default) | SQLite simulated chain (1 s blocks, fake tx hashes, faucet mints) | Offline demos, automated tests |
+| `hashkey-testnet` | Payments, refunds and settlements run on **the real USDC contract on HashKey Chain testnet (chain id 133)** | Real-transaction verification |
 
-## 스펙과 같은 부분
+## What matches the spec
 
 - **Merchant API**
   - `POST /api/v1/merchant/orders`, `POST /api/v1/merchant/orders/reusable`
-  - `GET /api/v1/merchant/payments`: 조회 조건은 `cart_mandate_id`, `payment_request_id`, `flow_id` 중 정확히 하나만 받습니다.
+  - `GET /api/v1/merchant/payments`: takes exactly one of `cart_mandate_id`, `payment_request_id` or `flow_id` as the query.
   - `GET /api/v1/merchant/payments/reusable`
-- **HMAC 인증**
-  - 헤더: `X-App-Key`, `X-Signature`, `X-Timestamp`, `X-Nonce`
-  - 서명 메시지: `METHOD\nPATH\nQUERY\nbodyHash\nts\nnonce`
-  - 허용 시간 오차 ±300초, nonce 재사용 불가
-- **Cart Mandate 검증**
-  - x402 v2 `method_data`: 네트워크·토큰·컨트랙트·chain_id 확인. `pay_to` 는 가맹점에 등록된 주소여야 합니다.
-  - 금액: 표시 항목 합계가 total과 같아야 하고, `modifiers`(additional_display_items와 total, method_data_indexes 매칭)도 검사합니다.
-  - `cart_expiry` 는 RFC 3339 형식이어야 합니다.
-  - 가맹점 서명: ES256K `merchant_authorization` JWT의 서명, aud, cart_hash, 필수 클레임을 검증합니다.
-- **오류 코드**: 10001 / 10002 / 10003 / 10004 / 40001 / 40002 / 50001 / 50002 (HTTP 상태도 스펙과 같음)
-- **결제 레코드**: `PaymentItemResponse` 필드(금액·USD·가스·체인·상태·tx 등)
-- **상태 머신**: payment-required → submitted → verified → processing → included → safe → finalized, 또는 failed
-- **웹훅**
-  - 헤더 `X-Signature: t=<ts>,v1=hex(HMAC(app_secret, "{t}.{raw}"))`
-  - 전송 시점: included, safe, finalized, failed
-  - 실패 시 최대 6회 지수 백오프로 재시도
+- **HMAC authentication**
+  - Headers: `X-App-Key`, `X-Signature`, `X-Timestamp`, `X-Nonce`
+  - Signed message: `METHOD\nPATH\nQUERY\nbodyHash\nts\nnonce`
+  - Clock skew of ±300 s allowed; nonces cannot be reused
+- **Cart Mandate validation**
+  - x402 v2 `method_data`: checks network, token, contract and chain_id. `pay_to` must be an address registered to the merchant.
+  - Amounts: the display items must add up to the total, and `modifiers` (additional_display_items and total, matched by method_data_indexes) are checked too.
+  - `cart_expiry` must be RFC 3339.
+  - Merchant signature: verifies the signature, aud, cart_hash and required claims of the ES256K `merchant_authorization` JWT.
+- **Error codes**: 10001 / 10002 / 10003 / 10004 / 40001 / 40002 / 50001 / 50002 (HTTP statuses match the spec too)
+- **Payment records**: `PaymentItemResponse` fields (amount, USD, gas, chain, status, tx, etc.)
+- **State machine**: payment-required → submitted → verified → processing → included → safe → finalized, or failed
+- **Webhooks**
+  - Header `X-Signature: t=<ts>,v1=hex(HMAC(app_secret, "{t}.{raw}"))`
+  - Sent on: included, safe, finalized, failed
+  - Failed deliveries are retried up to 6 times with exponential backoff
 
-## 공식 문서에 페이로드가 없는 결제자 API — 이 샌드박스의 정의
+## Payer API with no published payload — this sandbox's definition
 
-공식 문서는 결제자 쪽 API의 경로(`/api/v1/payment/pay-mandate`, `flow/:id`)만 소개하고 페이로드는 공개하지 않습니다. 이 샌드박스는 AP2와 x402 표준에 맞춰 다음처럼 정의했습니다.
+The official docs list only the paths of the payer-side API (`/api/v1/payment/pay-mandate`, `flow/:id`), not the payloads. This sandbox defines them as follows, in line with the AP2 and x402 standards.
 
-| 경로 | 설명 |
+| Path | Description |
 |---|---|
-| `GET /api/v1/payment/flow/{flow_id}` | Cart Mandate, 결제 옵션(옵션별 금액), facilitator 주소, 결제 내역 |
-| `GET /api/v1/payment/flow/{flow_id}/typed-data?payer=&method_index=` | 브라우저 지갑(MetaMask)이 서명할 EIP-712 typed data |
-| `POST /api/v1/payment/pay-mandate` | 본문 `{flow_id, payment_mandate: {payment_mandate_contents, user_authorization}}` |
+| `GET /api/v1/payment/flow/{flow_id}` | Cart Mandate, payment options (amount per option), facilitator address, payment history |
+| `GET /api/v1/payment/flow/{flow_id}/typed-data?payer=&method_index=` | EIP-712 typed data for a browser wallet (MetaMask) to sign |
+| `POST /api/v1/payment/pay-mandate` | Body `{flow_id, payment_mandate: {payment_mandate_contents, user_authorization}}` |
 
-토큰별 서명 방식:
+Signature scheme per token:
 
 - USDC: EIP-3009 `TransferWithAuthorization`
-- USDT: Permit2 `PermitWitnessTransferFrom` (witness = 수신자 + mandateHash)
+- USDT: Permit2 `PermitWitnessTransferFrom` (witness = recipient + mandateHash)
 
-`pay-mandate` 를 받으면 게이트웨이는 다음을 차례로 검증합니다.
+On `pay-mandate`, the gateway verifies these in order:
 
-1. mandate_core 재계산: cart_hash, 금액, 수신자, 지불자, request_id, flow를 다시 계산해 일치하는지 봅니다.
-2. EIP-712 서명자가 지불자와 같은지 확인합니다.
-3. validBefore 가 지나지 않았는지 확인합니다.
-4. nonce 를 재사용하지 않았는지 확인합니다.
-5. 잔액이 충분한지 확인합니다.
+1. mandate_core recomputation: recomputes cart_hash, amount, recipient, payer, request_id and flow, and checks they match.
+2. The EIP-712 signer is the payer.
+3. validBefore has not passed.
+4. The nonce has not been used.
+5. The balance is sufficient.
 
-모두 통과하면 시뮬레이션 체인에서 전송합니다. `CHAIN_MODE=hashkey-testnet` 이면 아래처럼 실제 체인에서 실행합니다.
+If everything passes, it transfers on the simulated chain. With `CHAIN_MODE=hashkey-testnet` it executes on the real chain as described below.
 
-## HashKey Chain 테스트넷 모드 (`CHAIN_MODE=hashkey-testnet`)
+## HashKey Chain testnet mode (`CHAIN_MODE=hashkey-testnet`)
 
-결제자가 서명한 Payment Mandate의 EIP-712 서명은 그 자체로 USDC 컨트랙트가 받는 **EIP-3009 `TransferWithAuthorization`** 입니다.
-- 도메인: `USD Coin` v2, chain id 133, 컨트랙트 `0x8FE3cB719Ee4410E236Cd6b72ab1fCDC06eF53c6`
-- 실제 컨트랙트의 `DOMAIN_SEPARATOR()` 와 같습니다.
+The EIP-712 signature on the payer's Payment Mandate is itself an **EIP-3009 `TransferWithAuthorization`** that the USDC contract accepts.
+- Domain: `USD Coin` v2, chain id 133, contract `0x8FE3cB719Ee4410E236Cd6b72ab1fCDC06eF53c6`
+- It equals the real contract's `DOMAIN_SEPARATOR()`.
 
-게이트웨이는 결제를 이렇게 실행합니다.
+The gateway executes a payment like this:
 
-1. 위 검증(mandate_core·서명·만료·nonce·잔액)을 통과한 결제만 진행합니다.
-   - 잔액은 컨트랙트의 `balanceOf` 로 확인합니다.
-2. 검증된 mandate_core로 authorization을 다시 만들어 `transferWithAuthorization(from,to,value,validAfter,validBefore,nonce,v,r,s)` calldata를 만듭니다.
-3. `eth_call` 로 먼저 실행해 봅니다. revert 이유가 있으면 방송하지 않고 `payment-failed` 로 끝냅니다.
-4. 게이트웨이의 facilitator(=relayer) 키가 EIP-1559 트랜잭션에 서명해 방송합니다. 가스(HSK)는 relayer가 냅니다.
-   - 결제자 지갑에는 USDC만 있으면 됩니다.
-5. 영수증을 따라가며 상태를 올립니다.
-   - 영수증이 나오면 `payment-included` 입니다.
-   - 노드의 `safe`·`finalized` 블록이 그 블록을 지나면 `payment-safe`·`payment-finalized` 입니다.
-   - 영수증 status 0 이면 `payment-failed` 입니다.
-6. 웹훅·조회 결과의 `tx_signature` 는 실제 tx 해시입니다. 탐색기 링크(`tx_explorer_url`, `explorer_url`)도 함께 줍니다.
+1. Only payments that pass the checks above (mandate_core, signature, expiry, nonce, balance) go ahead.
+   - The balance comes from the contract's `balanceOf`.
+2. It rebuilds the authorization from the verified mandate_core and encodes `transferWithAuthorization(from,to,value,validAfter,validBefore,nonce,v,r,s)` calldata.
+3. It dry-runs it with `eth_call` first. If there is a revert reason, it does not broadcast and ends with `payment-failed`.
+4. The gateway's facilitator (= relayer) key signs an EIP-1559 transaction and broadcasts it. The relayer pays the gas (HSK).
+   - The payer's wallet only needs USDC.
+5. It follows the receipt and advances the status.
+   - A receipt means `payment-included`.
+   - Once the node's `safe` and `finalized` blocks pass that block: `payment-safe` and `payment-finalized`.
+   - A receipt with status 0 means `payment-failed`.
+6. `tx_signature` in webhooks and queries is the real tx hash. Explorer links (`tx_explorer_url`, `explorer_url`) come with it.
 
-treasury 환불·공급자 정산(`POST /sandbox/chain/transfer`)도 같은 방식으로 실제 체인에서 실행합니다.
-- 서명: treasury 지갑의 EIP-3009 서명
-- 가스: relayer가 냅니다.
+Treasury refunds and provider settlements (`POST /sandbox/chain/transfer`) also run on the real chain the same way.
+- Signature: the treasury wallet's EIP-3009 signature
+- Gas: paid by the relayer
 
-| 항목 | 시뮬레이션 | `hashkey-testnet` |
+| Item | Simulated | `hashkey-testnet` |
 |---|---|---|
-| 결제(pay-mandate) | 가짜 블록에 포함 | USDC `transferWithAuthorization` 실제 실행 |
-| 환불·정산(`/sandbox/chain/transfer`) | 가짜 블록에 포함 | 실제 실행 |
-| 잔액(`/sandbox/balances/{addr}`) | SQLite | 컨트랙트 `balanceOf` |
-| faucet(`/sandbox/faucet`) | 발행(mint) | relayer가 가진 USDC에서 `transfer`. 1회 `CHAIN_FAUCET_AMOUNT`(기본 1) 상한. 부족하면 `skipped` 와 이유를 돌려주고 호출자를 실패시키지 않습니다 |
-| USDT(Permit2) | 지원 | 결제를 받지 않습니다(400, USDC 옵션을 쓰라는 안내). Permit2 사전 승인 트랜잭션이 필요하기 때문입니다 |
-| `X-Sandbox-Simulate: fail` | 실패 시뮬레이션 | 방송하지 않고 실패로 기록 |
-| DB 파일 | `data/gateway.db` | `data/gateway-hashkey-testnet.db` (실제 거래와 섞이지 않게 분리) |
+| Payment (pay-mandate) | Included in a fake block | USDC `transferWithAuthorization` really executed |
+| Refunds and settlements (`/sandbox/chain/transfer`) | Included in a fake block | Really executed |
+| Balance (`/sandbox/balances/{addr}`) | SQLite | Contract `balanceOf` |
+| Faucet (`/sandbox/faucet`) | Mint | `transfer` from the relayer's USDC, capped at `CHAIN_FAUCET_AMOUNT` (default 1) per call. If funds run short it returns `skipped` with the reason and does not fail the caller |
+| USDT (Permit2) | Supported | Payments are refused (400, telling you to use the USDC option), because Permit2 needs a prior approval transaction |
+| `X-Sandbox-Simulate: fail` | Simulated failure | Recorded as failed without broadcasting |
+| DB file | `data/gateway.db` | `data/gateway-hashkey-testnet.db` (kept apart so real transactions do not mix in) |
 
-환경변수:
+Environment variables:
 
-| 변수 | 기본값 | 설명 |
+| Variable | Default | Description |
 |---|---|---|
-| `CHAIN_MODE` | `simulated` | `hashkey-testnet` 이면 실제 체인 |
+| `CHAIN_MODE` | `simulated` | `hashkey-testnet` for the real chain |
 | `HSK_RPC_URL` | `https://testnet.hsk.xyz` | JSON-RPC |
-| `HSK_EXPLORER_URL` | `https://testnet-explorer.hskchain.net` | tx·주소 링크 |
-| `HSK_RELAYER_KEY_FILE` | `hsp-gateway-sandbox/.secrets/hsk-relayer.json` | relayer 키 파일(권한 0600, 처음 실행할 때 생성). `data/` 밖에 있어 `reset-data.sh` 로 지워지지 않습니다 |
-| `HSK_RELAYER_KEY` | – | 키 파일 대신 쓸 키(이미 자금이 있는 테스트넷 키를 쓸 때) |
-| `CHAIN_FAUCET_AMOUNT` | `1` | 온체인 faucet 1회 상한(토큰 단위). `0` 이면 끔 |
-| `CHAIN_CONFIRMATIONS` | `tags` | `tags`: 노드의 safe/finalized 블록, `depth`: `SANDBOX_SAFE_DEPTH`/`SANDBOX_FINAL_DEPTH` 확인 수 |
-| `CHAIN_POLL_INTERVAL` | `1.5` | 영수증 확인 주기(초) |
+| `HSK_EXPLORER_URL` | `https://testnet-explorer.hskchain.net` | tx and address links |
+| `HSK_RELAYER_KEY_FILE` | `hsp-gateway-sandbox/.secrets/hsk-relayer.json` | Relayer key file (mode 0600, created on first run). It lives outside `data/`, so `reset-data.sh` does not delete it |
+| `HSK_RELAYER_KEY` | – | Key to use instead of the key file (for a testnet key that already has funds) |
+| `CHAIN_FAUCET_AMOUNT` | `1` | Cap per on-chain faucet call (in token units). `0` turns it off |
+| `CHAIN_CONFIRMATIONS` | `tags` | `tags`: the node's safe/finalized blocks; `depth`: `SANDBOX_SAFE_DEPTH`/`SANDBOX_FINAL_DEPTH` confirmations |
+| `CHAIN_POLL_INTERVAL` | `1.5` | Receipt polling interval (seconds) |
 
-준비 순서:
+Setup:
 
-1. 점검 스크립트를 실행합니다. relayer 주소를 알려 주고, 우리 서명이 실제 USDC 컨트랙트에서 통과하는지 `eth_call` 로 확인합니다. 읽기 전용이라 자금을 쓰지 않습니다.
+1. Run the check script. It shows the relayer address and uses `eth_call` to confirm our signatures pass on the real USDC contract. It is read-only and spends no funds.
 
    ```bash
    .venv/bin/python scripts/hsk-chain-check.py
    ```
 
-2. relayer 주소로 테스트넷 HSK(가스)를 받습니다: https://faucet.hsk.xyz
-   - 이체 1건에 약 0.0001 HSK가 듭니다(1 gwei 기준).
-3. 결제에 쓸 테스트 USDC는 공개 faucet이 없습니다. HSP/HashKey에서 받아 다음 중 한 곳으로 보냅니다.
-   - 사용자 지갑
-   - relayer: 새 지갑에 `CHAIN_FAUCET_AMOUNT` 씩 나눠 줍니다.
-   - 이 컨트랙트는 발행 권한이 제한되어 있습니다(`FiatToken: caller is not a minter`).
-4. `CHAIN_MODE=hashkey-testnet` 으로 실행합니다. 저장소 루트의 `.env` 에 넣거나 환경변수로 줍니다.
+2. Get testnet HSK (gas) for the relayer address: https://faucet.hsk.xyz
+   - One transfer costs about 0.0001 HSK (at 1 gwei).
+3. There is no public faucet for the test USDC used for payments. Get it from HSP/HashKey and send it to one of:
+   - a user wallet
+   - the relayer: it hands `CHAIN_FAUCET_AMOUNT` to each new wallet.
+   - The contract restricts minting (`FiatToken: caller is not a minter`).
+4. Start with `CHAIN_MODE=hashkey-testnet`, either in the `.env` at the repository root or as an environment variable.
 
    ```bash
    CHAIN_MODE=hashkey-testnet bash scripts/dev-all.sh
    ```
 
-5. 탐색기(`/`) 상단과 `GET /sandbox/info` 의 `chain` 에서 다음을 확인합니다.
-   - 모드
-   - relayer 주소와 잔액
-   - safe·finalized 블록
+5. Check the following at the top of the explorer (`/`) and in `chain` of `GET /sandbox/info`:
+   - the mode
+   - the relayer address and balance
+   - the safe and finalized blocks
 
-참고:
+Notes:
 
-- 테스트넷 전용입니다. 메인넷(chain id 177)은 일부러 지원하지 않습니다.
-- 운영 HSP에서는 HashKey 게이트웨이가 이 relayer(facilitator) 역할을 맡습니다. 결제자 쪽 서명 형식은 바뀌지 않습니다.
-- Agent Market의 보관 지갑(사용자·treasury) 키는 `agent-market/data` 에 있습니다. `reset-data.sh` 를 실행하면 그 지갑에 남은 테스트 USDC는 회수할 수 없습니다. 지갑에는 소액만 두세요.
+- Testnet only. Mainnet (chain id 177) is deliberately not supported.
+- In production HSP, HashKey's gateway plays this relayer (facilitator) role. The payer's signature format does not change.
+- The keys of AgentPort · Delego's custodial wallets (users, treasury) are in `agent-market/data`. Once you run `reset-data.sh`, any test USDC left in those wallets cannot be recovered. Keep only small amounts in them.
 
-## live 브리지 — 실제 HSP 연동 (`HSP_UPSTREAM_URL`)
+## Live bridge — real HSP integration (`HSP_UPSTREAM_URL`)
 
-HashKey의 HSP(QA·스테이징·운영)는 Cloudflare 앞단에서 **허용목록에 등록된 출발지 IP만** 받습니다. 다른 IP의 요청은 HSP 앱에 닿기 전에 Cloudflare 403 차단 페이지로 막힙니다. 그래서 마켓의 모든 HSP 호출을 이 게이트웨이로 모아 **고정 IP 하나로** 내보냅니다.
+HashKey's HSP (QA, staging, production) sits behind Cloudflare and accepts **only allow-listed source IPs**. Requests from other IPs are stopped by a Cloudflare 403 block page before they reach the HSP app. So all of the market's HSP calls go through this gateway and leave through **a single fixed IP**.
 
 ```
-Agent Market (HSP_MODE=live) ─ HMAC · Payment Mandate ─▶ 브리지 ─(HSP_PROXY_URL)─▶ HSP  /api/v1/merchant/*
+AgentPort (HSP_MODE=live)    ─ HMAC · Payment Mandate ─▶ bridge ─(HSP_PROXY_URL)─▶ HSP  /api/v1/merchant/*
                                                                                         /api/v1/payment/*
-가드의 환불·정산 (EIP-3009 서명) ──────────────────────▶ 브리지 /sandbox/chain/transfer ─▶ HashKey Chain (relayer)
+guard refunds · settlements (EIP-3009 signature) ──────▶ bridge /sandbox/chain/transfer ─▶ HashKey Chain (relayer)
 ```
 
-브리지는 다음처럼 동작합니다(`hsp_gateway/upstream.py`).
+The bridge works like this (`hsp_gateway/upstream.py`):
 
-- **그대로 전달**: `/api/v1/merchant/*`, `/api/v1/payment/*` 요청의 경로·원본 쿼리·본문·HMAC 헤더(`X-App-Key`, `X-Signature`, `X-Timestamp`, `X-Nonce`)를 바꾸지 않고 HSP에 보냅니다. 가맹점의 HMAC 서명이 그대로 유효합니다. 샌드박스 전용 헤더(`X-Sandbox-Simulate`)는 내보내지 않습니다.
-- **결제자용 flow 문서**: HSP의 `flow/:id` 응답 형식은 공식 문서에 없습니다. 그래서 브리지는 거기에 기대지 않습니다.
-  - Cart Mandate: HSP 응답에 있으면 그것을, 없으면 브리지가 전달한 주문 요청에서 보관한 것을 씁니다.
-  - 결제 옵션: Cart Mandate에서 직접 계산합니다.
-  - 결제 내역: 공식 결제 조회 API(`GET /api/v1/merchant/payments?flow_id=`)를 `HSP_APP_KEY`/`HSP_APP_SECRET` 으로 서명해 읽습니다.
-  - 결과는 샌드박스와 같은 형식이라 가드 코드가 그대로 동작합니다.
-- **환불·정산**: HSP에는 환불·지급 API가 없습니다. treasury의 EIP-3009 서명 이체는 이 게이트웨이의 relayer가 HashKey Chain에 직접 보냅니다. 그래서 브리지는 `CHAIN_MODE=hashkey-testnet` 과 함께 실행합니다.
-- **차단 안내**: Cloudflare 차단 페이지(HTML)는 JSON 오류(`code 10006`, HTTP 403)로 바꿔 돌려줍니다. 메시지에 출구 IP를 등록하거나 `HSP_PROXY_URL` 을 지정하라는 안내가 들어 있습니다.
-- `GET /sandbox/upstream/check`: 브리지 서버의 출구 기준으로 다음을 점검합니다.
-  - HSP가 보게 될 출구 IP
-  - 인증 없는 요청의 결과(Cloudflare 차단 / HSP 앱 계층 도달)
-  - 자격증명이 있으면 HMAC 인증 통과 여부
+- **Pass-through**: requests to `/api/v1/merchant/*` and `/api/v1/payment/*` go to HSP with their path, raw query, body and HMAC headers (`X-App-Key`, `X-Signature`, `X-Timestamp`, `X-Nonce`) unchanged, so the merchant's HMAC signature stays valid. The sandbox-only header (`X-Sandbox-Simulate`) is not forwarded.
+- **Payer-facing flow document**: the response format of HSP's `flow/:id` is not in the official docs, so the bridge does not rely on it.
+  - Cart Mandate: taken from the HSP response if present, otherwise from the order request the bridge forwarded and kept.
+  - Payment options: computed directly from the Cart Mandate.
+  - Payment history: read from the official payment query API (`GET /api/v1/merchant/payments?flow_id=`), signed with `HSP_APP_KEY`/`HSP_APP_SECRET`.
+  - The result has the same format as the sandbox, so the guard code works unchanged.
+- **Refunds and settlements**: HSP has no refund or payout API. This gateway's relayer sends the treasury's EIP-3009-signed transfers to HashKey Chain directly, which is why the bridge runs with `CHAIN_MODE=hashkey-testnet`.
+- **Block guidance**: a Cloudflare block page (HTML) is turned into a JSON error (`code 10006`, HTTP 403). The message tells you to register the egress IP or set `HSP_PROXY_URL`.
+- `GET /sandbox/upstream/check`: checks the following from the bridge server's egress:
+  - the egress IP HSP will see
+  - the result of an unauthenticated request (Cloudflare block / HSP app layer reached)
+  - whether HMAC authentication passes, if credentials are set
 
-| 변수 | 기본값 | 설명 |
+| Variable | Default | Description |
 |---|---|---|
-| `HSP_UPSTREAM_URL` | – | `qa`(https://merchant-qa.hashkeymerchant.com, 테스트넷 토큰), `stg`, `prod` 또는 URL. 설정하면 브리지 모드 |
-| `HSP_PROXY_URL` | – | 고정 IP로 나가는 프록시. HTTP 프록시(`http://사용자:비밀번호@IP:포트`) 또는 SSH SOCKS5 터널(`socks5h://127.0.0.1:1080`). HSP 호출만 이 프록시로 나갑니다. 비밀번호는 화면·로그에 `***` 로 가립니다. 없으면 표준 `HTTPS_PROXY` 를 따르거나 직접 나갑니다 |
-| `HSP_APP_KEY`, `HSP_APP_SECRET` | – | 결제 내역 조회용 가맹점 자격증명(Agent Market과 같은 값, 같은 `.env`) |
-| `HSP_UPSTREAM_TIMEOUT` | `20` | HSP 요청 제한 시간(초) |
+| `HSP_UPSTREAM_URL` | – | `qa` (https://merchant-qa.hashkeymerchant.com, testnet tokens), `stg`, `prod` or a URL. Setting it turns on bridge mode |
+| `HSP_PROXY_URL` | – | Proxy that exits through the fixed IP: an HTTP proxy (`http://user:password@IP:port`) or an SSH SOCKS5 tunnel (`socks5h://127.0.0.1:1080`). Only HSP calls use it. Passwords are masked as `***` on screen and in logs. Without it, the standard `HTTPS_PROXY` applies, or requests go out directly |
+| `HSP_APP_KEY`, `HSP_APP_SECRET` | – | Merchant credentials for the payment history query (the same values as AgentPort, in the same `.env`) |
+| `HSP_UPSTREAM_TIMEOUT` | `20` | HSP request timeout (seconds) |
 
-고정 IP를 마련하는 방법은 세 가지입니다.
-1. 고정 공인 IP가 있는 서버(클라우드 VM 등)에서 이 게이트웨이를 실행합니다. Agent Market은 어디서든 그 브리지 주소를 `HSP_GATEWAY_URL` 로 가리킵니다.
-2. 고정 IP 서버에 HTTP 프록시(tinyproxy, squid 등)를 두고, 이 게이트웨이를 `HSP_PROXY_URL` 로 그 프록시에 연결합니다.
-3. 고정 IP 서버로 SSH SOCKS5 터널(`ssh -D 127.0.0.1:1080`)을 열고 `HSP_PROXY_URL=socks5h://127.0.0.1:1080` 로 지정합니다. 현재 QA 구성과 절차는 [docs/HSP-QA-고정IP.md](../docs/HSP-QA-고정IP.md)에 있습니다.
+There are three ways to get a fixed IP:
+1. Run this gateway on a server with a fixed public IP (a cloud VM, for example). AgentPort, wherever it runs, points `HSP_GATEWAY_URL` at that bridge.
+2. Put an HTTP proxy (tinyproxy, squid, etc.) on a fixed-IP server and connect this gateway to it with `HSP_PROXY_URL`.
+3. Open an SSH SOCKS5 tunnel to a fixed-IP server (`ssh -D 127.0.0.1:1080`) and set `HSP_PROXY_URL=socks5h://127.0.0.1:1080`. The current QA setup and procedure are in [docs/HSP-QA-fixed-ip.md](../docs/HSP-QA-fixed-ip.md).
 
-어느 쪽이든 그 IP를 HashKey에 허용 요청합니다. 접근 점검은 `.venv/bin/python scripts/hsp-live-check.py` 로 합니다.
+Either way, ask HashKey to allow that IP. Check access with `.venv/bin/python scripts/hsp-live-check.py`.
 
-한계:
-- HSP 결제자 API(`POST /api/v1/payment/pay-mandate`)의 요청 형식은 공식 문서에 없어, 이 샌드박스의 정의를 그대로 보냅니다. IP 허용과 자격증명을 받은 뒤 `hsp-live-check.py --create-order` 와 첫 결제로 확인해야 합니다.
-- USDT(Permit2)는 HSP의 spender(facilitator) 주소가 필요합니다. HSP flow 문서가 주지 않으면 브리지로는 결제할 수 없습니다. USDC(EIP-3009)는 필요 없습니다.
-- 웹훅은 HashKey 콘솔에 등록한 공개 HTTPS 주소로만 옵니다. 없으면 Agent Market이 결제 조회 API를 주기적으로 호출해 상태를 맞춥니다.
+Limitations:
+- The request format of the HSP payer API (`POST /api/v1/payment/pay-mandate`) is not in the official docs, so the bridge sends this sandbox's definition as is. Confirm it with `hsp-live-check.py --create-order` and a first payment once the IP is allowed and credentials are issued.
+- USDT (Permit2) needs HSP's spender (facilitator) address. If the HSP flow document does not provide it, USDT cannot be paid through the bridge. USDC (EIP-3009) does not need it.
+- Webhooks arrive only at a public HTTPS address registered in the HashKey console. Without one, AgentPort polls the payment query API to keep statuses in sync.
 
-## 샌드박스 전용
+## Sandbox only
 
-| 경로 | 용도 |
+| Path | Use |
 |---|---|
-| `POST /sandbox/merchants` | 가맹점 온보딩 (ES256K 공개키 → app_key / app_secret) |
-| `POST /sandbox/faucet` | 테스트 USDC/USDT 발행 (온체인 모드: relayer 보유분에서 상한만큼 전송) |
-| `GET /sandbox/balances/{address}` | 잔액 조회 (온체인 모드: `balanceOf`) |
-| `POST /sandbox/chain/transfer` | EIP-3009 서명 이체. 환불·정산 relayer 역할 (온체인 모드: 실제 `transferWithAuthorization`) |
-| `GET /sandbox/info` | 게이트웨이 정보. `chain` 에 모드·RPC·relayer 주소·잔액, 브리지 모드면 `upstream` 에 HSP 주소·프록시(가림)·전달 건수·마지막 결과 |
-| `GET /sandbox/upstream/check` | 브리지 모드 전용. 출구 IP와 HSP 접근(차단·도달·인증) 점검 |
-| `GET /sandbox/flows`, `/sandbox/payments`, `/sandbox/chain/txs`, `/sandbox/chain/blocks`, `/sandbox/webhooks`, `/sandbox/stats` | 탐색기용 조회 |
-| `POST /sandbox/dev-wallet/pay` | 체크아웃 페이지의 테스트 지갑 결제 |
-| 헤더 `X-Sandbox-Simulate: fail` | 온체인 실패(revert) 시뮬레이션 |
+| `POST /sandbox/merchants` | Merchant onboarding (ES256K public key → app_key / app_secret) |
+| `POST /sandbox/faucet` | Mint test USDC/USDT (on-chain mode: transfers up to the cap from the relayer's funds) |
+| `GET /sandbox/balances/{address}` | Balance (on-chain mode: `balanceOf`) |
+| `POST /sandbox/chain/transfer` | EIP-3009-signed transfer; the relayer for refunds and settlements (on-chain mode: a real `transferWithAuthorization`) |
+| `GET /sandbox/info` | Gateway info. `chain` has the mode, RPC, relayer address and balance; in bridge mode `upstream` has the HSP address, proxy (masked), forwarded-request count and last result |
+| `GET /sandbox/upstream/check` | Bridge mode only. Checks the egress IP and HSP access (blocked, reached, authenticated) |
+| `GET /sandbox/flows`, `/sandbox/payments`, `/sandbox/chain/txs`, `/sandbox/chain/blocks`, `/sandbox/webhooks`, `/sandbox/stats` | Queries for the explorer |
+| `POST /sandbox/dev-wallet/pay` | Test-wallet payment from the checkout page |
+| Header `X-Sandbox-Simulate: fail` | Simulates an on-chain failure (revert) |
 
-- 체크아웃 페이지: `/flow/{flow_id}` (MetaMask EIP-712 서명 또는 테스트 지갑)
-- 탐색기: `/`
-- 블록 생성: 1초 간격. 3 confirmations 이면 safe, 6 이면 finalized 입니다. `SANDBOX_BLOCK_TIME`, `SANDBOX_SAFE_DEPTH`, `SANDBOX_FINAL_DEPTH` 로 조정합니다.
+- Checkout page: `/flow/{flow_id}` (MetaMask EIP-712 signature or the test wallet)
+- Explorer: `/`
+- Blocks: one per second. 3 confirmations make a payment safe, 6 make it finalized. Adjust with `SANDBOX_BLOCK_TIME`, `SANDBOX_SAFE_DEPTH` and `SANDBOX_FINAL_DEPTH`.
 
-## 실행 · 테스트
+## Run · test
 
 ```bash
 bash scripts/run-gateway.sh
@@ -207,13 +207,12 @@ bash scripts/run-gateway.sh
 .venv/bin/python -m pytest -q hsp-gateway-sandbox/backend/tests
 ```
 
-- `test_onchain.py` 는 메모리 HashKey Chain(`hsp_gateway.testing.FakeHskChain`)으로 온체인 모드를 검증합니다.
-  - 가짜 체인은 FiatToken처럼 calldata를 풀고 EIP-712 서명을 직접 검증합니다.
-- `network` 표시가 붙은 2건은 실제 HashKey Chain 테스트넷의 USDC 컨트랙트에 `eth_call` 만 보냅니다.
-  - 확인하는 것: 우리 서명이 잔액 검사 단계까지 통과하고, 변조한 서명은 `invalid signature` 로 거부되는지입니다.
-  - 오프라인이면 건너뜁니다.
-- `test_upstream.py` 는 live 브리지를 검증합니다.
-  - 온체인 모드 게이트웨이 하나가 HashKey HSP 역할을 합니다. `RecordingProxy` 가 고정 IP 프록시 역할을 합니다. 두 relayer는 같은 메모리 체인을 씁니다.
-  - 확인하는 것: HMAC 요청의 프록시 경유 전달, 결제자 Payment Mandate 실행, 공식 조회 API만으로 만든 flow 문서, 환불의 브리지 relayer 실행, Cloudflare 차단 안내, 프록시 비밀번호 가림.
-  - `network` 1건은 실제 HSP QA에 인증 없는 조회를 1번 보내, 응답(현재 IP에서는 Cloudflare 차단)을 올바르게 판별하는지 봅니다.
-
+- `test_onchain.py` verifies on-chain mode on an in-memory HashKey Chain (`hsp_gateway.testing.FakeHskChain`).
+  - The fake chain decodes calldata like FiatToken does and verifies the EIP-712 signature itself.
+- The two tests marked `network` send only `eth_call` to the USDC contract on the real HashKey Chain testnet.
+  - They check that our signature gets as far as the balance check, and that a tampered signature is rejected with `invalid signature`.
+  - They are skipped when offline.
+- `test_upstream.py` verifies the live bridge.
+  - One on-chain-mode gateway plays HashKey HSP, and `RecordingProxy` plays the fixed-IP proxy. Both relayers share the same in-memory chain.
+  - It checks: HMAC requests forwarded through the proxy, the payer's Payment Mandate executed, a flow document built from the official query API alone, refunds run by the bridge relayer, Cloudflare block guidance, and proxy password masking.
+  - The single `network` test sends one unauthenticated query to the real HSP QA and checks that the response (currently a Cloudflare block from this IP) is classified correctly.

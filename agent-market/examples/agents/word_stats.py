@@ -1,10 +1,10 @@
-"""단어 통계 에이전트 — Agent Market 에 Python 코드로 업로드하는 예시.
+"""Word stats agent — an example of an agent uploaded to AgentPort as Python code.
 
-규칙
-- 최상위에 run(input) 함수를 정의합니다. input 은 호출자가 보낸 JSON 객체(dict)입니다.
-- 반환값은 dict / list / str / 숫자 (JSON 직렬화 가능) 이어야 합니다.
-- 허용 모듈: json, math, re, datetime, statistics, collections, itertools, random, hashlib, string, ...
-- 네트워크·파일 접근, eval/exec/open/getattr, 던더(__x__) 속성 접근은 차단됩니다. 실행 시간 최대 10초.
+Rules
+- Define a top-level run(input) function. input is the JSON object (dict) sent by the caller.
+- Return a dict / list / str / number (anything JSON-serializable).
+- Allowed modules: json, math, re, datetime, statistics, collections, itertools, random, hashlib, string, ...
+- Network and file access, eval/exec/open/getattr and dunder (__x__) attribute access are blocked. Maximum run time: 10 seconds.
 """
 import re
 from collections import Counter
@@ -12,7 +12,7 @@ from collections import Counter
 
 def run(input):
     text = str(input.get("text", ""))
-    words = re.findall(r"[0-9A-Za-z가-힣]+", text)
+    words = re.findall(r"[0-9A-Za-z\uac00-\ud7a3]+", text)  # letters, digits and Hangul syllables
     sentences = [s for s in re.split(r"[.!?。]\s*", text) if s.strip()]
     top = Counter(w.lower() for w in words).most_common(5)
     return {

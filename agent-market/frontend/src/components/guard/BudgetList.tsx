@@ -1,5 +1,6 @@
 // Budget scopes of the wallet: one per chat session (chat:<session_id>, SCOPE_BUDGET) plus API / MCP scopes.
 import { Link } from "react-router-dom";
+import { delegoChat } from "../../lib/service";
 import { formatCount, formatDateTime, timeAgo } from "../../lib/format";
 import type { GuardBudget } from "../../types";
 import { Badge, EmptyState, cx } from "../ui";
@@ -25,14 +26,14 @@ export function BudgetList({
       <EmptyState
         compact
         icon="🧮"
-        title="아직 예산 범위가 없습니다"
-        description="대화형 에이전트에서 새 대화를 만들면 그 대화 전용 예산(scope)이 생기고, 누적 결제가 예산을 넘으면 서명 전에 SCOPE_BUDGET 으로 차단됩니다."
+        title="No budget scopes yet"
+        description="Each new conversation in Delego gets its own budget (scope); once total payments would exceed it, signing is blocked with SCOPE_BUDGET."
       />
     );
   }
   const sorted = [...list].sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""));
   return (
-    <ul className="g-budgets" aria-label="예산 범위 목록">
+    <ul className="g-budgets" aria-label="Budget scopes">
       {sorted.map((b) => {
         const expired = !!b.expires_at && Date.parse(b.expires_at) < Date.now();
         return (
@@ -41,26 +42,26 @@ export function BudgetList({
               <div className="g-budget-title">
                 <span className="g-budget-name">{budgetTitle(b)}</span>
                 <span className="g-budget-tags">
-                  <Badge tone={b.kind === "chat" ? "accent" : "neutral"}>{labelOf(BUDGET_KIND_LABEL, b.kind, "기타")}</Badge>
-                  {expired && <Badge tone="neutral">만료</Badge>}
+                  <Badge tone={b.kind === "chat" ? "accent" : "neutral"}>{labelOf(BUDGET_KIND_LABEL, b.kind, "Other")}</Badge>
+                  {expired && <Badge tone="neutral">Expired</Badge>}
                 </span>
               </div>
               <code className="mono-sm g-budget-scope">{b.scope_id}</code>
             </div>
-            <SpendMeter label="사용 / 예산" spent={b.spent_usd} limit={b.limit_usd} remaining={b.remaining_usd} />
+            <SpendMeter label="Spent / budget" spent={b.spent_usd} limit={b.limit_usd} remaining={b.remaining_usd} />
             <p className="g-budget-meta">
-              결정 {formatCount(b.decisions ?? 0)}건 · 생성 <span title={formatDateTime(b.created_at)}>{timeAgo(b.created_at)}</span>
-              {b.expires_at && <> · 만료 {formatDateTime(b.expires_at)}</>}
+              Decisions: {formatCount(b.decisions ?? 0)} · created <span title={formatDateTime(b.created_at)}>{timeAgo(b.created_at)}</span>
+              {b.expires_at && <> · expires {formatDateTime(b.expires_at)}</>}
             </p>
             <div className="g-budget-actions">
               {b.kind === "chat" && b.session_id && (
-                <Link className="ext-link" to={`/chat/${encodeURIComponent(b.session_id)}`}>
-                  대화 열기 →
+                <Link className="ext-link" to={delegoChat(b.session_id)}>
+                  Open conversation →
                 </Link>
               )}
               {onShowDecisions && (b.decisions ?? 0) > 0 && (
                 <button type="button" className="link-btn" onClick={() => onShowDecisions(b)}>
-                  이 예산의 결정 보기
+                  View decisions for this budget
                 </button>
               )}
             </div>

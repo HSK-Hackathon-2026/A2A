@@ -1,4 +1,4 @@
-// Korean labels and tones for codes and statuses returned by the embedded spend guard.
+// Display labels and tones for codes and statuses returned by the embedded Spend Guard.
 import type { Tone } from "../ui";
 
 export type Labels = Record<string, string>;
@@ -13,45 +13,47 @@ export function infoOf(map: Record<string, ToneInfo>, key: string | null | undef
   return (key && map[key]) || { label: key || "—", tone: "neutral" };
 }
 
-export const RESULT_LABEL: Labels = { allow: "허용", deny: "차단", approval_required: "승인 필요" };
+export const RESULT_LABEL: Labels = { allow: "Allowed", deny: "Blocked", approval_required: "Needs approval" };
 
 /** execution_status of a decision (guard values + legacy market values). */
 export const EXEC_STATUS: Record<string, ToneInfo> = {
-  executing: { label: "실행 중", tone: "info" },
-  executed: { label: "실행 완료", tone: "success" },
-  failed: { label: "실행 실패", tone: "danger" },
-  blocked: { label: "서명 차단", tone: "danger" },
-  awaiting_approval: { label: "승인 대기", tone: "warning" },
-  pending_approval: { label: "승인 대기", tone: "warning" },
-  pending: { label: "대기", tone: "warning" },
-  rejected: { label: "승인 거절", tone: "neutral" },
-  expired: { label: "승인 만료", tone: "neutral" },
-  not_executed: { label: "미실행", tone: "neutral" },
+  executing: { label: "Executing", tone: "info" },
+  executed: { label: "Executed", tone: "success" },
+  failed: { label: "Execution failed", tone: "danger" },
+  blocked: { label: "Signing blocked", tone: "danger" },
+  awaiting_approval: { label: "Awaiting approval", tone: "warning" },
+  pending_approval: { label: "Awaiting approval", tone: "warning" },
+  pending: { label: "Pending", tone: "warning" },
+  rejected: { label: "Approval rejected", tone: "neutral" },
+  expired: { label: "Approval expired", tone: "neutral" },
+  not_executed: { label: "Not executed", tone: "neutral" },
 };
 
 export const APPROVAL_STATUS: Record<string, ToneInfo> = {
-  pending: { label: "승인 대기", tone: "warning" },
-  approved: { label: "승인됨", tone: "success" },
-  rejected: { label: "거절됨", tone: "danger" },
-  expired: { label: "만료됨", tone: "neutral" },
+  pending: { label: "Awaiting approval", tone: "warning" },
+  approved: { label: "Approved", tone: "success" },
+  rejected: { label: "Rejected", tone: "danger" },
+  expired: { label: "Expired", tone: "neutral" },
 };
 
 /** Severity of a violated rule. */
-export const SEVERITY_LABEL: Labels = { block: "차단", approval: "승인 필요", info: "정보" };
+export const SEVERITY_LABEL: Labels = { block: "Blocked", approval: "Needs approval", info: "Info" };
 /** Rule class (catalog). */
-export const SEVERITY_RULE_LABEL: Labels = { block: "차단 규칙", approval: "승인 규칙", info: "정보" };
+export const SEVERITY_RULE_LABEL: Labels = { block: "Blocking rule", approval: "Approval rule", info: "Info" };
 
 export const CHANNEL_LABEL: Labels = {
-  chat: "대화형 에이전트",
-  mcp: "MCP (외부 에이전트)",
-  openai: "OpenAI 호환 API",
-  web: "웹",
+  chat: "Delego chat",
+  a2a: "A2A (external agent → Delego)",
+  mcp: "MCP (external agent)",
+  openai: "OpenAI-compatible API",
+  web: "Web",
   api: "HTTP API",
-  system: "시스템",
+  system: "System",
 };
 
 export const CHANNEL_ICON: Record<string, string> = {
   chat: "💬",
+  a2a: "🤝",
   mcp: "🔌",
   openai: "🧠",
   web: "🖥️",
@@ -59,17 +61,17 @@ export const CHANNEL_ICON: Record<string, string> = {
   system: "🛠️",
 };
 
-export const KIND_LABEL: Labels = { payment: "결제", transfer: "이체" };
+export const KIND_LABEL: Labels = { payment: "Payment", transfer: "Transfer" };
 
-export const BUDGET_KIND_LABEL: Labels = { chat: "대화 세션", api: "API·MCP", other: "기타" };
+export const BUDGET_KIND_LABEL: Labels = { chat: "Conversation", api: "API & MCP", other: "Other" };
 
 export const PURPOSE_LABEL: Labels = {
-  refund: "환불",
-  settlement: "정산",
-  payout: "지급",
-  "agent-call": "에이전트 호출",
-  "data-purchase": "데이터 구매",
-  research: "리서치",
+  refund: "Refund",
+  settlement: "Settlement",
+  payout: "Payout",
+  "agent-call": "Agent call",
+  "data-purchase": "Data purchase",
+  research: "Research",
 };
 
 /** HSP payment lifecycle, in order (payment-failed can follow any step). */
@@ -85,111 +87,123 @@ export const PAYMENT_FLOW = [
 export const PAYMENT_SUCCESS = new Set(["payment-included", "payment-safe", "payment-finalized"]);
 export const PAYMENT_IN_PROGRESS = new Set(["payment-submitted", "payment-verified", "payment-processing"]);
 export const PAYMENT_STATUS_LABEL: Labels = {
-  "payment-required": "결제 대기",
-  "payment-submitted": "제출됨",
-  "payment-verified": "서명 검증",
-  "payment-processing": "처리 중",
-  "payment-included": "블록 포함",
-  "payment-safe": "안전 확정",
-  "payment-finalized": "최종 확정",
-  "payment-failed": "실패",
+  "payment-required": "Awaiting payment",
+  "payment-submitted": "Submitted",
+  "payment-verified": "Signature verified",
+  "payment-processing": "Processing",
+  "payment-included": "Included in a block",
+  "payment-safe": "Confirmed (safe)",
+  "payment-finalized": "Finalized",
+  "payment-failed": "Failed",
 };
 export const PAYMENT_SHORT: Labels = {
-  "payment-required": "요청",
-  "payment-submitted": "제출",
-  "payment-verified": "검증",
-  "payment-processing": "처리",
-  "payment-included": "포함",
-  "payment-safe": "안전",
-  "payment-finalized": "확정",
+  "payment-required": "Requested",
+  "payment-submitted": "Submitted",
+  "payment-verified": "Verified",
+  "payment-processing": "Processing",
+  "payment-included": "Included",
+  "payment-safe": "Safe",
+  "payment-finalized": "Finalized",
 };
 
 export const TX_STATUS: Record<string, ToneInfo> = {
-  pending: { label: "블록 대기", tone: "warning" },
-  included: { label: "블록 포함", tone: "success" },
-  failed: { label: "실패", tone: "danger" },
+  pending: { label: "Pending", tone: "warning" },
+  included: { label: "Included in a block", tone: "success" },
+  failed: { label: "Failed", tone: "danger" },
 };
 
 /** Fallback names for violation codes when the server sends only the code. */
 export const VIOLATION_LABEL: Labels = {
-  WALLET_FROZEN: "지갑 동결",
-  POLICY_DISABLED: "정책 비활성",
-  AMOUNT_INVALID: "금액 오류",
-  TOTAL_MISMATCH: "카트 금액 불일치",
-  NETWORK_NOT_ALLOWED: "비허용 네트워크",
-  TOKEN_NOT_ALLOWED: "비허용 토큰",
-  RECIPIENT_BLOCKED: "차단 수신자",
-  RECIPIENT_NOT_ALLOWED: "비허용 수신자",
-  MERCHANT_SIGNATURE: "가맹점 서명 실패",
-  CART_EXPIRED: "카트 만료",
-  CART_EXPIRING: "만료 임박",
-  CART_TTL_TOO_LONG: "유효기간 과다",
-  PER_TX_LIMIT: "건당 한도 초과",
-  DAILY_LIMIT: "일일 한도 초과",
-  MONTHLY_LIMIT: "월 한도 초과",
-  SCOPE_BUDGET: "세션 예산 초과",
-  SCOPE_EXPIRED: "예산 만료",
-  VELOCITY: "결제 빈도 초과",
-  DUPLICATE_CART: "중복 카트",
-  PURPOSE_NOT_ALLOWED: "비허용 용도",
-  REFERENCE_CHECK: "근거 거래 불일치",
-  APPROVAL_THRESHOLD: "승인 기준 초과",
-  FLOW_CONSUMED: "이미 결제된 카트",
-  SKILL_RULE: "스킬 범위 규칙",
-  SKILL_LIMIT: "스킬별 한도 초과",
-  CHANNEL_RULE: "결제 경로 규칙",
-  TIME_WINDOW: "허용 시간대 밖",
+  WALLET_FROZEN: "Wallet frozen",
+  POLICY_DISABLED: "Policy disabled",
+  AMOUNT_INVALID: "Invalid amount",
+  TOTAL_MISMATCH: "Cart total mismatch",
+  NETWORK_NOT_ALLOWED: "Network not allowed",
+  TOKEN_NOT_ALLOWED: "Token not allowed",
+  RECIPIENT_BLOCKED: "Blocked recipient",
+  RECIPIENT_NOT_ALLOWED: "Recipient not allowed",
+  MERCHANT_SIGNATURE: "Merchant signature failed",
+  CART_EXPIRED: "Cart expired",
+  CART_EXPIRING: "Cart about to expire",
+  CART_TTL_TOO_LONG: "Cart validity too long",
+  PER_TX_LIMIT: "Per-transaction limit exceeded",
+  DAILY_LIMIT: "Daily limit exceeded",
+  MONTHLY_LIMIT: "Monthly limit exceeded",
+  SCOPE_BUDGET: "Conversation budget exceeded",
+  SCOPE_EXPIRED: "Budget expired",
+  VELOCITY: "Payment rate exceeded",
+  DUPLICATE_CART: "Duplicate cart",
+  PURPOSE_NOT_ALLOWED: "Purpose not allowed",
+  REFERENCE_CHECK: "Reference transaction mismatch",
+  APPROVAL_THRESHOLD: "Over approval threshold",
+  FLOW_CONSUMED: "Cart already paid",
+  SKILL_RULE: "Agent scope rule",
+  SKILL_LIMIT: "Per-agent limit exceeded",
+  CHANNEL_RULE: "Payment channel rule",
+  TIME_WINDOW: "Outside allowed hours",
 };
 
-/** Rule groups: the server may send Korean names already; known ids map to Korean. */
+/** Rule groups: the server sends English group names (shown as-is); older ids map to English too. */
 export const RULE_GROUP_LABEL: Labels = {
-  wallet: "지갑 상태",
-  status: "지갑 상태",
-  amount: "금액 한도",
-  limits: "금액 한도",
-  limit: "금액 한도",
-  budget: "세션 예산",
-  scope: "세션 예산",
-  recipient: "수신자·가맹점",
-  merchant: "수신자·가맹점",
-  network: "네트워크·토큰",
-  token: "네트워크·토큰",
+  Control: "Control",
+  Integrity: "Integrity",
+  Assets: "Assets",
+  Recipients: "Recipients",
+  Limits: "Limits",
+  Expiry: "Expiry",
+  Behavior: "Behavior",
+  Scope: "Scope",
+  Method: "Method",
+  Approval: "Approval",
+  Treasury: "Treasury",
+  Other: "Other",
+  wallet: "Wallet status",
+  status: "Wallet status",
+  amount: "Amount limits",
+  limits: "Amount limits",
+  limit: "Amount limits",
+  budget: "Conversation budget",
+  scope: "Conversation budget",
+  recipient: "Recipients & merchants",
+  merchant: "Recipients & merchants",
+  network: "Networks & tokens",
+  token: "Networks & tokens",
   cart: "Cart Mandate",
-  expiry: "만료",
-  velocity: "빈도·중복",
-  duplicate: "빈도·중복",
-  purpose: "용도",
-  approval: "사람 승인",
-  integrity: "무결성",
-  treasury: "트레저리 (환불·정산)",
+  expiry: "Expiry",
+  velocity: "Frequency & duplicates",
+  duplicate: "Frequency & duplicates",
+  purpose: "Purpose",
+  approval: "Human approval",
+  integrity: "Integrity",
+  treasury: "Treasury",
 };
 
 export const POLICY_FIELD_LABEL: Labels = {
-  enabled: "정책 활성",
-  frozen: "지갑 동결",
-  max_per_tx_usd: "건당 한도",
-  daily_limit_usd: "일일 한도",
-  monthly_limit_usd: "월 한도",
-  require_approval_over_usd: "사람 승인 기준",
-  allowed_merchants: "허용 가맹점",
-  allowed_recipients: "허용 수신 주소",
-  blocked_recipients: "차단 수신 주소",
-  allowed_networks: "허용 네트워크",
-  allowed_tokens: "허용 토큰",
-  allowed_purposes: "허용 용도",
-  min_remaining_sec: "최소 잔여 유효시간",
-  max_cart_ttl_sec: "최대 카트 유효기간",
-  max_signature_validity_sec: "서명 유효시간",
-  velocity_max_tx: "구간 내 최대 결제",
-  velocity_window_sec: "빈도 측정 구간",
-  block_duplicate_cart: "중복 카트 차단",
-  require_merchant_signature: "가맹점 서명 필수",
-  skill_rules: "스킬·카테고리 규칙",
-  default_skill_action: "규칙 없는 스킬",
-  channel_rules: "결제 경로 규칙",
-  time_window: "허용 시간대",
+  enabled: "Policy enabled",
+  frozen: "Wallet frozen",
+  max_per_tx_usd: "Per-transaction limit",
+  daily_limit_usd: "Daily limit",
+  monthly_limit_usd: "Monthly limit",
+  require_approval_over_usd: "Approval threshold",
+  allowed_merchants: "Allowed merchants",
+  allowed_recipients: "Allowed recipient addresses",
+  blocked_recipients: "Blocked recipient addresses",
+  allowed_networks: "Allowed networks",
+  allowed_tokens: "Allowed tokens",
+  allowed_purposes: "Allowed purposes",
+  min_remaining_sec: "Minimum remaining validity",
+  max_cart_ttl_sec: "Maximum cart validity",
+  max_signature_validity_sec: "Signature validity",
+  velocity_max_tx: "Max payments per window",
+  velocity_window_sec: "Rate window",
+  block_duplicate_cart: "Block duplicate carts",
+  require_merchant_signature: "Require merchant signature",
+  skill_rules: "Agent & category rules",
+  default_skill_action: "Agents without a rule",
+  channel_rules: "Payment channel rules",
+  time_window: "Allowed hours",
 };
 
-export const POLICY_ACTION_LABEL: Labels = { allow: "자동 결제", approval: "사람 승인", block: "구매 금지" };
+export const POLICY_ACTION_LABEL: Labels = { allow: "Auto-pay", approval: "Pay after human approval", block: "Block" };
 
 export const KNOWN_TOKENS = ["USDC", "USDT", "HSK"];

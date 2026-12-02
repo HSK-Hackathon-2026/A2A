@@ -1,7 +1,8 @@
-// "가드" tab of the chat inspector: live guard state for this conversation — kill switch, session budget,
+// "Guard" tab of the chat inspector: live guard state for this conversation — kill switch, session budget,
 // 24 h spend, pending approvals, this session's guard decisions and a policy summary. Human-only controls.
 import { useEffect } from "react";
 import { Link } from "react-router-dom";
+import { DELEGO } from "../../lib/service";
 import { api } from "../../api";
 import { usePolling } from "../../lib/hooks";
 import type { Budget, GuardOverview, Wallet } from "../../types";
@@ -75,19 +76,19 @@ export function GuardPanel({
       <div className="g-panel-top">
         <GuardModeBadge mode={overview?.mode} embedded={overview?.embedded} />
         <Link className="ext-link small" to={guardLink(sessionId ? { from: sessionId } : {})}>
-          전체 화면 →
+          Full console →
         </Link>
       </div>
       <KillSwitch wallet={wallet} onChanged={onWalletChange} compact />
       {overviewError && !overview && (
-        <Alert tone="warning" title="가드 개요를 불러오지 못했습니다">
+        <Alert tone="warning" title="Couldn't load the guard overview">
           {overviewError}
         </Alert>
       )}
 
       <section className="g-panel-sec" aria-labelledby="gp-approvals">
         <h3 className="g-panel-title" id="gp-approvals">
-          승인 대기
+          Awaiting approval
           {stats && stats.pending_approvals > 0 && <span className="g-count is-warn">{stats.pending_approvals}</span>}
         </h3>
         <ApprovalInbox compact showHistory={false} pollMs={POLL_MS} refreshKey={refreshKey} onChanged={onRefresh} onOpenDecision={onOpenDecision} />
@@ -95,46 +96,46 @@ export function GuardPanel({
 
       <section className="g-panel-sec" aria-labelledby="gp-budget">
         <h3 className="g-panel-title" id="gp-budget">
-          예산 · 지출
+          Budget · spend
         </h3>
         {sessionId ? (
           budget || sessionBudget ? (
             <SpendMeter
-              label="이 대화의 예산"
+              label="This conversation's budget"
               spent={budget?.spent_usd ?? sessionBudget?.spent_usd}
               limit={budget?.limit_usd ?? sessionBudget?.limit_usd}
               remaining={budget?.remaining_usd ?? sessionBudget?.remaining_usd}
               hint={<code className="mono-sm">{budget?.scope_id ?? scope}</code>}
             />
           ) : (
-            <p className="g-empty-line">이 대화의 예산을 불러오는 중…</p>
+            <p className="g-empty-line">Loading this conversation's budget…</p>
           )
         ) : (
-          <p className="g-empty-line">첫 메시지를 보내면 이 대화 전용 예산(scope)이 만들어집니다.</p>
+          <p className="g-empty-line">Send the first message to create this conversation's own budget (scope).</p>
         )}
         <SpendMeter
-          label="지갑 24시간 지출"
+          label="Wallet 24-hour spend"
           spent={stats?.spent_24h_usd ?? wallet?.spent_24h_usd}
           limit={stats?.daily_limit_usd ?? policy?.daily_limit_usd}
           remaining={stats?.daily_remaining_usd}
         />
         {stats && stats.monthly_limit_usd && (
-          <SpendMeter label="지갑 30일 지출" spent={stats.spent_30d_usd} limit={stats.monthly_limit_usd} remaining={stats.monthly_remaining_usd} />
+          <SpendMeter label="Wallet 30-day spend" spent={stats.spent_30d_usd} limit={stats.monthly_limit_usd} remaining={stats.monthly_remaining_usd} />
         )}
       </section>
 
       <section className="g-panel-sec" aria-labelledby="gp-decisions">
         <h3 className="g-panel-title" id="gp-decisions">
-          이 대화의 가드 결정
+          Guard decisions in this conversation
           {decisions.loading && decisions.data && <Spinner size={11} />}
         </h3>
         {!sessionId ? (
-          <p className="g-empty-line">대화를 시작하면 이 대화에서 일어난 모든 가드 판단이 여기에 쌓입니다.</p>
+          <p className="g-empty-line">Once the conversation starts, every guard decision made in it shows up here.</p>
         ) : decisions.data === null ? (
           decisions.error ? (
-            <p className="g-empty-line danger-text">결정 목록을 불러오지 못했습니다: {decisions.error}</p>
+            <p className="g-empty-line danger-text">Couldn't load decisions: {decisions.error}</p>
           ) : (
-            <Spinner size={13} label="불러오는 중…" />
+            <Spinner size={13} label="Loading…" />
           )
         ) : (
           <>
@@ -144,13 +145,13 @@ export function GuardPanel({
               showSession={false}
               decisions={sessionList}
               onOpen={onOpenDecision}
-              label="이 대화의 가드 결정"
-              emptyTitle="아직 이 대화의 결정이 없습니다"
-              emptyDescription="스킬 구매를 요청하면 서명 직전에 가드가 판단한 결과가 기록됩니다."
+              label="Guard decisions in this conversation"
+              emptyTitle="No decisions in this conversation yet"
+              emptyDescription="When you ask for a paid agent, the guard's decision right before signing is recorded here."
             />
             {sessionList.length > 0 && (
               <Link className="ext-link small" to={guardLink({ tab: "decisions", session: sessionId, from: sessionId })}>
-                결정 로그에서 전체 보기 →
+                View all in the decision log →
               </Link>
             )}
           </>
@@ -159,18 +160,18 @@ export function GuardPanel({
 
       <section className="g-panel-sec" aria-labelledby="gp-policy">
         <h3 className="g-panel-title" id="gp-policy">
-          지출 정책
+          Spend policy
         </h3>
         <PolicySummary policy={policy} />
         <div className="g-panel-actions">
           <Button size="sm" variant="secondary" icon="✎" onClick={onEditPolicy} disabled={!wallet} aria-haspopup="dialog">
-            정책 편집
+            Edit policy
           </Button>
-          <Link className="ext-link small" to="/policy">
-            말로 정하기·범위 설정 →
+          <Link className="ext-link small" to={DELEGO.policy}>
+            Natural-language policy & scope →
           </Link>
           <Link className="ext-link small" to={guardLink({ tab: "policy", from: sessionId })}>
-            규칙 카탈로그 →
+            Rule catalog →
           </Link>
         </div>
       </section>

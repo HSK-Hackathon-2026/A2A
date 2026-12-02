@@ -204,7 +204,8 @@ class Gateway:
             r["pay_to"] = loads(r["pay_to"], [])
         return [self.merchant_public(r) for r in rows]
 
-    def update_merchant(self, app_key: str, webhook_url: str | None = None, pay_to: list[str] | None = None) -> dict:
+    def update_merchant(self, app_key: str, webhook_url: str | None = None, pay_to: list[str] | None = None,
+                        merchant_name: str | None = None) -> dict:
         m = self.merchant(app_key)
         if not m:
             raise ApiError(50002, "App missing", 404)
@@ -213,7 +214,17 @@ class Gateway:
             upd["webhook_url"] = webhook_url
         if pay_to is not None:
             upd["pay_to"] = dumps([checksum(a) for a in pay_to])
-        self.db.update("merchants", "app_key", app_key, upd)
+        if merchant_name is not None and merchant_name != m["merchant_name"]:
+            # sandbox rename: the app_key, credentials and earlier flows stay; earlier Cart Mandates keep the name
+            # they were signed with
+            name = merchant_name.strip()
+            if not name:
+                raise bad("merchant_name required")
+            if self.db.one("SELECT 1 FROM merchants WHERE merchant_name = ? AND app_key != ?", (name, app_key)):
+                raise ApiError(50001, "App name exists", 409)
+            upd["merchant_name"] = name
+        if upd:
+            self.db.update("merchants", "app_key", app_key, upd)
         return self.merchant_public(self.merchant(app_key))  # type: ignore[arg-type]
 
     # ---------------------------------------------------------------- HMAC
@@ -915,7 +926,7 @@ class Gateway:
 
     def chain_info(self, *, balances: bool = False) -> dict[str, Any]:
         if not self.chain:
-            return {"mode": "simulated", "network": "hashkey-testnet", "label": "시뮬레이션 체인 (SQLite)",
+            return {"mode": "simulated", "network": "hashkey-testnet", "label": "Simulated chain (SQLite)",
                     "onchain": False}
         spec = CHAINS[self.chain.cfg.network]
         info: dict[str, Any] = {

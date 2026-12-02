@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the HSP gateway sandbox and the Agent Market (Spend Guard built in) in the background (logs in ./logs).
+# Start the HSP gateway sandbox and AgentPort · Delego (Spend Guard built in) in the background (logs in ./logs).
 # Stop with scripts/stop-all.sh
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,5 +14,5 @@ start() {
 }
 start hsp-gateway 4000 run-gateway.sh
 start agent-market 4100 run-agent-market.sh
-echo "HSP Gateway chain: $(curl -sf localhost:4000/healthz | grep -o '"chain":"[^"]*"' | cut -d'"' -f4 || echo unknown) (CHAIN_MODE=hashkey-testnet → HashKey Chain testnet 실거래)"
+echo "HSP Gateway chain: $(curl -sf localhost:4000/healthz | grep -o '"chain":"[^"]*"' | cut -d'"' -f4 || echo unknown) (CHAIN_MODE=hashkey-testnet → real transactions on HashKey Chain testnet)"
 echo "Ollama gemma4: $(curl -sf localhost:11434/api/tags | grep -o 'gemma4:26b-a4b-it-q4_K_M' | head -1 || echo 'not found (rule-based fallback)')"

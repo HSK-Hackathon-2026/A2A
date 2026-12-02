@@ -1,7 +1,7 @@
 /* ==========================================================================
-   지출 가드 (spend-policy guard built into 대화형 에이전트)
-   Guard page (/chat/guard), chat inspector "가드" tab, decision detail, policy editor.
-   Reuses the Agent Market tokens; every status color ships with a text label.
+   Spend Guard (spend-policy guard built into the Delego chat agent)
+   Guard page (/delego/guard), chat inspector "Guard" tab, decision detail, policy editor.
+   Reuses the AgentPort · Delego tokens; every status color ships with a text label.
    ========================================================================== */
 
 :root {
@@ -1053,7 +1053,7 @@ a.g-kpi:hover {
   color: var(--danger-ink);
 }
 
-/* ---------------------------------------------------------------- pipeline (요청 → 정책 → 서명 → 제출 → 온체인) */
+/* ---------------------------------------------------------------- pipeline (request → policy → sign → submit → on chain) */
 .g-pipe {
   list-style: none;
   margin: 0;
@@ -2508,7 +2508,7 @@ a.g-kpi:hover {
 }
 
 /* ---------------------------------------------------------------- responsive */
-/* chat topbar: three inspector buttons (가드 · API · 인스펙터) must leave room for the title */
+/* chat topbar: three inspector buttons (Guard · API · Inspector) must leave room for the title */
 @media (max-width: 1599px) {
   .chat-layout.with-inspector .topbar-btn-label {
     display: none;

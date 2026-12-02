@@ -74,7 +74,7 @@ function diffPolicy(base: SpendPolicy, d: Draft): Diff {
     const v = d[k].trim();
     const cur = raw[k] as string | null | undefined;
     if (!v) {
-      if (!NULLABLE_MONEY.has(k)) errors[k] = "필수 값입니다";
+      if (!NULLABLE_MONEY.has(k)) errors[k] = "Required";
       else if (cur !== null && cur !== undefined && cur !== "") {
         patch[k] = null;
         changed.add(k);
@@ -82,7 +82,7 @@ function diffPolicy(base: SpendPolicy, d: Draft): Diff {
       continue;
     }
     if (!MONEY_RE.test(v)) {
-      errors[k] = "0 이상의 금액을 숫자로 입력하세요 (소수점 6자리까지, 예: 1.50)";
+      errors[k] = "Enter an amount of 0 or more (up to 6 decimal places, e.g. 1.50)";
       continue;
     }
     if (cur === null || cur === undefined || cur === "" || Number(v) !== Number(cur)) {
@@ -93,7 +93,7 @@ function diffPolicy(base: SpendPolicy, d: Draft): Diff {
   for (const k of INT_KEYS) {
     const v = d[k].trim();
     if (!/^\d+$/.test(v) || Number(v) < INT_MIN[k]) {
-      errors[k] = `${INT_MIN[k]} 이상의 정수를 입력하세요`;
+      errors[k] = `Enter a whole number of ${INT_MIN[k]} or more`;
       continue;
     }
     if (Number(v) !== raw[k]) {
@@ -136,7 +136,7 @@ function PField({
     <>
       {label}
       {code && <code className="g-code">{code}</code>}
-      {changed && <span className="g-changed">변경됨</span>}
+      {changed && <span className="g-changed">Changed</span>}
     </>
   );
   return (
@@ -165,10 +165,10 @@ function PField({
 }
 
 function defaultSummary(p: SpendPolicy | null | undefined): string {
-  if (!p) return "건당 $1.00 · 일일 $10.00 · $0.08 초과 사람 승인 · 허용 가맹점 Agent Market";
-  const parts = [`건당 ${formatUsd(p.max_per_tx_usd)}`, `일일 ${formatUsd(p.daily_limit_usd)}`];
-  parts.push(p.require_approval_over_usd ? `${formatUsd(p.require_approval_over_usd)} 초과 사람 승인` : "사람 승인 없음");
-  if (p.allowed_merchants?.length) parts.push(`허용 가맹점 ${p.allowed_merchants.join(", ")}`);
+  if (!p) return "$1.00 per transaction · $10.00 a day · human approval over $0.08 · allowed merchants: AgentPort";
+  const parts = [`${formatUsd(p.max_per_tx_usd)} per transaction`, `${formatUsd(p.daily_limit_usd)} a day`];
+  parts.push(p.require_approval_over_usd ? `human approval over ${formatUsd(p.require_approval_over_usd)}` : "no human approval");
+  if (p.allowed_merchants?.length) parts.push(`allowed merchants: ${p.allowed_merchants.join(", ")}`);
   return parts.join(" · ");
 }
 
@@ -242,11 +242,11 @@ export function PolicyEditor({
     try {
       const updated = await api.setPolicy(patch);
       adopt(updated, { ...base, ...(patch as Partial<SpendPolicy>) });
-      toast.success(`정책을 저장했습니다 · 변경 ${changed.size}개 — 다음 서명 요청부터 적용됩니다`);
+      toast.success(`Policy saved · ${changed.size} ${changed.size === 1 ? "change" : "changes"} — applies from the next signing request`);
     } catch (err) {
       const msg = errorMessage(err);
       setServerError(msg);
-      toast.error(`정책 저장 실패: ${msg}`);
+      toast.error(`Couldn't save the policy: ${msg}`);
     } finally {
       setSaving(false);
     }
@@ -259,11 +259,11 @@ export function PolicyEditor({
       const updated = await api.resetPolicy();
       adopt(updated, defaultPolicy ?? base);
       setConfirmReset(false);
-      toast.success("데모 기본 정책으로 되돌렸습니다");
+      toast.success("Reset to the demo default policy");
     } catch (err) {
       const msg = errorMessage(err);
       setServerError(msg);
-      toast.error(`기본값 복원 실패: ${msg}`);
+      toast.error(`Couldn't restore the defaults: ${msg}`);
     } finally {
       setResetting(false);
     }
@@ -275,7 +275,7 @@ export function PolicyEditor({
     const dv = (defaultPolicy as unknown as Record<string, unknown>)[k];
     const cur = draft[k].trim();
     const same = (dv === null || dv === undefined || dv === "") ? cur === "" : cur !== "" && Number(cur) === Number(dv);
-    return same ? "" : ` · 데모 기본값 ${policyValue(defaultPolicy, k)}`;
+    return same ? "" : ` · demo default ${policyValue(defaultPolicy, k)}`;
   };
 
   const moneyField = (k: MoneyKey, title: string, code: string, hint: string) => (
@@ -286,7 +286,7 @@ export function PolicyEditor({
           id={fid(k)}
           inputMode="decimal"
           value={draft[k]}
-          placeholder={NULLABLE_MONEY.has(k) ? "비워 두면 사용 안 함" : "0.00"}
+          placeholder={NULLABLE_MONEY.has(k) ? "Leave empty to turn off" : "0.00"}
           aria-describedby={`${fid(k)}-msg`}
           aria-invalid={errors[k] ? true : undefined}
           onChange={(e) => set(k, e.target.value)}
@@ -297,7 +297,7 @@ export function PolicyEditor({
 
   const intField = (k: IntKey, title: string, code: string, unit: string, hint: string) => {
     const n = Number(draft[k]);
-    const human = unit === "초" && Number.isFinite(n) && n >= 60 ? ` (= ${formatDuration(n)})` : "";
+    const human = unit === "sec" && Number.isFinite(n) && n >= 60 ? ` (= ${formatDuration(n)})` : "";
     return (
       <PField id={fid(k)} label={title} code={code} hint={`${hint}${human}${defaultHint(k)}`} error={errors[k]} changed={changed.has(k)}>
         <div className="g-unit">
@@ -326,76 +326,76 @@ export function PolicyEditor({
 
   const merchantNames = merchants.map((m) => m.name).filter(Boolean);
   const fixed: { field: keyof SpendPolicy; label: string }[] = [
-    { field: "allowed_networks", label: "허용 네트워크" },
-    { field: "allowed_recipients", label: "허용 수신 주소" },
-    { field: "blocked_recipients", label: "차단 수신 주소" },
-    { field: "allowed_purposes", label: "허용 용도" },
-    { field: "max_signature_validity_sec", label: "서명 유효시간" },
+    { field: "allowed_networks", label: "Allowed networks" },
+    { field: "allowed_recipients", label: "Allowed recipient addresses" },
+    { field: "blocked_recipients", label: "Blocked recipient addresses" },
+    { field: "allowed_purposes", label: "Allowed purposes" },
+    { field: "max_signature_validity_sec", label: "Signature validity" },
   ];
 
   return (
-    <form className="g-policy" onSubmit={onSubmit} noValidate aria-label="지출 정책 편집">
+    <form className="g-policy" onSubmit={onSubmit} noValidate aria-label="Edit spend policy">
       {showNote && <AgentReadOnlyNote compact />}
       {external && dirty && (
-        <Alert tone="warning" title="다른 곳에서 정책이 바뀌었습니다">
-          <p>저장하면 내가 바꾼 항목만 덮어씁니다.</p>
+        <Alert tone="warning" title="The policy was changed elsewhere">
+          <p>Saving overwrites only the fields you changed.</p>
           <div>
             <Button size="sm" variant="secondary" onClick={loadServer}>
-              서버 값 불러오기
+              Load server values
             </Button>
           </div>
         </Alert>
       )}
 
       <fieldset className="g-fieldset">
-        <legend>기본</legend>
+        <legend>General</legend>
         <div className="g-fields">
-          {toggleField("enabled", "정책 활성", "POLICY_DISABLED", "활성 — 아래 규칙으로 검사", "비활성 — 모든 결제 서명 거부", "끄면 지갑의 모든 결제 서명을 거부합니다")}
+          {toggleField("enabled", "Policy enabled", "POLICY_DISABLED", "On — checks the rules below", "Off — refuses to sign any payment", "When off, the wallet refuses to sign any payment")}
         </div>
       </fieldset>
 
       <fieldset className="g-fieldset">
-        <legend>금액 한도</legend>
+        <legend>Amount limits</legend>
         <div className="g-fields">
-          {moneyField("max_per_tx_usd", "건당 한도", "PER_TX_LIMIT", "한 번에 서명할 수 있는 최대 금액")}
-          {moneyField("daily_limit_usd", "일일 한도 (24시간)", "DAILY_LIMIT", "최근 24시간 누적 + 이번 결제 기준")}
-          {moneyField("monthly_limit_usd", "월 한도 (30일)", "MONTHLY_LIMIT", "비워 두면 제한 없음")}
-          {moneyField("require_approval_over_usd", "사람 승인 기준", "APPROVAL_THRESHOLD", "이 금액을 넘으면 서명 전에 사람 승인 대기 · 비워 두면 사용 안 함")}
+          {moneyField("max_per_tx_usd", "Per-transaction limit", "PER_TX_LIMIT", "Largest amount it can sign at once")}
+          {moneyField("daily_limit_usd", "Daily limit (24 hours)", "DAILY_LIMIT", "Total of the last 24 hours plus this payment")}
+          {moneyField("monthly_limit_usd", "Monthly limit (30 days)", "MONTHLY_LIMIT", "Leave empty for no limit")}
+          {moneyField("require_approval_over_usd", "Approval threshold", "APPROVAL_THRESHOLD", "Above this amount, waits for human approval before signing · leave empty to turn off")}
         </div>
       </fieldset>
 
       <fieldset className="g-fieldset">
-        <legend>가맹점 · 토큰</legend>
+        <legend>Merchants & tokens</legend>
         <div className="g-fields">
           <PField
             id={fid("allowed_merchants")}
             wide
-            label="허용 가맹점"
+            label="Allowed merchants"
             code="RECIPIENT_NOT_ALLOWED"
-            hint="가드 디렉터리에 등록된 이 가맹점의 pay_to 주소로만 결제합니다 · 비워 두면 가맹점 제한 없음"
+            hint="Pays only to the pay_to address registered for these merchants in the guard directory · leave empty for no merchant restriction"
             changed={changed.has("allowed_merchants")}
           >
             <ChipInput
               id={fid("allowed_merchants")}
-              label="허용 가맹점"
+              label="Allowed merchants"
               describedBy={`${fid("allowed_merchants")}-msg`}
               values={draft.allowed_merchants}
               onChange={(v) => set("allowed_merchants", v)}
               suggestions={merchantNames}
-              placeholder="가맹점 이름 입력 후 Enter"
+              placeholder="Type a merchant name and press Enter"
             />
           </PField>
           <PField
             id={fid("allowed_tokens")}
             wide
-            label="허용 토큰"
+            label="Allowed tokens"
             code="TOKEN_NOT_ALLOWED"
-            hint="이 토큰으로 표시된 결제만 서명합니다"
+            hint="Signs only payments in these tokens"
             changed={changed.has("allowed_tokens")}
           >
             <ChipInput
               id={fid("allowed_tokens")}
-              label="허용 토큰"
+              label="Allowed tokens"
               describedBy={`${fid("allowed_tokens")}-msg`}
               values={draft.allowed_tokens}
               onChange={(v) => set("allowed_tokens", v)}
@@ -408,32 +408,32 @@ export function PolicyEditor({
       </fieldset>
 
       <fieldset className="g-fieldset">
-        <legend>Cart Mandate 만료 · 가맹점 서명</legend>
+        <legend>Cart Mandate expiry & merchant signature</legend>
         <div className="g-fields">
-          {intField("max_cart_ttl_sec", "최대 카트 유효기간", "CART_TTL_TOO_LONG", "초", "발행부터 만료까지가 이보다 길면 차단")}
-          {intField("min_remaining_sec", "최소 잔여 유효시간", "CART_EXPIRING", "초", "만료까지 남은 시간이 이보다 짧으면 차단")}
+          {intField("max_cart_ttl_sec", "Maximum cart validity", "CART_TTL_TOO_LONG", "sec", "Blocks carts valid for longer than this from issue to expiry")}
+          {intField("min_remaining_sec", "Minimum remaining validity", "CART_EXPIRING", "sec", "Blocks carts with less time than this left before expiry")}
           {toggleField(
             "require_merchant_signature",
-            "가맹점 서명 필수",
+            "Require merchant signature",
             "MERCHANT_SIGNATURE",
-            "ES256K JWT 검증 필수",
-            "검증 불가 시에도 허용 (정보로 기록)",
-            "Cart Mandate 의 가맹점 서명을 검증합니다",
+            "ES256K JWT must verify",
+            "Allowed even if it can't be verified (logged as info)",
+            "Verifies the merchant signature on the Cart Mandate",
           )}
         </div>
       </fieldset>
 
       <fieldset className="g-fieldset">
-        <legend>빈도 · 중복</legend>
+        <legend>Frequency & duplicates</legend>
         <div className="g-fields">
-          {intField("velocity_max_tx", "구간 내 최대 결제", "VELOCITY", "건", "아래 구간 안에서 허용하는 최대 결제 횟수")}
-          {intField("velocity_window_sec", "빈도 측정 구간", "VELOCITY", "초", "최근 이 시간 동안의 결제 횟수를 셉니다")}
-          {toggleField("block_duplicate_cart", "중복 카트 차단", "DUPLICATE_CART", "차단", "허용", "이미 서명한 Cart Mandate 의 재서명을 막습니다")}
+          {intField("velocity_max_tx", "Max payments per window", "VELOCITY", "tx", "Most payments allowed within the window below")}
+          {intField("velocity_window_sec", "Rate window", "VELOCITY", "sec", "Counts the payments made in this recent period")}
+          {toggleField("block_duplicate_cart", "Block duplicate carts", "DUPLICATE_CART", "Blocked", "Allowed", "Stops a Cart Mandate that was already signed from being signed again")}
         </div>
       </fieldset>
 
       <fieldset className="g-fieldset is-readonly">
-        <legend>고정 항목 (읽기 전용)</legend>
+        <legend>Fixed settings (read-only)</legend>
         <dl className="g-fixed">
           {fixed.map(({ field, label }) => (
             <div key={field}>
@@ -446,47 +446,51 @@ export function PolicyEditor({
 
       {dirty && (
         <details className="g-patch">
-          <summary>요청 미리보기 — PUT /api/v1/me/policy</summary>
+          <summary>Request preview — PUT /api/v1/me/policy</summary>
           <pre className="json-block">{JSON.stringify(patch, null, 2)}</pre>
         </details>
       )}
       {serverError && (
-        <Alert tone="danger" title="가드가 정책을 거부했습니다">
+        <Alert tone="danger" title="The guard rejected the policy">
           <p>{serverError}</p>
         </Alert>
       )}
 
       <div className="g-savebar">
         <span className={cx("g-savebar-status", errorCount ? "is-error" : dirty ? "is-dirty" : "")} role="status" aria-live="polite">
-          {errorCount ? `입력 오류 ${errorCount}개` : dirty ? `저장하지 않은 변경 ${changed.size}개` : "저장된 정책과 같습니다"}
+          {errorCount
+            ? `${errorCount} ${errorCount === 1 ? "input error" : "input errors"}`
+            : dirty
+              ? `${changed.size} unsaved ${changed.size === 1 ? "change" : "changes"}`
+              : "Matches the saved policy"}
         </span>
         <span className="g-spacer" />
         <Button variant="ghost" disabled={!dirty || saving} onClick={loadServer}>
-          변경 취소
+          Discard changes
         </Button>
         <Button type="submit" loading={saving} disabled={!dirty || errorCount > 0}>
-          정책 저장
+          Save policy
         </Button>
       </div>
 
       <div className="g-reset">
         {confirmReset ? (
-          <div className="g-confirm" role="group" aria-label="데모 기본값 복원 확인">
+          <div className="g-confirm" role="group" aria-label="Confirm reset to demo defaults">
             <p>
-              정책 전체를 데모 기본값으로 되돌릴까요? <span className="muted">({defaultSummary(defaultPolicy)})</span>
+              Reset the whole policy to the demo defaults? <span className="muted">({defaultSummary(defaultPolicy)})</span>
             </p>
             <div className="g-confirm-actions">
               <Button size="sm" variant="danger" loading={resetting} onClick={() => void doReset()}>
-                기본값으로 되돌리기
+                Reset to defaults
               </Button>
               <Button size="sm" variant="ghost" disabled={resetting} onClick={() => setConfirmReset(false)}>
-                취소
+                Cancel
               </Button>
             </div>
           </div>
         ) : (
           <Button size="sm" variant="secondary" icon="↺" onClick={() => setConfirmReset(true)}>
-            데모 기본값으로 되돌리기
+            Reset to demo defaults
           </Button>
         )}
       </div>
@@ -511,11 +515,11 @@ export function PolicyModal({
   onSaved: (w: Wallet) => void;
 }) {
   return (
-    <Modal open={open} onClose={onClose} className="modal-wide" title="지출 정책 편집">
+    <Modal open={open} onClose={onClose} className="modal-wide" title="Edit spend policy">
       {wallet?.policy ? (
         <PolicyEditor wallet={wallet} merchants={merchants} defaultPolicy={defaultPolicy} onSaved={onSaved} />
       ) : (
-        <p className="muted">가드 정보를 불러오는 중…</p>
+        <p className="muted">Loading guard info…</p>
       )}
     </Modal>
   );

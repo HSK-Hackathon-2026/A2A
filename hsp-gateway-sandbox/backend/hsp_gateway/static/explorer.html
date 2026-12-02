@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -33,20 +33,20 @@ a{color:var(--acc)}
 </style>
 </head>
 <body>
-<header><b>HSP Gateway</b><span class="badge">Sandbox · Merchant API v2.3.0 호환</span><span class="badge" id="head">block #-</span><span class="badge" id="chain">체인 -</span></header>
+<header><b>HSP Gateway</b><span class="badge">Sandbox · Merchant API v2.3.0 compatible</span><span class="badge" id="head">block #-</span><span class="badge" id="chain">chain -</span></header>
 <main>
   <div class="kpis" id="kpis"></div>
   <nav id="tabs"></nav>
   <div class="card" id="view"></div>
-  <p class="mut" id="note">이 페이지는 로컬 샌드박스 게이트웨이의 흐름·결제·체인·웹훅을 보여줍니다. 2초마다 갱신됩니다.</p>
+  <p class="mut" id="note">This page shows the local sandbox gateway's flows, payments, chain and webhooks. It refreshes every 2 seconds.</p>
 </main>
 <script>
-const TABS = [["payments","결제"],["flows","주문(Cart Mandate)"],["txs","체인 트랜잭션"],["blocks","블록"],["webhooks","웹훅"],["merchants","가맹점"]];
+const TABS = [["payments","Payments"],["flows","Orders (Cart Mandate)"],["txs","Chain transactions"],["blocks","Blocks"],["webhooks","Webhooks"],["merchants","Merchants"]];
 let tab = "payments";
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
 const short = (s, n=10) => s ? `<code title="${esc(s)}">${esc(String(s).slice(0,n))}…</code>` : "-";
-const t = (s) => s ? new Date(s).toLocaleTimeString() : "-";
+const t = (s) => s ? new Date(s).toLocaleTimeString("en-US") : "-";
 const txl = (h, url, n=10) => url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${short(h, n)}</a>` : short(h, n);
 $("tabs").innerHTML = TABS.map(([k,l]) => `<button data-k="${k}">${l}</button>`).join("");
 document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => { tab = b.dataset.k; refresh(); });
@@ -56,36 +56,36 @@ async function refresh(){
   const s = await j("/sandbox/stats");
   $("head").textContent = "block #" + s.head;
   const c = s.chain || {};
-  $("chain").textContent = c.onchain ? `${c.label} · 실거래 · relayer ${String(c.relayer).slice(0, 10)}…` : "시뮬레이션 체인";
-  $("chain").title = c.onchain ? `RPC ${c.rpc_url} · safe #${c.safe_head ?? "-"} · finalized #${c.finalized_head ?? "-"}${c.rpc_error ? " · RPC 오류: " + c.rpc_error : ""}` : "";
+  $("chain").textContent = c.onchain ? `${c.label} · live · relayer ${String(c.relayer).slice(0, 10)}…` : "Simulated chain";
+  $("chain").title = c.onchain ? `RPC ${c.rpc_url} · safe #${c.safe_head ?? "-"} · finalized #${c.finalized_head ?? "-"}${c.rpc_error ? " · RPC error: " + c.rpc_error : ""}` : "";
   $("note").textContent = c.onchain
-    ? `HashKey Chain 테스트넷(chain id ${c.chain_id})에서 실제로 실행한 결제·환불·정산입니다. tx 해시를 누르면 블록 탐색기가 열립니다. 블록 탭에는 이 게이트웨이의 tx가 들어간 블록만 보입니다.`
-    : "이 페이지는 로컬 샌드박스 게이트웨이의 흐름·결제·시뮬레이션 체인·웹훅을 보여줍니다. 2초마다 갱신됩니다.";
-  $("kpis").innerHTML = [["가맹점",s.merchants],["주문",s.flows],["결제",s.payments],["확정(finalized)",s.payments_finalized],["실패",s.payments_failed],["결제액(USD)","$"+s.volume_usd],["트랜잭션",s.txs],["웹훅 전달",s.webhooks_delivered]]
+    ? `Payments, refunds and settlements actually executed on HashKey Chain testnet (chain id ${c.chain_id}). Click a tx hash to open the block explorer. The Blocks tab shows only blocks that contain this gateway's txs.`
+    : "This page shows the local sandbox gateway's flows, payments, simulated chain and webhooks. It refreshes every 2 seconds.";
+  $("kpis").innerHTML = [["Merchants",s.merchants],["Orders",s.flows],["Payments",s.payments],["Finalized",s.payments_finalized],["Failed",s.payments_failed],["Volume (USD)","$"+s.volume_usd],["Transactions",s.txs],["Webhooks delivered",s.webhooks_delivered]]
     .map(([l,v]) => `<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div></div>`).join("");
   let html = "";
   if (tab === "payments") {
     const rows = await j("/sandbox/payments?limit=100");
-    html = `<table><tr><th>시간</th><th>가맹점</th><th>주문</th><th>금액</th><th>토큰</th><th>지불자</th><th>상태</th><th>tx</th><th>블록</th></tr>` +
+    html = `<table><tr><th>Time</th><th>Merchant</th><th>Order</th><th>Amount</th><th>Token</th><th>Payer</th><th>Status</th><th>tx</th><th>Block</th></tr>` +
       rows.map(p => `<tr><td>${t(p.created_at)}</td><td>${esc(p.merchant_name)}</td><td><a href="/flow/${p.flow_id}" target="_blank">${esc(p.content_id)}</a></td><td>$${esc(p.pay_amount)}</td><td>${esc(p.token)}</td><td>${short(p.payer_address)}</td><td><span class="st ${p.status}">${esc(p.status)}</span> <span class="mut">${esc(p.status_reason||"")}</span></td><td>${txl(p.tx_signature, p.tx_explorer_url)}</td><td>${p.block_number ?? "-"}</td></tr>`).join("") + `</table>`;
   } else if (tab === "flows") {
     const rows = await j("/sandbox/flows?limit=100");
-    html = `<table><tr><th>생성</th><th>가맹점</th><th>cart_mandate_id</th><th>항목</th><th>금액</th><th>유형</th><th>상태</th><th>만료</th></tr>` +
-      rows.map(f => `<tr><td>${t(f.created_at)}</td><td>${esc(f.merchant_name)}</td><td><a href="/flow/${f.flow_id}" target="_blank">${esc(f.cart_mandate_id)}</a></td><td>${esc((f.items||[]).join(", ").slice(0,40))}</td><td>$${esc(f.amount)}</td><td>${esc(f.kind)}</td><td><span class="st ${f.status}">${esc(f.status)}</span></td><td>${f.expired?'<span class="st failed">만료</span>':t(f.cart_expiry)}</td></tr>`).join("") + `</table>`;
+    html = `<table><tr><th>Created</th><th>Merchant</th><th>cart_mandate_id</th><th>Items</th><th>Amount</th><th>Type</th><th>Status</th><th>Expiry</th></tr>` +
+      rows.map(f => `<tr><td>${t(f.created_at)}</td><td>${esc(f.merchant_name)}</td><td><a href="/flow/${f.flow_id}" target="_blank">${esc(f.cart_mandate_id)}</a></td><td>${esc((f.items||[]).join(", ").slice(0,40))}</td><td>$${esc(f.amount)}</td><td>${esc(f.kind)}</td><td><span class="st ${f.status}">${esc(f.status)}</span></td><td>${f.expired?'<span class="st failed">expired</span>':t(f.cart_expiry)}</td></tr>`).join("") + `</table>`;
   } else if (tab === "txs") {
     const rows = await j("/sandbox/chain/txs?limit=100");
-    html = `<table><tr><th>시간</th><th>종류</th><th>hash</th><th>from</th><th>to</th><th>금액</th><th>상태</th><th>블록</th><th>메모</th></tr>` +
+    html = `<table><tr><th>Time</th><th>Kind</th><th>hash</th><th>from</th><th>to</th><th>Amount</th><th>Status</th><th>Block</th><th>Memo</th></tr>` +
       rows.map(x => `<tr><td>${t(x.created_at)}</td><td>${esc(x.kind)}</td><td>${txl(x.hash, x.explorer_url, 14)}</td><td>${short(x.from_addr)}</td><td>${short(x.to_addr)}</td><td>${esc(x.value)} ${esc(x.coin)}</td><td><span class="st ${x.status}">${esc(x.status)}</span> <span class="mut">${esc(x.fail_reason||"")}</span></td><td>${x.block_number ?? "-"} ${x.confirmations?`<span class="mut">(${x.confirmations} conf)</span>`:""}</td><td class="mut">${esc(x.memo||"")}</td></tr>`).join("") + `</table>`;
   } else if (tab === "blocks") {
     const rows = await j("/sandbox/chain/blocks?limit=50");
-    html = `<table><tr><th>번호</th><th>hash</th><th>시간</th><th>tx 수</th></tr>` + rows.map(b => `<tr><td>#${b.number}</td><td>${short(b.hash,18)}</td><td>${t(b.timestamp)}</td><td>${b.tx_count}</td></tr>`).join("") + `</table>`;
+    html = `<table><tr><th>Number</th><th>hash</th><th>Time</th><th>Txs</th></tr>` + rows.map(b => `<tr><td>#${b.number}</td><td>${short(b.hash,18)}</td><td>${t(b.timestamp)}</td><td>${b.tx_count}</td></tr>`).join("") + `</table>`;
   } else if (tab === "webhooks") {
     const rows = await j("/sandbox/webhooks?limit=100");
-    html = `<table><tr><th>생성</th><th>가맹점</th><th>이벤트</th><th>URL</th><th>시도</th><th>상태</th><th>HTTP</th></tr>` +
+    html = `<table><tr><th>Created</th><th>Merchant</th><th>Event</th><th>URL</th><th>Attempts</th><th>Status</th><th>HTTP</th></tr>` +
       rows.map(w => `<tr><td>${t(w.created_at)}</td><td>${esc(w.merchant_name)}</td><td>${esc(w.payload.status)} · ${esc(w.payload.cart_mandate_id)}</td><td class="mut">${esc(w.url)}</td><td>${w.attempts}</td><td><span class="st ${w.status}">${esc(w.status)}</span></td><td>${w.last_status_code ?? "-"}</td></tr>`).join("") + `</table>`;
   } else {
     const rows = await j("/sandbox/merchants");
-    html = `<table><tr><th>가맹점</th><th>app_key</th><th>수신 주소(pay_to)</th><th>웹훅</th><th>등록</th></tr>` +
+    html = `<table><tr><th>Merchant</th><th>app_key</th><th>Pay-to address (pay_to)</th><th>Webhook</th><th>Registered</th></tr>` +
       rows.map(m => `<tr><td>${esc(m.merchant_name)}</td><td><code>${esc(m.app_key)}</code></td><td>${(m.pay_to||[]).map(a=>short(a,12)).join(" ")}</td><td class="mut">${esc(m.webhook_url||"-")}</td><td>${t(m.created_at)}</td></tr>`).join("") + `</table>`;
   }
   $("view").innerHTML = html;

@@ -10,7 +10,7 @@ export function RuleCatalog({ rules, policy }: { rules: GuardRule[]; policy?: Sp
     const map = new Map<string, GuardRule[]>();
     for (const r of rules ?? []) {
       if (!r || !r.code) continue;
-      const g = labelOf(RULE_GROUP_LABEL, r.group || "기타", "기타");
+      const g = labelOf(RULE_GROUP_LABEL, r.group || "Other", "Other");
       const list = map.get(g);
       if (list) list.push(r);
       else map.set(g, [r]);
@@ -18,14 +18,14 @@ export function RuleCatalog({ rules, policy }: { rules: GuardRule[]; policy?: Sp
     return [...map.entries()];
   }, [rules]);
 
-  if (!groups.length) return <EmptyState compact icon="📜" title="규칙 목록을 불러오지 못했습니다" />;
+  if (!groups.length) return <EmptyState compact icon="📜" title="Couldn't load the rule list" />;
 
   const total = groups.reduce((n, [, list]) => n + list.length, 0);
   return (
     <div className="g-rules">
       <p className="muted small">
-        서명 직전에 <strong>{total}개 규칙</strong>을 순서대로 검사합니다. 차단 규칙을 하나라도 어기면 서명하지 않고, 승인 규칙만 걸리면 사람 승인을
-        기다립니다.
+        Right before signing, the guard checks <strong>{total} rules</strong> in order. If any blocking rule fails, nothing is signed; if only
+        approval rules are hit, it waits for human approval.
       </p>
       {groups.map(([group, list]) => (
         <section key={group} className="g-rule-group" aria-label={group}>
@@ -44,7 +44,7 @@ export function RuleCatalog({ rules, policy }: { rules: GuardRule[]; policy?: Sp
                 </div>
                 {r.description && <p className="g-rule-desc">{r.description}</p>}
                 {Array.isArray(r.policy_fields) && r.policy_fields.length > 0 && (
-                  <ul className="g-rule-fields" aria-label="사용하는 정책 값">
+                  <ul className="g-rule-fields" aria-label="Policy values used">
                     {r.policy_fields.map((f) => (
                       <li key={f}>
                         <span className="g-rule-field">{policyFieldLabel(f)}</span>

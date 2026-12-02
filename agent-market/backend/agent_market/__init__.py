@@ -1,1 +1,1 @@
-"""Agent Market — pay-per-call AI agent marketplace on HSP."""
+"""AgentPort (agent gateway: market, A2A · MCP · OpenAI bindings, settlement) and Delego (A2A AI agent) on HSP."""

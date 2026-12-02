@@ -31,8 +31,8 @@ SCOPES = ("read", "pay")
 DEFAULT_SCOPES = ["read", "pay"]
 TOKEN_TTL_DAYS = 30
 TOKEN_TTL_MAX = 365
-HUMAN_ONLY = ("이 작업은 로그인한 사람만 할 수 있습니다. API 토큰으로는 지출 정책 변경·결제 승인·지갑 동결·토큰 발급을 할 수 "
-              "없습니다.")
+HUMAN_ONLY = ("Only a signed-in person can do this. An API token cannot change the spend policy, approve payments, "
+              "freeze the wallet or issue tokens.")
 
 
 def hash_password(password: str) -> str:
@@ -94,11 +94,11 @@ class Auth:
     def create_user(self, username: str, password: str, display_name: str | None = None, role: str = "user") -> dict:
         username = username.strip().lower()
         if not (3 <= len(username) <= 32) or not username.replace("_", "").replace("-", "").isalnum():
-            raise HTTPException(400, "아이디는 3~32자의 영문/숫자/-/_ 만 사용할 수 있습니다")
+            raise HTTPException(400, "Username must be 3–32 characters and use only letters, digits, - and _")
         if len(password) < 6:
-            raise HTTPException(400, "비밀번호는 6자 이상이어야 합니다")
+            raise HTTPException(400, "Password must be at least 6 characters")
         if self.db.one("SELECT 1 FROM users WHERE username = ?", (username,)):
-            raise HTTPException(409, "이미 사용 중인 아이디입니다")
+            raise HTTPException(409, "That username is already taken")
         uid = new_id("u")
         self.db.insert("users", {"id": uid, "username": username, "display_name": display_name or username,
                                  "pw_hash": hash_password(password), "role": role, "created_at": iso_now()})
@@ -119,7 +119,7 @@ class Auth:
         """Password login → (session token, CSRF token, user)."""
         u = self.by_username(username)
         if not u or not verify_password(password, u["pw_hash"]):
-            raise HTTPException(401, "아이디 또는 비밀번호가 올바르지 않습니다")
+            raise HTTPException(401, "Incorrect username or password")
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
         self.db.insert("sessions", {"token": token, "user_id": u["id"], "created_at": iso_now(),
                                     "expires_at": iso(now() + timedelta(days=SESSION_DAYS)), "csrf": csrf})
@@ -138,11 +138,11 @@ class Auth:
         wanted = list(dict.fromkeys(scopes or DEFAULT_SCOPES))
         bad = [s for s in wanted if s not in SCOPES]
         if bad:
-            raise HTTPException(400, f"알 수 없는 권한 범위: {', '.join(bad)} (가능: {', '.join(SCOPES)})")
+            raise HTTPException(400, f"Unknown scope: {', '.join(bad)} (allowed: {', '.join(SCOPES)})")
         if "read" not in wanted:
             wanted.insert(0, "read")  # every token may at least look at what it is paying from
         if not 1 <= int(ttl_days) <= TOKEN_TTL_MAX:
-            raise HTTPException(400, f"만료 기간은 1~{TOKEN_TTL_MAX}일이어야 합니다")
+            raise HTTPException(400, f"Expiry must be 1–{TOKEN_TTL_MAX} days")
         token = "amk_" + secrets.token_urlsafe(32)
         row = {"token_hash": _token_hash(token), "user_id": uid, "label": (label or "MCP")[:40], "prefix": token[:10],
                "created_at": iso_now(), "id": new_id("tok"), "scopes": json.dumps(wanted),
@@ -165,7 +165,7 @@ class Auth:
     def revoke_api_token(self, uid: str, token_id: str) -> dict[str, Any]:
         r = self.db.one("SELECT * FROM api_tokens WHERE id = ? AND user_id = ?", (token_id, uid))
         if not r:
-            raise HTTPException(404, "토큰을 찾을 수 없습니다")
+            raise HTTPException(404, "Token not found")
         if not r.get("revoked_at"):
             self.db.execute("UPDATE api_tokens SET revoked_at = ? WHERE id = ?", (iso_now(), token_id))
         return self._token_view(self.db.one("SELECT * FROM api_tokens WHERE id = ?", (token_id,)))  # type: ignore[arg-type]
@@ -219,7 +219,7 @@ class Auth:
     def require(self, request: Request) -> dict[str, Any]:
         ctx = self.context(request)
         if not ctx:
-            raise HTTPException(401, "로그인이 필요합니다 (만료되거나 폐기된 토큰일 수 있습니다)")
+            raise HTTPException(401, "Sign-in required (the token may have expired or been revoked)")
         return ctx.user
 
     def require_scope(self, request: Request, scope: str) -> dict[str, Any]:
@@ -227,8 +227,8 @@ class Auth:
         ctx = self.context(request)
         assert ctx
         if not ctx.can(scope):
-            label = {"read": "조회(read)", "pay": "결제(pay)"}.get(scope, scope)
-            raise HTTPException(403, f"이 API 토큰에는 {label} 권한이 없습니다")
+            label = {"read": "view (read)", "pay": "payment (pay)"}.get(scope, scope)
+            raise HTTPException(403, f"This API token does not have {label} permission")
         return user
 
     def require_human(self, request: Request) -> dict[str, Any]:
@@ -240,11 +240,11 @@ class Auth:
         if ctx.via == "cookie":
             sent = request.headers.get(CSRF_HEADER, "")
             if not ctx.csrf or not sent or not hmac.compare_digest(sent, ctx.csrf):
-                raise HTTPException(403, "CSRF 토큰이 없거나 맞지 않습니다. 페이지를 새로고침한 뒤 다시 시도하세요.")
+                raise HTTPException(403, "The CSRF token is missing or does not match. Refresh the page and try again.")
         return user
 
     def require_admin(self, request: Request) -> dict[str, Any]:
         user = self.require_human(request)
         if user.get("role") != "admin":
-            raise HTTPException(403, "운영자(admin)만 할 수 있는 작업입니다")
+            raise HTTPException(403, "Only an operator (admin) can do this")
         return user

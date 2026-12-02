@@ -1,5 +1,6 @@
-// "스킬 구매 카드": one paid MCP tools/call inside the chat — MandatePay stepper, human approval,
-// guard block reasons (with the full guard decision one click away), result preview and the HSP receipt.
+// "Delegation card": one task Delego delegated to an AgentPort agent over A2A (or a paid MCP tools/call in older
+// conversations) — x402 payment stepper, human approval, guard block reasons (with the full guard decision one
+// click away), result preview, the HSP receipt and the A2A task id.
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../../api";
@@ -35,16 +36,16 @@ const ICONS: Record<string, string> = {
 };
 
 const BLOCK_TITLES: Record<string, string> = {
-  spend_policy_blocked: "서명 단계에서 차단됨 · 서명 없음",
-  blocked: "서명 단계에서 차단됨 · 서명 없음",
-  approval_rejected: "사람이 결제를 거절함 · 서명 없음",
-  approval_timeout: "승인 대기 시간 초과 · 서명 없음",
-  price_exceeded: "가격 상한 초과 · 결제하지 않음",
+  spend_policy_blocked: "Blocked at signing · not signed",
+  blocked: "Blocked at signing · not signed",
+  approval_rejected: "Payment rejected by a person · not signed",
+  approval_timeout: "Approval timed out · not signed",
+  price_exceeded: "Price cap exceeded · not paid",
 };
 
 const MODE_LABEL: Record<string, string> = {
   native: "MandatePay native",
-  x402: "x402 호환",
+  x402: "x402-compatible",
   delegated: "delegated",
 };
 
@@ -121,7 +122,7 @@ function ApprovalPanel({
     try {
       await onDecide(approvalId, approve);
       setDecided(approve ? "approve" : "reject");
-      toast.success(approve ? "승인했습니다 — 가드가 서명·정산을 진행합니다" : "거절했습니다 — 지갑 키는 서명하지 않습니다");
+      toast.success(approve ? "Approved — the guard will sign and settle" : "Rejected — the wallet key will not sign");
     } catch (e) {
       toast.error(errorMessage(e));
     } finally {
@@ -130,46 +131,46 @@ function ApprovalPanel({
   };
 
   return (
-    <div className="flow-box flow-box-approval approval-panel" role="group" aria-label="사람 승인 요청">
+    <div className="flow-box flow-box-approval approval-panel" role="group" aria-label="Human approval request">
       <div className="flow-box-head">
         <span className="flow-box-icon" aria-hidden="true">
           ✋
         </span>
         <div>
           <p className="flow-box-title">
-            사람 승인이 필요합니다 {amount && <Money value={amount} strong />}
+            Human approval needed {amount && <Money value={amount} strong />}
           </p>
-          <p className="flow-box-text">{a?.summary ?? guard?.detail ?? "지출 정책의 승인 기준을 넘는 결제입니다."}</p>
+          <p className="flow-box-text">{a?.summary ?? guard?.detail ?? "This payment is over the spend policy's approval threshold."}</p>
         </div>
       </div>
-      <div className="approval-timer" aria-label={`승인 대기 남은 시간 ${left}초`}>
+      <div className="approval-timer" aria-label={`Time left to approve: ${left} seconds`}>
         <span className="approval-timer-bar" aria-hidden="true">
           <span style={{ width: `${pct}%` }} />
         </span>
         <span className="approval-timer-text">
-          {left > 0 ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} 남음` : "대기 시간 종료 — 결과 확인 중…"}
+          {left > 0 ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left` : "Wait time over — checking the result…"}
         </span>
       </div>
       {decided ? (
         <p className="flow-box-note">
-          {decided === "approve" ? "승인됨 — 에이전트가 이어서 서명·정산을 진행합니다…" : "거절됨 — 결제 없이 종료됩니다…"}
+          {decided === "approve" ? "Approved — the agent continues with signing and settlement…" : "Rejected — ending without payment…"}
         </p>
       ) : onDecide && approvalId ? (
         <div className="flow-box-actions">
           <Button variant="success" size="sm" loading={busy === "approve"} disabled={!!busy || left === 0} onClick={() => decide(true)}>
-            승인하고 결제
+            Approve and pay
           </Button>
           <Button variant="danger" size="sm" loading={busy === "reject"} disabled={!!busy || left === 0} onClick={() => decide(false)}>
-            거절
+            Reject
           </Button>
         </div>
       ) : (
         <p className="flow-box-note">
-          <Link to={guardLink({ tab: "approvals", approval: approvalId })}>지출 가드 · 승인</Link> 에서 처리할 수 있습니다.
+          You can handle it in <Link to={guardLink({ tab: "approvals", approval: approvalId })}>Spend Guard · approvals</Link>.
         </p>
       )}
       <p className="flow-box-meta">
-        승인 요청 <Hash value={approvalId} label="승인 ID" head={8} tail={4} /> · 에이전트가 최대 {waitSec}초 기다린 뒤 계속합니다
+        Approval request <Hash value={approvalId} label="Approval ID" head={8} tail={4} /> · the agent waits up to {waitSec}s, then continues
       </p>
     </div>
   );
@@ -198,21 +199,21 @@ function BlockedPanel({
           🛡️
         </span>
         <div>
-          <p className="flow-box-title">{BLOCK_TITLES[status] ?? "결제되지 않음 · 서명 없음"}</p>
-          <p className="flow-box-text">{decision?.summary ?? guard?.detail ?? error ?? "지출 정책 가드가 결제를 허용하지 않았습니다."}</p>
+          <p className="flow-box-title">{BLOCK_TITLES[status] ?? "Not paid · not signed"}</p>
+          <p className="flow-box-text">{decision?.summary ?? guard?.detail ?? error ?? "The Spend Guard did not allow this payment."}</p>
         </div>
       </div>
       {violations.length > 0 && <ViolationList violations={violations} />}
       <p className="flow-box-meta">
         {decisionId && (
           <>
-            가드 결정 <Hash value={decisionId} label="결정 ID" head={8} tail={4} /> ·
+            Guard decision <Hash value={decisionId} label="Decision ID" head={8} tail={4} /> ·
           </>
         )}{" "}
-        지갑 서명 {decision?.signed ? "있음" : "없음"} · 온체인 결제 없음
+        Wallet signature: {decision?.signed ? "yes" : "none"} · no on-chain payment
         {decisionId && onShowDecision && (
           <button type="button" className="link-btn flow-box-link" onClick={() => onShowDecision(decisionId)} aria-haspopup="dialog">
-            왜 차단됐나요? →
+            Why was it blocked? →
           </button>
         )}
       </p>
@@ -227,40 +228,40 @@ function ReceiptBox({ receipt, flowFallback }: { receipt: MpReceipt; flowFallbac
     <div className="receipt receipt-compact">
       <div className="receipt-line">
         <span className="receipt-title">
-          <span aria-hidden="true">🧾</span> HSP 영수증
+          <span aria-hidden="true">🧾</span> HSP receipt
         </span>
         <Money value={receipt.amountUsd} strong />
         <span className="muted small">{receipt.asset ?? receipt.currency ?? "USDC"}</span>
         <HspStatusBadge status={receipt.status} />
         <span className="receipt-tx">
-          tx <Hash value={receipt.txHash} href={verify ?? undefined} label="트랜잭션" head={8} tail={6} />
+          tx <Hash value={receipt.txHash} href={verify ?? undefined} label="Transaction" head={8} tail={6} />
         </span>
         <button type="button" className="link-btn" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-          {open ? "접기" : "자세히"}
+          {open ? "Less" : "Details"}
         </button>
       </div>
       {open && (
         <dl className="kv-grid kv-compact">
-          <KV label="가맹점">{receipt.merchant ?? "—"}</KV>
-          <KV label="결제자">
-            <Hash value={receipt.payer} label="결제자 주소" />
+          <KV label="Merchant">{receipt.merchant ?? "—"}</KV>
+          <KV label="Payer">
+            <Hash value={receipt.payer} label="Payer address" />
           </KV>
-          <KV label="수신 주소">
-            <Hash value={receipt.payTo} label="수신 주소" />
+          <KV label="Recipient address">
+            <Hash value={receipt.payTo} label="Recipient address" />
           </KV>
-          <KV label="네트워크">{receipt.network ?? "—"}</KV>
+          <KV label="Network">{receipt.network ?? "—"}</KV>
           <KV label="Cart Mandate">
             <Hash value={receipt.cartMandateId} label="Cart Mandate ID" head={10} tail={4} />
           </KV>
           <KV label="HSP payment">
             <Hash value={receipt.paymentId} label="payment ID" head={10} tail={4} />
           </KV>
-          <KV label="결제 시각">{formatDateTime(receipt.paidAt)}</KV>
+          <KV label="Paid at">{formatDateTime(receipt.paidAt)}</KV>
         </dl>
       )}
       {verify && (
         <a className="ext-link" href={verify} target="_blank" rel="noopener noreferrer">
-          HSP Gateway 탐색기에서 검증 <span aria-hidden="true">↗</span>
+          Verify in the HSP Gateway explorer <span aria-hidden="true">↗</span>
         </a>
       )}
     </div>
@@ -305,20 +306,27 @@ export function SkillCard({
   const errorText = r && r.status !== "succeeded" && !blockedStatus ? (r.error ?? null) : legacy && legacy.status !== "succeeded" ? legacy.error : null;
   const priceList = item.price?.list ?? [];
   const chosen = mandate?.amount ? toMicro(String(mandate.amount)) : null;
+  const viaA2a = item.protocol === "a2a";
+  const channel = viaA2a ? "A2A message/send" : "MCP tools/call";
   const kicker = running
     ? awaitingApproval
-      ? "사람 승인 대기 · MCP tools/call"
-      : "스킬 구매 중 · MCP tools/call"
+      ? `Awaiting human approval · ${channel}`
+      : viaA2a
+        ? `Delegating to the agent · ${channel}`
+        : `Calling a paid agent · ${channel}`
     : status === "succeeded"
-      ? "구매한 스킬"
+      ? viaA2a
+        ? "A2A delegation complete"
+        : "Paid agent call"
       : status === "execution_failed" || status === "agent_failed"
-        ? "결제 후 실행 실패 · 자동 환불"
+        ? "Failed after payment · refunded automatically"
         : status === "interrupted"
-          ? "중단된 호출"
-          : "결제되지 않은 호출";
+          ? "Interrupted delegation"
+          : "Unpaid delegation";
+  const taskId = item.result?.a2a?.taskId ?? null;
 
   return (
-    <article className={cx("call-card", "skill-card", `call-${running ? "running" : status}`, focused && "is-focused")} aria-label={`${name} 스킬 구매`}>
+    <article className={cx("call-card", "skill-card", `call-${running ? "running" : status}`, focused && "is-focused")} aria-label={`${name} ${viaA2a ? "A2A delegation" : "paid agent call"}`}>
       <header className="call-card-head">
         <span className="call-icon" aria-hidden="true">
           {icon}
@@ -328,6 +336,11 @@ export function SkillCard({
           <span className="call-name">
             {agentId ? <Link to={`/agents/${encodeURIComponent(agentId)}`}>{name}</Link> : <span>{name}</span>}
             {item.tool && <code className="mono-sm muted">{item.tool}</code>}
+            {taskId && (
+              <code className="mono-sm muted" title="A2A task id (look it up with tasks/get)">
+                {taskId}
+              </code>
+            )}
           </span>
         </div>
         <div className="call-head-right">
@@ -340,12 +353,12 @@ export function SkillCard({
 
       {item.args && Object.keys(item.args).length > 0 && (
         <p className="call-input" title={JSON.stringify(item.args)}>
-          <span className="muted">입력</span> {argsPreview(item.args)}
+          <span className="muted">Input</span> {argsPreview(item.args)}
         </p>
       )}
 
       {priceList.length > 0 && (
-        <ul className="price-chips" aria-label="스킬 가격표 (수수료 포함)">
+        <ul className="price-chips" aria-label="Agent price list (fees included)">
           {priceList.map((row, i) => {
             const active = chosen !== null && toMicro(String(row.total)) === chosen;
             return (
@@ -357,7 +370,7 @@ export function SkillCard({
         </ul>
       )}
 
-      <PaymentStepper events={item.payments} running={running} finalStatus={status} compact variant="mcp" hideBoxes />
+      <PaymentStepper events={item.payments} running={running} finalStatus={status} compact variant={viaA2a ? "a2a" : "mcp"} hideBoxes />
 
       {awaitingApproval && <ApprovalPanel item={item} guard={guard} onDecide={onDecide} />}
       {!running && blockedStatus && (
@@ -383,8 +396,8 @@ export function SkillCard({
       {(r || legacy || onInspect || (decisionId && onShowDecision)) && (
         <footer className="call-card-foot">
           {r?.mode && <Badge tone="accent">{MODE_LABEL[r.mode] ?? r.mode}</Badge>}
-          {legacy && <Badge>HTTP x402 (이전 방식)</Badge>}
-          {(r?.duration_ms ?? legacy?.duration_ms) != null && <span>실행 {formatMs(r?.duration_ms ?? legacy?.duration_ms)}</span>}
+          {legacy && <Badge>HTTP x402 (legacy)</Badge>}
+          {(r?.duration_ms ?? legacy?.duration_ms) != null && <span>Ran in {formatMs(r?.duration_ms ?? legacy?.duration_ms)}</span>}
           {r?.settlement?.success !== undefined && (
             <span className="muted">x402 settlement {r.settlement.success ? "success" : "failed"}</span>
           )}
@@ -392,12 +405,12 @@ export function SkillCard({
             <span className="call-foot-actions">
               {decisionId && onShowDecision && (
                 <button type="button" className="link-btn" onClick={() => onShowDecision(decisionId)} aria-haspopup="dialog">
-                  <span aria-hidden="true">🛡</span> 가드 판단 보기
+                  <span aria-hidden="true">🛡</span> View guard decision
                 </button>
               )}
               {onInspect && !legacy && (
                 <button type="button" className="link-btn" onClick={() => onInspect(item.callId)}>
-                  프로토콜 로그 보기 →
+                  View protocol log →
                 </button>
               )}
             </span>

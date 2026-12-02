@@ -1,4 +1,4 @@
-/* ---------------------------------------------------------------- 지출 정책 (policy studio) */
+/* ---------------------------------------------------------------- Spend policy (policy studio) */
 .policy-page {
   gap: 16px;
   padding-bottom: 8px;
@@ -447,7 +447,8 @@
 }
 
 .weekday {
-  width: 38px;
+  min-width: 46px;
+  padding: 0 8px;
   height: 34px;
   border-radius: 10px;
   border: 1px solid var(--border-strong);

@@ -1,4 +1,4 @@
-"""Spend Guard engine — built into the Agent Market's conversational agent.
+"""Spend Guard engine — built into Delego.
 
 The agent (gemma4 chat, MCP-delegated clients, the OpenAI-compatible API) never holds a key. It asks the guard to
 pay an HSP flow. The guard:
@@ -259,8 +259,41 @@ class Guard:
             self.db.insert("merchants", {"name": m["merchant_name"], "public_key_pem": m["public_key_pem"],
                                          "pay_to": dumps(m.get("pay_to") or []), "app_key": m["app_key"],
                                          "source": "sandbox", "updated_at": iso_now()}, or_replace=True)
+        # a merchant renamed or removed at the gateway leaves the directory too (manual entries are kept)
+        listed = [m["merchant_name"] for m in rows]
+        marks = ",".join("?" for _ in listed) or "''"
+        self.db.execute(f"DELETE FROM merchants WHERE source = 'sandbox' AND name NOT IN ({marks})", listed)
         self._dir_synced = time.time()
         return len(rows)
+
+    def rename_merchant(self, old_names: list[str] | tuple[str, ...], new_name: str) -> dict[str, int]:
+        """A merchant changed its display name: carry every wallet's policy over (allowed merchants), relabel its
+        treasury wallets and drop the old directory entries. Idempotent; decisions keep the name they were made for."""
+        old = [n for n in old_names if n and n != new_name]
+        if not old:
+            return {"policies": 0, "wallets": 0, "directory": 0}
+        policies = 0
+        for w in self.db.query("SELECT id, policy FROM wallets"):
+            pol = loads(w["policy"]) or {}
+            allowed = pol.get("allowed_merchants") or []
+            if not any(n in old for n in allowed):
+                continue
+            merged: list[str] = []
+            for n in allowed:
+                n = new_name if n in old else n
+                if n not in merged:
+                    merged.append(n)
+            pol["allowed_merchants"] = merged
+            self.db.update("wallets", "id", w["id"], {"policy": SpendPolicy(**pol).model_dump_json(),
+                                                     "updated_at": iso_now()})
+            policies += 1
+        wallets = 0
+        for n in old:
+            wallets += self.db.execute("UPDATE wallets SET label = ?, updated_at = ? WHERE label = ?",
+                                       (f"{new_name} treasury", iso_now(), f"{n} treasury"))
+        marks = ",".join("?" for _ in old)
+        directory = self.db.execute(f"DELETE FROM merchants WHERE name IN ({marks})", old)
+        return {"policies": policies, "wallets": wallets, "directory": directory}
 
     def add_merchant(self, name: str, public_key_pem: str | None, pay_to: list[str]) -> dict[str, Any]:
         self.db.insert("merchants", {"name": name, "public_key_pem": public_key_pem,
@@ -397,11 +430,11 @@ class Guard:
                            ("payment-submitted", "payment-verified", "payment-processing") for p in flow.get("payments") or [])
         if already_paid and not flow.get("multi_pay"):
             decision.checks.append(decision.checks[0].model_copy(update={
-                "code": "FLOW_CONSUMED", "name": "결제 상태", "ok": False, "severity": "block",
-                "detail": "이 Cart Mandate 는 이미 결제되었습니다"}))
+                "code": "FLOW_CONSUMED", "name": "Payment status", "ok": False, "severity": "block",
+                "detail": "This Cart Mandate has already been paid"}))
             decision.violations.append(decision.checks[-1])
             decision.result = "deny"
-            decision.summary = "차단: 이미 결제된 Cart Mandate"
+            decision.summary = "Blocked: Cart Mandate already paid"
         return decision, intent, flow, idx
 
     def _record(self, project: str, w: dict[str, Any], decision: Decision, intent: PaymentIntent, *,
@@ -567,7 +600,8 @@ class Guard:
         d = self.decision_view(a["decision_id"])
         if not approve:
             self.db.update("decisions", "id", d["id"], {"execution_status": "rejected", "updated_at": iso_now(),
-                                                        "summary": f"사람 승인 거절: {note}" if note else "사람 승인 거절"})
+                                                        "summary": f"Human approval rejected: {note}" if note
+                                                        else "Human approval rejected"})
             return 200, self.decision_view(d["id"])
         w = self.wallet_row(d["wallet_id"])
         assert w
@@ -579,11 +613,12 @@ class Guard:
         remaining = [v for v in decision.violations if v.severity != "approval" and v.code != "DUPLICATE_CART"]
         if remaining:
             self.db.update("decisions", "id", d["id"], {"result": "deny", "execution_status": "blocked",
-                                                        "summary": "승인 후 재검사 차단: " + "; ".join(v.detail for v in remaining),
+                                                        "summary": "Blocked on re-check after approval: "
+                                                                   + "; ".join(v.detail for v in remaining),
                                                         "updated_at": iso_now()})
             return 403, self.decision_view(d["id"])
         self.db.update("decisions", "id", d["id"], {"result": "allow", "execution_status": "executing",
-                                                    "summary": f"사람 승인 후 허용 ({by})", "updated_at": iso_now()})
+                                                    "summary": f"Allowed after human approval ({by})", "updated_at": iso_now()})
         return await self._execute_payment(d["id"], w, flow, idx, "payment-included", 30)
 
     # ================================================================ transfers
@@ -626,26 +661,28 @@ class Guard:
         if purpose == "refund":
             flow_id = ref.get("flow_id")
             if not flow_id:
-                return False, "환불에는 원거래 flow_id 가 필요합니다"
+                return False, "A refund needs the original transaction's flow_id"
             try:
                 flow = await self.fetch_flow(flow_id)
             except GuardHttpError:
-                return False, f"원거래 {flow_id} 를 찾을 수 없습니다"
+                return False, f"Original transaction {flow_id} not found"
             paid = [p for p in flow.get("payments") or [] if p.get("status") in SUCCESS_STATES
                     and (p.get("to_pay_address") or "").lower() == w["address"].lower()
                     and (p.get("payer_address") or "").lower() == to.lower()]
             if not paid:
-                return False, "원거래의 지불자·수취인이 환불 요청과 일치하지 않습니다"
+                return False, "The original transaction's payer and payee do not match the refund request"
             total_paid = sum((to_decimal(p["order_amount"]) for p in paid), start=Decimal(0))
             refunded = sum((to_decimal(r["amount_usd"]) for r in self.db.query(
                 "SELECT amount_usd FROM refunds WHERE flow_id = ?", (flow_id,))), start=Decimal(0))
             if to_decimal(amount) > total_paid - refunded:
-                return False, f"환불 가능액 초과: 결제 ${fmt_amount(total_paid)}, 기환불 ${fmt_amount(refunded)}"
-            return True, f"원거래 {paid[0].get('content_id')} 결제 ${fmt_amount(total_paid)} 확인 → 지불자에게 환불"
+                return False, (f"Exceeds the refundable amount: paid ${fmt_amount(total_paid)}, "
+                               f"already refunded ${fmt_amount(refunded)}")
+            return True, (f"Verified original transaction {paid[0].get('content_id')} (paid ${fmt_amount(total_paid)}) "
+                          "→ refund to the payer")
         if purpose in ("settlement", "payout"):
             batch = ref.get("batch_id") or ref.get("id")
-            return bool(batch), f"정산 배치 {batch}" if batch else "정산 배치 id 가 필요합니다"
-        return False, "허용되지 않은 이체 용도"
+            return bool(batch), f"Settlement batch {batch}" if batch else "A settlement batch id is required"
+        return False, "Transfer purpose not allowed"
 
     async def _execute_transfer_decision(self, did: str, w: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         d = self.decision_view(did)

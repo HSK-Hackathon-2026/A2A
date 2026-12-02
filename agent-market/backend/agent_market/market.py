@@ -1,4 +1,4 @@
-"""Agent Market core: registry, price lists, x402/HSP paid invocation, execution, refunds, settlement."""
+"""AgentPort core: registry, price lists, x402/HSP paid invocation, execution, refunds, settlement."""
 from __future__ import annotations
 
 import asyncio
@@ -29,7 +29,12 @@ from .sandbox_runner import check_code, run_python_agent
 
 log = logging.getLogger("agent_market")
 
-MERCHANT_KEY = "market"
+MERCHANT_KEY = "market"                    # internal id: treasury wallet, webhook path (never changes)
+# HSP merchant (display) name on Cart Mandates, receipts and spend policies. Live mode can follow the name onboarded at
+# HashKey with HSP_MERCHANT_NAME. Earlier names are migrated: the gateway record is renamed, policies carried over.
+MERCHANT_NAME = "AgentPort"
+LEGACY_MERCHANT_NAMES = ("Agent Market",)
+MERCHANT_PREFIX = "AP"                     # Cart Mandate / payment request ids: AP-…, payment ids: ap_…
 MAX_INPUT_BYTES = 64_000
 DEFAULT_FEE_RATE = "0.10"
 
@@ -70,7 +75,7 @@ class Market:
         if p:
             return p
         if not payout_address:
-            w = await self.rt.agent_wallet(f"provider:{pid}", f"{name} 정산 지갑", kind="treasury")
+            w = await self.rt.agent_wallet(f"provider:{pid}", f"{name} payout wallet", kind="treasury")
             payout_address = w["address"]
         self.db.insert("providers", {"id": pid, "name": name, "owner_user_id": owner_user_id,
                                      "payout_address": payout_address, "description": description,
@@ -113,7 +118,7 @@ class Market:
     def agent(self, agent_id: str) -> dict[str, Any]:
         a = self.agent_row(agent_id)
         if not a:
-            raise HTTPException(404, f"에이전트 '{agent_id}' 를 찾을 수 없습니다")
+            raise HTTPException(404, f"Agent '{agent_id}' not found")
         return a
 
     def view(self, a: dict[str, Any], detail: bool = False) -> dict[str, Any]:
@@ -163,16 +168,16 @@ class Market:
 
     def validate_input(self, a: dict[str, Any], input_: Any) -> dict[str, Any]:
         if not isinstance(input_, dict):
-            raise HTTPException(422, "input 은 JSON 객체여야 합니다")
+            raise HTTPException(422, "input must be a JSON object")
         if len(dumps(input_).encode()) > MAX_INPUT_BYTES:
-            raise HTTPException(413, "input 이 너무 큽니다 (최대 64KB)")
+            raise HTTPException(413, "input is too large (max 64 KB)")
         schema = loads(a["input_schema"], {}) or {}
         missing = [k for k in schema.get("required", []) if input_.get(k) in (None, "")]
         if missing:
-            raise HTTPException(422, f"필수 입력 누락: {', '.join(missing)}")
+            raise HTTPException(422, f"Missing required input: {', '.join(missing)}")
         for k, spec in (schema.get("properties") or {}).items():
             if k in input_ and spec.get("enum") and input_[k] not in spec["enum"]:
-                raise HTTPException(422, f"{k} 는 {spec['enum']} 중 하나여야 합니다")
+                raise HTTPException(422, f"{k} must be one of {spec['enum']}")
         return input_
 
     def quote(self, a: dict[str, Any], input_: dict[str, Any]) -> dict[str, Any]:
@@ -186,16 +191,16 @@ class Market:
         kind = body.get("kind")
         name = (body.get("name") or "").strip()
         if kind not in ("python", "http"):
-            raise HTTPException(400, "kind 는 python 또는 http 입니다")
+            raise HTTPException(400, "kind must be python or http")
         if not (2 <= len(name) <= 60):
-            raise HTTPException(400, "이름은 2~60자입니다")
+            raise HTTPException(400, "Name must be 2–60 characters")
         try:
             price = pricing.validate_pricing(body.get("pricing") or {})
         except (pricing.PricingError, ValueError) as e:
-            raise HTTPException(400, f"가격표 오류: {e}") from e
+            raise HTTPException(400, f"Invalid price list: {e}") from e
         sample = body.get("sample_input") or {}
         if not isinstance(sample, dict):
-            raise HTTPException(400, "sample_input 은 JSON 객체여야 합니다")
+            raise HTTPException(400, "sample_input must be a JSON object")
         aid = slugify(body.get("id") or name)
         if not re.search(r"[a-z]", aid):
             aid = "agent-" + hashlib.sha256(name.encode()).hexdigest()[:6]
@@ -209,10 +214,10 @@ class Market:
             code = body.get("code") or ""
             issues = check_code(code)
             if issues:
-                raise HTTPException(400, {"message": "코드 정책 위반", "issues": issues})
+                raise HTTPException(400, {"message": "Code policy violation", "issues": issues})
             test = await run_python_agent(code, sample)
             if not test.get("ok"):
-                raise HTTPException(400, {"message": "샘플 입력 테스트 실행 실패", "test": test})
+                raise HTTPException(400, {"message": "Test run with the sample input failed", "test": test})
         else:
             try:
                 endpoint = validate_endpoint(body.get("endpoint") or "", self.public_url)
@@ -222,7 +227,7 @@ class Market:
                                             own_origin=self.public_url)
                 test = {"ok": True, "result": out, "duration_ms": int((time.time() - t0) * 1000)}
             except HttpAgentError as e:
-                raise HTTPException(400, {"message": "엔드포인트 헬스체크 실패", "error": str(e)}) from e
+                raise HTTPException(400, {"message": "Endpoint health check failed", "error": str(e)}) from e
         prov_name = (body.get("provider_name") or user.get("display_name") or user["username"]).strip()
         pid = "u-" + user["id"].split("_", 1)[-1][-10:]
         payout = body.get("payout_address") or user.get("wallet_address")
@@ -232,11 +237,11 @@ class Market:
         await self.ensure_provider(pid, prov_name if not self.db.one("SELECT 1 FROM providers WHERE name = ? AND id != ?",
                                                                       (prov_name, pid)) else f"{prov_name} ({user['username']})",
                                    owner_user_id=user["id"], payout_address=body.get("payout_address") or user.get("wallet_address"),
-                                   description=f"{user['username']} 이(가) 운영하는 공급자")
+                                   description=f"Provider run by {user['username']}")
         schema = body.get("input_schema") or {"type": "object", "properties": {k: {"type": "string"} for k in sample}}
         self.db.insert("agents", {
             "id": aid, "name": name, "provider_id": pid, "owner_user_id": user["id"], "kind": kind,
-            "category": body.get("category") or "기타", "tags": dumps(body.get("tags") or []),
+            "category": body.get("category") or "Other", "tags": dumps(body.get("tags") or []),
             "summary": (body.get("summary") or body.get("description") or "")[:140], "description": body.get("description") or "",
             "pricing": dumps(price), "fee_rate": DEFAULT_FEE_RATE, "input_schema": dumps(schema),
             "sample_input": dumps(sample), "endpoint": endpoint, "endpoint_secret": secret, "code": code,
@@ -257,7 +262,7 @@ class Market:
                      client: str = "api") -> tuple[int, dict[str, Any], dict[str, str]]:
         a = self.agent(agent_id)
         if a["status"] != "active":
-            raise HTTPException(409, "비활성화된 에이전트입니다")
+            raise HTTPException(409, "This agent is disabled")
         input_ = self.validate_input(a, input_)
         resource = f"/api/v1/agents/{agent_id}/invoke"
         fp = request_fingerprint(agent_id, input_)
@@ -265,10 +270,10 @@ class Market:
         if payment_id:
             inv = self.db.one("SELECT * FROM invocations WHERE payment_id = ?", (payment_id,))
             if not inv or inv["agent_id"] != agent_id:
-                return 402, {"error": "unknown_payment", "message": "알 수 없는 결제 ID 입니다"}, {}
+                return 402, {"error": "unknown_payment", "message": "Unknown payment ID"}, {}
             order, reason = await pw.verify(payment_id, request_hash=fp, resource=resource)
             if reason == "payment_request_mismatch":
-                return 409, {"error": "input_mismatch", "message": "결제 시 고정된 입력과 다른 입력입니다",
+                return 409, {"error": "input_mismatch", "message": "The input differs from the input fixed at payment",
                              "invocation_id": inv["id"]}, {}
             if reason != "paid":
                 body = {"error": reason, "invocation_id": inv["id"],
@@ -291,8 +296,8 @@ class Market:
         inv_id = new_id("inv")
         fee_pct = fmt_amount(to_decimal(a["fee_rate"]) * 100, 0, 2)
         order = await pw.create(resource=resource, sku=agent_id, request_hash=fp,
-                                items=[{"label": f"{a['name']} 1회 호출 — {q['detail']}", "amount": q["base"]}],
-                                fees=[{"label": f"플랫폼 수수료 {fee_pct}%", "amount": q["fee"]}],
+                                items=[{"label": f"{a['name']} — 1 call ({q['detail']})", "amount": q["base"]}],
+                                fees=[{"label": f"Platform fee {fee_pct}%", "amount": q["fee"]}],
                                 description=f"{a['name']} pay-per-call", meta={"invocation_id": inv_id, "agent_id": agent_id},
                                 ttl=1800)
         self.db.insert("invocations", {
@@ -323,7 +328,7 @@ class Market:
             return await self._fail(a, inv_id, order, str(e), int((time.time() - t0) * 1000))
         except Exception as e:  # noqa: BLE001
             log.exception("agent %s crashed", a["id"])
-            return await self._fail(a, inv_id, order, f"내부 오류: {e}", int((time.time() - t0) * 1000))
+            return await self._fail(a, inv_id, order, f"Internal error: {e}", int((time.time() - t0) * 1000))
         ms = int((time.time() - t0) * 1000)
         receipt = pw.receipt(order)
         q = inv["quote"] or {}
@@ -347,14 +352,14 @@ class Market:
         if a["kind"] == "builtin":
             handler = self.handlers.get(a["id"])
             if not handler:
-                raise AgentRunError("핸들러가 없습니다")
+                raise AgentRunError("No handler for this agent")
             ctx = AgentContext(llm=self.llm, media_dir=self.media_dir, public_url=self.public_url,
                                invocation_id=inv_id, offline_search=offline_mode())
             return await handler(input_, ctx)
         if a["kind"] == "python":
             r = await run_python_agent(a["code"], input_)
             if not r.get("ok"):
-                raise AgentRunError(r.get("error") or "실행 실패")
+                raise AgentRunError(r.get("error") or "Execution failed")
             return r["result"]
         if a["kind"] == "http":
             return await call_http_agent(a["endpoint"], a["endpoint_secret"], agent_id=a["id"], invocation_id=inv_id,
@@ -371,7 +376,7 @@ class Market:
         refund: dict[str, Any]
         status = "refunded"
         try:
-            r = await self.rt.refund(MERCHANT_KEY, order, memo=f"에이전트 실패 자동 환불 {inv_id}")
+            r = await self.rt.refund(MERCHANT_KEY, order, memo=f"Automatic refund, agent failed {inv_id}")
             refund = {"status": r.get("execution_status"), "tx_hash": r.get("tx_hash"), "amount": order["amount"],
                       "decision_id": r.get("decision_id")}
         except (GuardError, ValueError) as e:
@@ -446,7 +451,7 @@ class Market:
                 continue
             if order["status"] == "paid" and not order.get("consumed"):
                 try:
-                    r = await self.rt.refund(MERCHANT_KEY, order, memo=f"결과 미수령 자동 환불 {inv['id']}")
+                    r = await self.rt.refund(MERCHANT_KEY, order, memo=f"Automatic refund, result not collected {inv['id']}")
                     refund = {"status": r.get("execution_status"), "tx_hash": r.get("tx_hash"), "amount": order["amount"],
                               "decision_id": r.get("decision_id"), "reason": "unredeemed"}
                     status = "refunded"
@@ -455,7 +460,7 @@ class Market:
                     status = "refund_failed"
                 pw.consume(order["id"])
                 self.db.update("invocations", "id", inv["id"], {
-                    "status": status, "refund": dumps(refund), "error": "결제 후 결과를 받아가지 않아 자동 환불",
+                    "status": status, "refund": dumps(refund), "error": "Refunded automatically: the result was not collected after payment",
                     "receipt": dumps(pw.receipt(order)), "completed_at": iso_now()})
                 out.append({"invocation_id": inv["id"], "refund": refund})
             elif order["status"] == "failed" or (
@@ -510,7 +515,7 @@ class Market:
             try:
                 d = await self.rt.guard.transfer(treasury["id"], prov["payout_address"], fmt_amount(amount),
                                                  purpose="settlement", reference={"batch_id": sid},
-                                                 memo=f"정산 {prov['name']}")
+                                                 memo=f"Settlement to {prov['name']}")
                 seen = await self._transfer_outcome(d)
                 rec.update({"status": {True: "executed", False: "failed", None: "unconfirmed"}[seen]
                             if d.get("execution_status") == "executed" else d.get("execution_status"),

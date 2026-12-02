@@ -1,4 +1,4 @@
-"""Agent Market MCP server — MandatePay (``org.hsp2026/mandatepay``) over Streamable HTTP at ``/mcp``.
+"""AgentPort MCP server — MandatePay (``org.hsp2026/mandatepay``) over Streamable HTTP at ``/mcp``.
 
 Every market skill is an MCP tool ``skill_<id>`` whose ``_meta["org.hsp2026/mandatepay/pricing"]`` publishes
 the price list. Calls are paid per call through the MandatePay extension:
@@ -10,7 +10,7 @@ the price list. Calls are paid per call through the MandatePay extension:
   payment from the user's custodied wallet — the spend-policy guard still decides before any signature.
 
 Run modes
-  mounted   ``/mcp`` inside the Agent Market app (``create_app``)                     (streamable HTTP)
+  mounted   ``/mcp`` inside the AgentPort app (``create_app``)                     (streamable HTTP)
   stdio     ``python -m agent_market.mcp_server``  → proxies to ``$AGENT_MARKET_URL/mcp`` with
             ``$AGENT_MARKET_TOKEN`` (for Claude Desktop, which launches stdio servers)
 """
@@ -27,7 +27,7 @@ from mcp.server.mcpserver import Context, MCPServer
 
 from .mcp_bridge import SKILL_PREFIX, MarketBackend, tool_name
 
-INSTRUCTIONS = """Agent Market: pay-per-call AI skills (search, translation, image generation, summarisation, uploaded agents)
+INSTRUCTIONS = """AgentPort (The Gateway to Agent Economy): pay-per-call AI agents (search, translation, image generation, summarisation, uploaded agents)
 settled on HSP (HashKey Settlement Platform) with the MandatePay extension (org.hsp2026/mandatepay).
 - skill_* tools are PAID per call; the price list is in each tool's _meta and description. Use market_quote for an exact quote.
 - Each paid call: Cart Mandate (payment-required) → spend-policy guard check → EIP-712 wallet signature → HSP Gateway on-chain
@@ -47,8 +47,8 @@ def _set_schema(server: MCPServer, name: str, schema: dict[str, Any]) -> None:
 
 def build_server(backend: MarketBackend) -> MCPServer:
     settings = {**default_settings(gateway=backend.gateway_public, network="hashkey-testnet", assets=["USDC", "USDT"]),
-                "merchant": "Agent Market", "spec": f"{backend.public_url}/standards/mandatepay"}
-    server = MCPServer(name="agent-market", title="Agent Market (MandatePay · HSP pay-per-call)", version="2.0.0",
+                "merchant": backend.merchant_name, "spec": f"{backend.public_url}/standards/mandatepay"}
+    server = MCPServer(name="agent-market", title="AgentPort (MandatePay · HSP pay-per-call)", version="2.0.0",
                        instructions=INSTRUCTIONS, website_url=backend.public_url,
                        extensions=[MandatePayServer(backend, settings=settings, principal=backend.principal)],
                        middleware=[ToolListFilter(backend)])
@@ -56,7 +56,7 @@ def build_server(backend: MarketBackend) -> MCPServer:
     async def principal(ctx: Context, scope: str = "pay") -> dict[str, Any] | None:
         return await backend.principal_from_headers({k.lower(): v for k, v in (ctx.headers or {}).items()}, scope)
 
-    @server.tool(description="Search Agent Market skills. Returns tool names, summaries and price lists (USD, incl. 10% fee).")
+    @server.tool(description="Search AgentPort agents (skills). Returns tool names, summaries and price lists (USD, incl. 10% fee).")
     async def market_search(query: str = "", category: str | None = None) -> str:
         rows = backend.market.list_agents(query or None, category)
         return json.dumps([{"tool": tool_name(a["id"]), "agent_id": a["id"], "name": a["name"], "category": a["category"],
@@ -99,7 +99,7 @@ def build_server(backend: MarketBackend) -> MCPServer:
     async def wallet_status(ctx: Context) -> str:
         user = await principal(ctx, "read")
         if not user or not backend.rt.guard:
-            return json.dumps({"error": "unauthorized", "message": "Authorization: Bearer <market token> 가 필요합니다"})
+            return json.dumps({"error": "unauthorized", "message": "Authorization: Bearer <market token> is required"})
         w = await backend.rt.guard.get_wallet(user["wallet_id"])
         return json.dumps({"address": w["address"], "balances": w.get("balances"), "spent_24h_usd": w.get("spent_24h_usd"),
                            "frozen": w.get("frozen"), "policy": {k: (w.get("policy") or {}).get(k) for k in (
@@ -126,7 +126,7 @@ def build_server(backend: MarketBackend) -> MCPServer:
         rows = await backend.rt.guard._req("GET", "/v1/approvals",  # noqa: SLF001
                                            params={"status": "pending", "wallet_id": user["wallet_id"]})
         return json.dumps([{"approval_id": a["id"], "amount": a["decision"]["amount_usd"], "summary": a["decision"]["summary"],
-                            "approve_url": f"{backend.public_url}/chat/guard?approval={a['id']}"}
+                            "approve_url": f"{backend.public_url}/delego/guard?approval={a['id']}"}
                            for a in rows if a["wallet_id"] == user["wallet_id"]], ensure_ascii=False, indent=1)
 
     @server.tool(description="(delegated) Install (link) a skill into this MCP toolset as a `skill_<id>` tool, "
@@ -134,26 +134,27 @@ def build_server(backend: MarketBackend) -> MCPServer:
     async def market_install(agent_id: str, ctx: Context, max_price_usd: str | None = None) -> str:
         user = await principal(ctx)
         if not user:
-            return "결제(pay) 권한이 있는 마켓 토큰이 필요합니다 (Authorization: Bearer <토큰>)"
+            return "A market token with payment (pay) permission is required (Authorization: Bearer <token>)"
         a = backend.market.agent_row(agent_id)
         if not a:
-            return f"스킬 '{agent_id}' 을(를) 찾을 수 없습니다"
+            return f"Agent '{agent_id}' not found"
         from hspkit.util import iso_now
 
         backend.db.insert("installs", {"user_id": user["id"], "agent_id": agent_id, "max_price_usd": max_price_usd,
                                        "created_at": iso_now()}, or_replace=True)
         await ctx.notify_tools_changed()
         v = backend.market.view(a)
-        return f"설치 완료: {a['name']} → 도구 `{tool_name(agent_id)}` (가격 {v['price_summary']}, 상한 {max_price_usd or '없음'})"
+        cap = f"price cap ${max_price_usd}" if max_price_usd else "no price cap"
+        return f"Installed: {a['name']} → tool `{tool_name(agent_id)}` (price {v['price_summary']}, {cap})"
 
     @server.tool(description="(delegated) Uninstall a skill tool from this MCP toolset.")
     async def market_uninstall(agent_id: str, ctx: Context) -> str:
         user = await principal(ctx)
         if not user:
-            return "결제(pay) 권한이 있는 마켓 토큰이 필요합니다 (Authorization: Bearer <토큰>)"
+            return "A market token with payment (pay) permission is required (Authorization: Bearer <token>)"
         backend.db.execute("DELETE FROM installs WHERE user_id = ? AND agent_id = ?", (user["id"], agent_id))
         await ctx.notify_tools_changed()
-        return f"제거 완료: {agent_id}"
+        return f"Uninstalled: {agent_id}"
 
     async def market_call(agent_id: str, input: dict[str, Any], max_price_usd: str | None = None) -> str:
         return "handled by the MandatePay extension"
@@ -162,7 +163,8 @@ def build_server(backend: MarketBackend) -> MCPServer:
                     description="Buy and call any skill once by agent_id (pay-per-call via HSP; price depends on the skill "
                                 "— see market_search / market_quote). max_price_usd caps the price incl. fees.",
                     meta={mp.META_PRICING: {"version": mp.VERSION, "model": "dynamic", "quoteTool": "market_quote",
-                                            "merchant": "Agent Market", "currency": "USD"}}, structured_output=False)
+                                            "merchant": backend.merchant_name, "currency": "USD"}},
+                    structured_output=False)
     sync_skills(server, backend)
     return server
 
@@ -183,7 +185,7 @@ def sync_skills(server: MCPServer, backend: MarketBackend) -> int:
         name = tool_name(v["id"])
         wanted.add(name)
         schema = loads_schema(a)
-        description = (f"[유료 · {v['price_summary']} · 공급자 {v['provider']['name']}] {v['summary']} "
+        description = (f"[Paid · {v['price_summary']} · provider {v['provider']['name']}] {v['summary']} "
                        "Paid per call via MandatePay/HSP; the spend-policy guard may block over-limit calls.")
         meta = {mp.META_PRICING: backend.pricing(v), mp.IDENTIFIER + "/skill": {
             "agentId": v["id"], "category": v["category"], "provider": v["provider"]["name"], "icon": v.get("icon")}}
@@ -294,7 +296,7 @@ def main() -> None:
     async def upstream() -> Client:
         return state["client"]
 
-    proxy = ProxyServer(upstream, name="agent-market", title="Agent Market (MandatePay proxy)", version="2.0.0",
+    proxy = ProxyServer(upstream, name="agent-market", title="AgentPort (MandatePay proxy)", version="2.0.0",
                         instructions=INSTRUCTIONS, lifespan=lifespan)
     anyio.run(proxy.run_stdio_async)
 

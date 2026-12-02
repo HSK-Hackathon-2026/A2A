@@ -1,0 +1,238 @@
+/* ==========================================================================
+   AgentPort — the airport mark, the A2A payment strip and the terminal illustration on the home page
+   ========================================================================== */
+
+/* Hovering the brand moves each agent on to the next gate; every head counter-rotates so faces stay upright. */
+.ap-mark .ap-mark-gates {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  transition: transform 0.7s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.ap-mark .ap-mark-head {
+  transform-box: fill-box;
+  transform-origin: 50% 62%;
+  transition: transform 0.7s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.brand:hover .ap-mark .ap-mark-gates,
+.svc-toggle-opt:hover .ap-mark .ap-mark-gates,
+.dg-side-promo:hover .ap-mark .ap-mark-gates {
+  transform: rotate(120deg);
+}
+
+.brand:hover .ap-mark .ap-mark-head,
+.svc-toggle-opt:hover .ap-mark .ap-mark-head,
+.dg-side-promo:hover .ap-mark .ap-mark-head {
+  transform: rotate(-120deg);
+}
+
+/* ---------------------------------------------------------------- hero layout */
+.hero-flow {
+  position: relative;
+  z-index: 2; /* the arriving plane slides out from under the payment strip */
+  margin-bottom: 34px;
+}
+
+.home .hero-inner {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+}
+
+@media (max-width: 860px) {
+  .home .hero-inner {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .hero-flow {
+    margin-bottom: 26px;
+  }
+}
+
+/* ---------------------------------------------------------------- A2A payment strip (top of the hero) */
+.pfs {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  grid-template-areas:
+    "head head"
+    "rail log";
+  align-items: center;
+  gap: 12px 22px;
+  padding: 16px 20px;
+  border-radius: var(--radius-xl);
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  box-shadow: var(--shadow);
+}
+
+.pfs-head {
+  grid-area: head;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  font-size: 14px;
+}
+
+.pfs-head .badge {
+  margin-left: auto;
+}
+
+.pfs-sub {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.pfs-live {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 4px rgba(18, 160, 92, 0.15);
+  animation: node-pulse 1.6s ease-out infinite;
+}
+
+.pfs-rail {
+  grid-area: rail;
+  min-width: 0;
+}
+
+.pfs-log {
+  grid-area: log;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 40px;
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--code-bg);
+  color: var(--code-text);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.pfs-line {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pfs-check {
+  flex-shrink: 0;
+  color: #c4b5fd;
+}
+
+.pfs-check.is-done {
+  color: #4ade80;
+}
+
+@media (max-width: 860px) {
+  .pfs {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "head"
+      "rail"
+      "log";
+  }
+}
+
+/* ---------------------------------------------------------------- the terminal from above, drawn into the hero */
+/* No frame: the drawing sits on the hero's own background. Deep indigo ink instead of pure black keeps it in the
+   brand's palette; the terminal is the logo itself (indigo roof, gold settlement coin). The route is not drawn. */
+.apx {
+  margin: 0;
+}
+
+.apx-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 520px;
+  overflow: visible; /* the arriving plane comes down from above the picture */
+}
+
+/* agents: robot heads in deep indigo with white eyes; they blink now and then, and the arriving one smiles (^ ^)
+   once its call is settled */
+.apx-head,
+.apx-bridge {
+  fill: #1d1a4d;
+}
+
+.apx-antenna {
+  fill: none;
+  stroke: #1d1a4d;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+}
+
+.apx-eyes rect {
+  fill: #fff;
+}
+
+.apx-eyes {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: apx-blink 4.2s ease-in-out infinite;
+}
+
+.apx-eyes-happy {
+  display: none;
+  fill: none;
+  stroke: #fff;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+}
+
+.apx-agent-live {
+  filter: drop-shadow(0 8px 10px rgba(29, 26, 77, 0.28));
+}
+
+.apx-agent-live[data-happy="1"] .apx-eyes {
+  display: none;
+}
+
+.apx-agent-live[data-happy="1"] .apx-eyes-happy {
+  display: inline;
+}
+
+@keyframes apx-blink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+
+  96% {
+    transform: scaleY(0.12);
+  }
+}
+
+.apx-terminal-edge {
+  fill: #fff;
+  filter: drop-shadow(0 12px 26px rgba(79, 70, 229, 0.3));
+}
+
+.apx-roof {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.4);
+  stroke-width: 1.4;
+  stroke-dasharray: 2 5;
+}
+
+.apx-coin {
+  fill: #ffd166;
+  stroke: #fff;
+  stroke-width: 3;
+}
+
+.apx-pulse {
+  fill: none;
+  stroke: #f4b740;
+  stroke-width: 2.5;
+}

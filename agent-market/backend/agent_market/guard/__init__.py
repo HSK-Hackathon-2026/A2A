@@ -1,10 +1,10 @@
-"""Spend Guard built into the Agent Market's conversational agent (대화형 에이전트).
+"""Spend Guard built into Delego (it custodies the account wallet for every channel).
 
 Keys are custodied here, every payment is checked against the wallet's spend policy *before* the EIP-712 signature,
 over-threshold payments wait for a human, and every decision is kept as an audit log. The agent can read the guard's
 state but cannot change policy or approve its own payments — only the human in the UI can.
 
-``EmbeddedGuard`` runs the engine inside the Agent Market process: the market's own endpoints call ``Guard``
+``EmbeddedGuard`` runs the engine inside the AgentPort · Delego process: the market's own endpoints call ``Guard``
 directly, and payment code that speaks the guard protocol (``hspkit.guard_client.GuardClient``) reaches the same
 engine through an in-process ASGI transport (no port, no network hop).
 """

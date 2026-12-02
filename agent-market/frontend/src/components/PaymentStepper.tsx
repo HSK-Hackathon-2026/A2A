@@ -1,5 +1,5 @@
 // Visualises the x402 / HSP payment flow of one paid call:
-// ① Cart Mandate(402) → ② 지출 정책 검사 → ③ 지갑 서명(EIP-712) → ④ HSP Gateway 온체인 → ⑤ 결과 수신
+// ① Cart Mandate (402) → ② spend policy check → ③ wallet signature (EIP-712) → ④ HSP Gateway on chain → ⑤ result received
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../api";
@@ -21,23 +21,32 @@ export interface StepDef {
 }
 
 export const PAYMENT_STEPS: StepDef[] = [
-  { key: "mandate", label: "Cart Mandate (402)", short: "402", desc: "가맹점이 HTTP 402 와 함께 서명된 Cart Mandate 를 발행합니다" },
-  { key: "guard", label: "지출 정책 검사", short: "정책", desc: "지출 가드가 한도·수신자·만료·가맹점 서명을 검사합니다" },
-  { key: "sign", label: "지갑 서명 (EIP‑712)", short: "서명", desc: "보관 키로 Payment Mandate 에 EIP-712 서명합니다" },
-  { key: "hsp", label: "HSP Gateway 온체인", short: "온체인", desc: "Gateway 가 서명을 검증하고 온체인에서 실행합니다" },
-  { key: "result", label: "결과 수신", short: "결과", desc: "X-HSP-Payment 헤더로 재요청해 결과와 영수증을 받습니다" },
+  { key: "mandate", label: "Cart Mandate (402)", short: "402", desc: "The merchant returns HTTP 402 with a signed Cart Mandate" },
+  { key: "guard", label: "Spend policy check", short: "Policy", desc: "Spend Guard checks limits, recipient, expiry and the merchant signature" },
+  { key: "sign", label: "Wallet signature (EIP‑712)", short: "Sign", desc: "The custodial key signs the Payment Mandate (EIP-712)" },
+  { key: "hsp", label: "HSP Gateway on chain", short: "On chain", desc: "The Gateway verifies the signature and executes on chain" },
+  { key: "result", label: "Result received", short: "Result", desc: "Retries with the X-HSP-Payment header to get the result and receipt" },
 ];
 
 /** Same five steps as seen by an MCP client using the MandatePay extension (tools/call → payment-required → retry). */
 export const MCP_PAYMENT_STEPS: StepDef[] = [
-  { key: "mandate", label: "payment-required", short: "402", desc: "tools/call 에 서버가 x402 PaymentRequired + HSP Cart Mandate 로 응답합니다" },
-  { key: "guard", label: "지출 정책 가드", short: "가드", desc: "가드가 한도·세션 예산·수신자·만료를 서명 전에 검사합니다" },
-  { key: "sign", label: "지갑 서명 (EIP‑712)", short: "서명", desc: "정책을 통과하면 보관 지갑이 Payment Mandate 에 EIP-712 서명합니다" },
-  { key: "hsp", label: "HSP 온체인 정산", short: "정산", desc: "HSP Gateway 가 서명을 검증하고 온체인에서 정산합니다" },
-  { key: "result", label: "재호출 · 영수증", short: "결과", desc: "_meta 결제 증명과 함께 tools/call 을 재호출해 결과와 HSP 영수증을 받습니다" },
+  { key: "mandate", label: "payment-required", short: "402", desc: "The server answers tools/call with x402 PaymentRequired + an HSP Cart Mandate" },
+  { key: "guard", label: "Spend Guard", short: "Guard", desc: "The guard checks limits, conversation budget, recipient and expiry before signing" },
+  { key: "sign", label: "Wallet signature (EIP‑712)", short: "Sign", desc: "If the policy passes, the custodial wallet signs the Payment Mandate (EIP-712)" },
+  { key: "hsp", label: "HSP on-chain settlement", short: "Settle", desc: "HSP Gateway verifies the signature and settles on chain" },
+  { key: "result", label: "Retry · receipt", short: "Result", desc: "Retries tools/call with the _meta payment proof to get the result and HSP receipt" },
 ];
 
-export type StepperVariant = "http" | "mcp";
+/** Same five steps for a task delegated over A2A (message/send → input-required + payment-required → payment-submitted). */
+export const A2A_PAYMENT_STEPS: StepDef[] = [
+  { key: "mandate", label: "payment-required", short: "402", desc: "The A2A task turns input-required with an x402 payment request (HSP Cart Mandate)" },
+  { key: "guard", label: "Spend Guard", short: "Guard", desc: "Delego's guard checks limits, conversation budget, recipient and expiry before signing" },
+  { key: "sign", label: "Wallet signature (EIP‑712)", short: "Sign", desc: "If the policy passes, the custodial wallet signs the Payment Mandate (EIP-712)" },
+  { key: "hsp", label: "HSP on-chain settlement", short: "Settle", desc: "HSP Gateway verifies the signature and settles on chain" },
+  { key: "result", label: "payment-submitted · result", short: "Result", desc: "Once payment proof reaches the same task, the agent runs and completes it with the result and receipt" },
+];
+
+export type StepperVariant = "http" | "mcp" | "a2a";
 
 export type NodeState = "pending" | "active" | "done" | "blocked" | "approval" | "failed" | "skipped";
 
@@ -52,13 +61,13 @@ export interface StepView {
 }
 
 const STATE_TEXT: Record<NodeState, string> = {
-  pending: "대기",
-  active: "진행 중",
-  done: "완료",
-  blocked: "차단",
-  approval: "승인 대기",
-  failed: "실패",
-  skipped: "건너뜀",
+  pending: "Pending",
+  active: "In progress",
+  done: "Done",
+  blocked: "Blocked",
+  approval: "Awaiting approval",
+  failed: "Failed",
+  skipped: "Skipped",
 };
 
 export function deriveSteps(
@@ -113,7 +122,7 @@ function NodeGlyph({ state, index }: { state: NodeState; index: number }) {
 /** Horizontal progress rail (5 nodes). */
 export function PaymentRail({ views, size = "md" }: { views: StepView[]; size?: "sm" | "md" }) {
   return (
-    <ol className={cx("pay-rail", size === "sm" && "pay-rail-sm")} aria-label="결제 단계">
+    <ol className={cx("pay-rail", size === "sm" && "pay-rail-sm")} aria-label="Payment steps">
       {views.map((v, i) => (
         <li
           key={v.key}
@@ -130,7 +139,7 @@ export function PaymentRail({ views, size = "md" }: { views: StepView[]; size?: 
             <span className="rail-label-short">{v.short}</span>
           </span>
           <span className="sr-only">
-            {i + 1}단계 {v.label}: {STATE_TEXT[v.state]}
+            Step {i + 1}, {v.label}: {STATE_TEXT[v.state]}
           </span>
         </li>
       ))}
@@ -150,7 +159,7 @@ function ApprovalBox({ event, onDecide }: { event: PaymentEvent; onDecide?: Appr
     try {
       await onDecide(event.approval_id, approve);
       setDecided(approve ? "approve" : "reject");
-      toast.success(approve ? "승인했습니다 — 가드가 서명을 진행합니다" : "거절했습니다 — 결제가 차단됩니다");
+      toast.success(approve ? "Approved — the guard will sign the payment" : "Rejected — the payment is blocked");
     } catch (e) {
       toast.error(errorMessage(e));
     } finally {
@@ -158,37 +167,37 @@ function ApprovalBox({ event, onDecide }: { event: PaymentEvent; onDecide?: Appr
     }
   };
   return (
-    <div className="flow-box flow-box-approval" role="group" aria-label="사람 승인 요청">
+    <div className="flow-box flow-box-approval" role="group" aria-label="Human approval request">
       <div className="flow-box-head">
         <span className="flow-box-icon" aria-hidden="true">
           ✋
         </span>
         <div>
-          <p className="flow-box-title">사람 승인이 필요합니다</p>
-          <p className="flow-box-text">{event.detail || "승인 기준 금액을 넘는 결제입니다."}</p>
+          <p className="flow-box-title">Human approval required</p>
+          <p className="flow-box-text">{event.detail || "This payment is over the approval threshold."}</p>
         </div>
       </div>
       {onDecide && event.approval_id ? (
         decided ? (
-          <p className="flow-box-note">{decided === "approve" ? "승인됨 — 서명·결제를 진행하는 중…" : "거절됨"}</p>
+          <p className="flow-box-note">{decided === "approve" ? "Approved — signing and paying…" : "Rejected"}</p>
         ) : (
           <div className="flow-box-actions">
             <Button variant="success" size="sm" loading={busy === "approve"} disabled={!!busy} onClick={() => decide(true)}>
-              승인하고 결제
+              Approve and pay
             </Button>
             <Button variant="danger" size="sm" loading={busy === "reject"} disabled={!!busy} onClick={() => decide(false)}>
-              거절
+              Reject
             </Button>
           </div>
         )
       ) : (
         <p className="flow-box-note">
-          <Link to={guardLink({ tab: "approvals", approval: event.approval_id })}>지출 가드 · 승인</Link> 에서 처리할 수 있습니다.
+          Handle it in <Link to={guardLink({ tab: "approvals", approval: event.approval_id })}>Spend Guard · Approvals</Link>.
         </p>
       )}
       {event.approval_id && (
         <p className="flow-box-meta">
-          승인 요청 <Hash value={event.approval_id} label="승인 ID" head={8} tail={4} />
+          Approval request <Hash value={event.approval_id} label="Approval ID" head={8} tail={4} />
         </p>
       )}
     </div>
@@ -196,8 +205,9 @@ function ApprovalBox({ event, onDecide }: { event: PaymentEvent; onDecide?: Appr
 }
 
 function BlockedBox({ event }: { event: PaymentEvent }) {
-  const priceCap = event.title.includes("상한");
-  const rejected = event.title.includes("거절");
+  // Matches the backend step titles; the Korean alternatives only cover older stored history.
+  const priceCap = /price cap|\uC0C1\uD55C/i.test(event.title);
+  const rejected = /rejected|\uAC70\uC808/i.test(event.title);
   return (
     <div className="flow-box flow-box-blocked" role="alert">
       <div className="flow-box-head">
@@ -207,10 +217,10 @@ function BlockedBox({ event }: { event: PaymentEvent }) {
         <div>
           <p className="flow-box-title">
             {priceCap
-              ? "클라이언트 가격 상한 초과 — 결제 중단"
+              ? "Client price cap exceeded — payment stopped"
               : rejected
-                ? "사람이 결제를 거절했습니다 — 지갑 키는 서명하지 않았습니다"
-                : "서명 단계에서 차단 — 지갑 키는 서명하지 않았습니다"}
+                ? "A person rejected the payment — the wallet key did not sign"
+                : "Blocked before signing — the wallet key did not sign"}
           </p>
           <p className="flow-box-text">{event.detail || event.title}</p>
         </div>
@@ -218,7 +228,7 @@ function BlockedBox({ event }: { event: PaymentEvent }) {
       {event.violations && event.violations.length > 0 && <ViolationList violations={event.violations} />}
       {event.decision_id && (
         <p className="flow-box-meta">
-          가드 결정 <Hash value={event.decision_id} label="결정 ID" head={8} tail={4} />
+          Guard decision <Hash value={event.decision_id} label="Decision ID" head={8} tail={4} />
         </p>
       )}
     </div>
@@ -240,31 +250,40 @@ function StepBody({
 }) {
   const e = view.last;
   const mcp = variant === "mcp";
+  const a2a = variant === "a2a";
   if (view.state === "skipped") {
-    if (view.key === "sign") return <p className="step-note danger-text">서명하지 않음 — 키가 사용되지 않았습니다</p>;
-    return <p className="step-note">진행되지 않음</p>;
+    if (view.key === "sign") return <p className="step-note danger-text">Not signed — the key was not used</p>;
+    return <p className="step-note">Not run</p>;
   }
   if (view.state === "pending") return <p className="step-note">{view.desc}</p>;
 
   switch (view.key) {
     case "mandate":
       if (!e)
-        return <p className="step-note">{mcp ? "tools/call → payment-required 응답 대기 중…" : "가맹점 API 호출 → HTTP 402 응답 대기 중…"}</p>;
+        return (
+          <p className="step-note">
+            {a2a
+              ? "A2A message/send → waiting for payment-required…"
+              : mcp
+                ? "tools/call → waiting for payment-required…"
+                : "Calling the merchant API → waiting for HTTP 402…"}
+          </p>
+        );
       return (
         <>
           <dl className="kv-grid">
-            <KV label="결제 금액">
+            <KV label="Amount">
               <Money value={e.amount} strong /> {e.token && <span className="muted">{e.token}</span>}
             </KV>
-            <KV label="가맹점">{e.merchant ?? "—"}</KV>
-            <KV label="네트워크">{e.network ?? "—"}</KV>
+            <KV label="Merchant">{e.merchant ?? "—"}</KV>
+            <KV label="Network">{e.network ?? "—"}</KV>
             <KV label="Cart Mandate">
               <Hash value={e.cart_mandate_id} label="Cart Mandate ID" head={10} tail={4} />
             </KV>
             <KV label="HSP flow">
               <TxHash hash={e.flow_id} flowId={e.flow_id} label="flow ID" />
             </KV>
-            <KV label="만료">{formatDateTime(e.cart_expiry)}</KV>
+            <KV label="Expires">{formatDateTime(e.cart_expiry)}</KV>
           </dl>
           {e.items && e.items.length > 0 && (
             <ul className="cart-items">
@@ -279,68 +298,76 @@ function StepBody({
         </>
       );
     case "guard":
-      if (view.state === "active") return <p className="step-note">지출 가드가 정책 규칙을 검사하고 있습니다…</p>;
+      if (view.state === "active") return <p className="step-note">Spend Guard is checking the policy rules…</p>;
       if (view.state === "approval" && e)
         return hideBoxes ? (
-          <p className="step-note warning-text">{e.detail ?? "사람 승인 대기"} — 카드의 승인 패널에서 처리하세요</p>
+          <p className="step-note warning-text">{e.detail ?? "Waiting for human approval"} — use the approval panel on the card</p>
         ) : (
           <ApprovalBox event={e} onDecide={running ? onDecide : undefined} />
         );
       if (view.state === "blocked" && e)
         return hideBoxes ? (
           <p className="step-note danger-text">
-            {e.title} — {e.detail ?? "정책 위반"}
+            {e.title} — {e.detail ?? "Policy violation"}
           </p>
         ) : (
           <BlockedBox event={e} />
         );
       return (
         <>
-          <p className="step-note success-text">{e?.detail ?? "정책 검사 통과"}</p>
+          <p className="step-note success-text">{e?.detail ?? "Policy check passed"}</p>
           {e?.checks && <CheckList checks={e.checks} />}
         </>
       );
     case "sign":
-      if (view.state === "active") return <p className="step-note">보관 키로 Payment Mandate 에 서명하는 중…</p>;
+      if (view.state === "active") return <p className="step-note">Signing the Payment Mandate with the custodial key…</p>;
       return (
         <dl className="kv-grid">
-          <KV label="결제자 지갑">
-            <Hash value={e?.payer} label="결제자 주소" />
+          <KV label="Payer wallet">
+            <Hash value={e?.payer} label="Payer address" />
           </KV>
-          <KV label="Mandate 해시">
-            <Hash value={e?.mandate_hash} label="Mandate 해시" head={10} tail={6} />
+          <KV label="Mandate hash">
+            <Hash value={e?.mandate_hash} label="Mandate hash" head={10} tail={6} />
           </KV>
-          <KV label="EIP-712 서명">
+          <KV label="EIP-712 signature">
             <code className="mono-sm">{e?.signature ?? "—"}</code>
           </KV>
         </dl>
       );
     case "hsp":
-      if (view.state === "active") return <p className="step-note">Gateway 가 서명을 검증하고 트랜잭션을 실행하는 중…</p>;
-      if (view.state === "failed") return <p className="step-note danger-text">{e?.detail ?? "HSP 결제 실패"}</p>;
+      if (view.state === "active") return <p className="step-note">The Gateway is verifying the signature and executing the transaction…</p>;
+      if (view.state === "failed") return <p className="step-note danger-text">{e?.detail ?? "HSP payment failed"}</p>;
       return (
         <dl className="kv-grid">
-          <KV label="HSP 상태">
+          <KV label="HSP status">
             <HspStatusBadge status={e?.hsp_status} />
           </KV>
-          <KV label="트랜잭션">
+          <KV label="Transaction">
             <TxHash hash={e?.tx_hash} flowId={e?.flow_id} />
           </KV>
-          <KV label="블록">{e?.block_number ?? "—"}</KV>
+          <KV label="Block">{e?.block_number ?? "—"}</KV>
         </dl>
       );
     case "result":
       if (view.state === "active")
         return (
           <p className="step-note">
-            {mcp ? "결제 증명(_meta payment)과 함께 tools/call 재호출 → 스킬 실행 중…" : "결제 확인 → 에이전트 실행 중… (X-HSP-Payment 재요청)"}
+            {a2a
+              ? "Sending payment-submitted (payment proof) to the same task → agent running…"
+              : mcp
+                ? "Retrying tools/call with payment proof (_meta payment) → agent running…"
+                : "Payment confirmed → agent running… (retry with X-HSP-Payment)"}
           </p>
         );
       if (view.state === "failed")
-        return <p className="step-note danger-text">{e?.title ?? "결과 실패"} — 결제 금액은 자동 환불 절차를 밟습니다</p>;
+        return <p className="step-note danger-text">{e?.title ?? "Result failed"} — the payment will be refunded automatically</p>;
       return (
         <p className="step-note success-text">
-          {mcp ? "CallToolResult · 결과와 HSP 영수증(_meta) 수신" : `HTTP ${e?.http_status ?? 200} · 결과와 영수증 수신`}{" "}
+          {a2a
+            ? "Task completed · result artifact and HSP receipt (payment-completed) received"
+            : mcp
+              ? "CallToolResult · result and HSP receipt (_meta) received"
+              : `HTTP ${e?.http_status ?? 200} · result and receipt received`}{" "}
           {e?.tx_hash && <TxHash hash={e.tx_hash} />}
         </p>
       );
@@ -367,13 +394,14 @@ export function PaymentStepper({
   finalStatus?: string;
   compact?: boolean;
   onDecide?: ApprovalHandler;
-  /** "mcp": labels for MCP tools/call + MandatePay instead of the HTTP 402 flow. */
+  /** "a2a" / "mcp": labels for an A2A task or MCP tools/call (MandatePay) instead of the HTTP 402 flow. */
   variant?: StepperVariant;
   /** Do not render the built-in approval/blocked boxes (the caller shows its own). */
   hideBoxes?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const views = deriveSteps(events, running, finalStatus, variant === "mcp" ? MCP_PAYMENT_STEPS : PAYMENT_STEPS);
+  const steps = variant === "a2a" ? A2A_PAYMENT_STEPS : variant === "mcp" ? MCP_PAYMENT_STEPS : PAYMENT_STEPS;
+  const views = deriveSteps(events, running, finalStatus, steps);
   const showDetails = !compact || expanded;
   const guard = views[1];
   const approvalEvent = guard.state === "approval" ? guard.last : undefined;
@@ -405,7 +433,7 @@ export function PaymentStepper({
       )}
       {compact && (
         <button type="button" className="link-btn stepper-toggle" aria-expanded={expanded} onClick={() => setExpanded((x) => !x)}>
-          {expanded ? "▾ 결제 단계 접기" : "▸ 결제 단계 자세히"}
+          {expanded ? "▾ Hide payment steps" : "▸ Show payment steps"}
         </button>
       )}
     </div>

@@ -48,7 +48,7 @@ def test_a_seller_cannot_register_the_gateway_as_its_endpoint(stack):
     body = {"kind": "http", "name": "Inside Job", "category": "테스트", "endpoint": f"{stack['gw'].url}/healthz",
             "pricing": {"model": "per_call", "price": "0.01"}, "sample_input": {"x": 1}}
     r = provider.post("/api/v1/agents", json=body)
-    assert r.status_code == 400 and "사설 주소" in r.text  # refused before the health check goes out
+    assert r.status_code == 400 and "private addresses" in r.text  # refused before the health check goes out
 
 
 def test_a_calls_record_is_for_its_buyer_and_the_operator(stack):

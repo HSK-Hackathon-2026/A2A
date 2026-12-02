@@ -1,42 +1,42 @@
+// Two service shells on one origin. AgentPort (`/`): the gateway to the agent economy — market, registration,
+// A2A·MCP·API integration, standards, provider settlement, account wallet — under a top header. Delego (`/delego`):
+// the A2A AI agent service — delegation conversations, spend policy, wallet, history, its own A2A endpoint — in an
+// AI-assistant shell with a left sidebar. The account is shared.
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../lib/auth";
 import { formatAmount } from "../lib/format";
+import { useMediaQuery } from "../lib/hooks";
+import { DELEGO, SERVICE, isCurrentPath, loginFor, serviceOf } from "../lib/service";
 import { useSystem } from "../lib/system";
 import { useToast } from "../lib/toast";
-import { GUARD_PATH } from "./guard/links";
-import { Button, LinkButton } from "./ui";
+import { DelegoMark, ServiceMark } from "./Brand";
+import { DelegoSidebar } from "./DelegoSidebar";
+import { ErrorBoundary } from "./ErrorBoundary";
+import { Icon } from "./Icon";
+import { ServiceToggle } from "./ServiceToggle";
+import { Button, LinkButton, cx } from "./ui";
 
-export const NAV_ITEMS: { to: string; label: string; end?: boolean }[] = [
-  { to: "/", label: "마켓", end: true },
-  { to: "/chat", label: "대화형 에이전트" },
-  { to: "/policy", label: "지출 정책" },
-  { to: "/publish", label: "에이전트 등록" },
-  { to: "/integrations", label: "MCP·API 연동" },
-  { to: "/standards/mandatepay", label: "표준" },
-  { to: "/wallet", label: "지갑·내역" },
-  { to: "/provider", label: "공급자·정산" },
-];
+export { BrandMark } from "./Brand";
 
-export function BrandMark({ size = 30 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" className="brand-mark">
-      <defs>
-        <linearGradient id="am-brand" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#5b4cf0" />
-          <stop offset="1" stopColor="#a855f7" />
-        </linearGradient>
-      </defs>
-      <rect width="32" height="32" rx="9" fill="url(#am-brand)" />
-      <path d="M11 20.5 L21 11.5" stroke="#fff" strokeOpacity=".7" strokeWidth="2" strokeLinecap="round" strokeDasharray="2 3" />
-      <circle cx="10" cy="21.5" r="3.6" fill="#fff" />
-      <circle cx="22" cy="10.5" r="3.6" fill="#fff" />
-      <circle cx="22.5" cy="22" r="4.6" fill="#ffd166" stroke="#fff" strokeWidth="1.4" />
-      <path d="M22.5 19.6v4.8M21.2 20.8h2.1a.9.9 0 0 1 0 1.8h-1.6a.9.9 0 0 0 0 1.8h2" stroke="#7a4d00" strokeWidth="0.9" fill="none" strokeLinecap="round" />
-    </svg>
-  );
+interface NavItem {
+  to: string;
+  label: string;
+  end?: boolean;
+  /** other paths under which this item is shown as current */
+  also?: string[];
 }
 
+export const AGENTPORT_NAV: NavItem[] = [
+  { to: "/market", label: "Market", also: ["/agents/"] },
+  { to: "/publish", label: "Publish agent" },
+  { to: "/integrations", label: "Integrations" },
+  { to: "/standards/mandatepay", label: "Standards" },
+  { to: "/provider", label: "Providers" },
+  { to: "/wallet", label: "Wallet" },
+];
+
+/** AgentPort's top header. */
 function Header() {
   const { user, balance, loading, logout } = useAuth();
   const { system } = useSystem();
@@ -44,6 +44,7 @@ function Header() {
   const navigate = useNavigate();
   const location = useLocation();
   const [open, setOpen] = useState(false);
+  const meta = SERVICE.agentport;
 
   useEffect(() => {
     setOpen(false);
@@ -51,16 +52,16 @@ function Header() {
 
   const onLogout = async () => {
     await logout();
-    toast.info("로그아웃했습니다");
-    navigate("/");
+    toast.info("Signed out");
+    navigate(meta.home);
   };
 
   return (
-    <header className="site-header">
+    <header className="site-header site-header-agentport">
       <div className="header-inner">
-        <Link to="/" className="brand" aria-label="Agent Market 홈">
-          <BrandMark />
-          <span className="brand-name">Agent Market</span>
+        <Link to={meta.home} className="brand" aria-label={`${meta.name} home`}>
+          <ServiceMark service="agentport" />
+          <span className="brand-name">{meta.name}</span>
           {system && (
             <span className="brand-env" title={`HSP ${system.hsp.mode}`}>
               {system.hsp.mode === "sandbox" ? "SANDBOX" : system.hsp.mode.toUpperCase()}
@@ -68,18 +69,21 @@ function Header() {
           )}
         </Link>
 
-        <nav id="main-nav" className={open ? "main-nav open" : "main-nav"} aria-label="주 메뉴">
-          {NAV_ITEMS.map((n) => (
-            <NavLink key={n.to} to={n.to} end={n.end} className={({ isActive }) => (isActive ? "nav-link active" : "nav-link")}>
-              {n.label}
-            </NavLink>
-          ))}
+        <nav id="main-nav" className={open ? "main-nav open" : "main-nav"} aria-label={`${meta.name} menu`}>
+          {AGENTPORT_NAV.map((n) => {
+            const current = isCurrentPath(n.to, location.pathname, n.end, n.also);
+            return (
+              <NavLink key={n.to} to={n.to} end={n.end} className={() => (current ? "nav-link active" : "nav-link")} aria-current={current ? "page" : undefined}>
+                {n.label}
+              </NavLink>
+            );
+          })}
         </nav>
 
         <div className="header-right">
           {loading ? null : user ? (
             <>
-              <Link to="/wallet" className="balance-pill" title="내 지갑 잔액 (USDC)">
+              <Link to="/wallet" className="balance-pill" title="Account wallet balance (USDC)">
                 <span className="balance-dot" aria-hidden="true" />
                 <span className="balance-amount">{balance !== null ? formatAmount(balance, 4) : "…"}</span>
                 <span className="balance-coin">USDC</span>
@@ -90,18 +94,18 @@ function Header() {
                 </span>
                 <span className="user-name">{user.display_name || user.username}</span>
                 {user.role === "admin" && (
-                  <span className="role-chip" title="운영자: 공급자 정산 실행, 전체 원장 보기">
-                    운영자
+                  <span className="role-chip" title="Operator: runs provider settlement and sees the full ledger">
+                    Operator
                   </span>
                 )}
               </span>
               <Button variant="ghost" size="sm" onClick={onLogout}>
-                로그아웃
+                Sign out
               </Button>
             </>
           ) : (
-            <LinkButton to={`/login?next=${encodeURIComponent(location.pathname)}`} size="sm">
-              로그인
+            <LinkButton to={loginFor(location.pathname + location.search)} size="sm">
+              Sign in
             </LinkButton>
           )}
           <button
@@ -109,38 +113,42 @@ function Header() {
             className="nav-toggle"
             aria-expanded={open}
             aria-controls="main-nav"
-            aria-label={open ? "메뉴 닫기" : "메뉴 열기"}
+            aria-label={open ? "Close menu" : "Open menu"}
             onClick={() => setOpen((v) => !v)}
           >
             <span aria-hidden="true">{open ? "✕" : "☰"}</span>
           </button>
         </div>
+        <ServiceToggle current="agentport" />
       </div>
     </header>
   );
 }
 
-function Footer() {
+function AgentPortFooter() {
   const { gatewayUrl, publicUrl } = useSystem();
   return (
     <footer className="site-footer">
       <div className="container footer-inner">
         <div className="footer-brand">
-          <BrandMark size={22} />
+          <ServiceMark service="agentport" size={22} />
           <span>
-            <strong>Agent Market</strong> · HSP 위에서 호출마다 정산되는 AI 에이전트 마켓
+            <strong>AgentPort</strong> · The Gateway to Agent Economy
           </span>
         </div>
-        <nav className="footer-links" aria-label="바로가기">
-          <Link to={GUARD_PATH}>지출 가드 (정책·승인·결정 로그)</Link>
-          <a href={`${gatewayUrl}/`} target="_blank" rel="noopener noreferrer">
-            HSP Gateway 탐색기 ↗
-          </a>
-          <a href={`${publicUrl}/docs`} target="_blank" rel="noopener noreferrer">
-            API 문서 ↗
+        <nav className="footer-links" aria-label="AgentPort links">
+          <Link to={DELEGO.home}>Delego — A2A AI agent →</Link>
+          <a href={`${publicUrl}/a2a/agents`} target="_blank" rel="noopener noreferrer">
+            A2A registry ↗
           </a>
           <a href={`${publicUrl}/.well-known/agent-card.json`} target="_blank" rel="noopener noreferrer">
             Agent Card ↗
+          </a>
+          <a href={`${gatewayUrl}/`} target="_blank" rel="noopener noreferrer">
+            HSP Gateway explorer ↗
+          </a>
+          <a href={`${publicUrl}/docs`} target="_blank" rel="noopener noreferrer">
+            API docs ↗
           </a>
         </nav>
       </div>
@@ -148,25 +156,133 @@ function Footer() {
   );
 }
 
-/** The chat itself is a full-height app; the guard page under it (/chat/guard) is a normal scrolling page. */
+/** Delego's footer: one quiet centred line, as in AI-assistant apps. */
+function DelegoFooter() {
+  const { gatewayUrl, publicUrl } = useSystem();
+  return (
+    <footer className="dg-footer">
+      <p>
+        <strong>Delego</strong> · Think, Delegate, and Execute — delegates work to AgentPort agents over A2A and pays within your spend policy
+      </p>
+      <nav aria-label="Delego links">
+        <Link to="/">AgentPort</Link>
+        <Link to={DELEGO.guard}>Spend Guard console</Link>
+        <a href={`${publicUrl}/a2a/delego/.well-known/agent-card.json`} target="_blank" rel="noopener noreferrer">
+          Delego Agent Card ↗
+        </a>
+        <a href={`${gatewayUrl}/`} target="_blank" rel="noopener noreferrer">
+          HSP Gateway explorer ↗
+        </a>
+      </nav>
+    </footer>
+  );
+}
+
+/** Delego's conversation app is full height; every other page scrolls normally. */
 function isChatApp(pathname: string): boolean {
-  if (!pathname.startsWith("/chat")) return false;
-  return !(pathname === GUARD_PATH || pathname.startsWith(`${GUARD_PATH}/`));
+  return pathname === DELEGO.chat || pathname.startsWith(`${DELEGO.chat}/`);
+}
+
+const FOLD_KEY = "delego.sidebar";
+
+function readFold(): boolean {
+  try {
+    return window.localStorage.getItem(FOLD_KEY) === "rail";
+  } catch {
+    return false;
+  }
+}
+
+function DelegoShell({ appMode, children }: { appMode: boolean; children: ReactNode }) {
+  const { pathname } = useLocation();
+  const narrow = useMediaQuery("(max-width: 900px)");
+  const [folded, setFolded] = useState(readFold);
+  const [drawer, setDrawer] = useState(false);
+  // the conversation app keeps its own conversation list, so the sidebar folds into a rail there
+  const rail = !narrow && (appMode || folded);
+
+  useEffect(() => {
+    setDrawer(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!drawer) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setDrawer(false);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawer]);
+
+  const fold = () =>
+    setFolded((v) => {
+      try {
+        window.localStorage.setItem(FOLD_KEY, v ? "full" : "rail");
+      } catch {
+        /* storage unavailable: keep the choice for this visit only */
+      }
+      return !v;
+    });
+
+  return (
+    <div className={cx("dg-shell", appMode && "dg-shell-app", rail && "is-rail")}>
+      <a href="#main" className="skip-link">
+        Skip to content
+      </a>
+      <DelegoSidebar rail={rail} canFold={!appMode && !narrow} onFold={fold} drawer={narrow && drawer} onCloseDrawer={() => setDrawer(false)} />
+      {narrow && drawer && <div className="dg-side-scrim" onClick={() => setDrawer(false)} aria-hidden="true" />}
+      <div className="dg-main-col">
+        <div className="dg-topbar">
+          <button
+            type="button"
+            className="dg-side-icon dg-topbar-phone"
+            onClick={() => setDrawer(true)}
+            aria-label="Open menu"
+            aria-expanded={drawer}
+            aria-controls="delego-sidebar"
+          >
+            <Icon name="menu" />
+          </button>
+          <Link to={DELEGO.home} className="dg-topbar-brand dg-topbar-phone" aria-label="Delego home">
+            <DelegoMark size={24} />
+            <span>Delego</span>
+          </Link>
+          <Link to={DELEGO.chat} className="dg-side-icon dg-topbar-phone" aria-label="New delegation" title="New delegation">
+            <Icon name="plus" />
+          </Link>
+          <ServiceToggle current="delego" />
+        </div>
+        <main id="main" className={appMode ? "main-app" : "main dg-main"}>
+          <ErrorBoundary resetKey={pathname}>{children}</ErrorBoundary>
+        </main>
+        {!appMode && <DelegoFooter />}
+      </div>
+    </div>
+  );
 }
 
 export function Layout({ children }: { children: ReactNode }) {
   const location = useLocation();
+  const service = serviceOf(location.pathname);
   const appMode = isChatApp(location.pathname);
+
+  // theme tokens live on <html> so portals (modals, toasts) follow the current service too; so does the tab icon
+  useEffect(() => {
+    document.documentElement.dataset.service = service;
+    const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (icon) icon.href = service === "delego" ? "/favicon-delego.svg?v=3" : "/favicon.svg?v=3";
+  }, [service]);
+
+  if (service === "delego") return <DelegoShell appMode={appMode}>{children}</DelegoShell>;
+
   return (
-    <div className={appMode ? "shell shell-app" : "shell"}>
+    <div className="shell svc-agentport">
       <a href="#main" className="skip-link">
-        본문으로 건너뛰기
+        Skip to content
       </a>
       <Header />
-      <main id="main" className={appMode ? "main-app" : "main"}>
-        {children}
+      <main id="main" className="main">
+        <ErrorBoundary resetKey={location.pathname}>{children}</ErrorBoundary>
       </main>
-      {!appMode && <Footer />}
+      <AgentPortFooter />
     </div>
   );
 }

@@ -1,4 +1,4 @@
-// 지출 가드 (/chat/guard): the spend-policy guard built into 대화형 에이전트 — overview, decision log, human approvals,
+// Spend Guard console (/delego/guard): the spend-policy guard built into Delego — overview, decision log, human approvals,
 // policy editor + rule catalog and per-session budgets. Only the signed-in human can change anything here.
 import { useCallback, useMemo, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -19,6 +19,7 @@ import { Hash } from "../components/Hash";
 import { Alert, Button, Card, LinkButton, PageLoader, Segmented, Spinner, Tabs, cx } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { formatCount } from "../lib/format";
+import { DELEGO, delegoChat } from "../lib/service";
 import { useDocumentTitle, usePolling } from "../lib/hooks";
 import { useSystem } from "../lib/system";
 import type { GuardDecision, GuardOverview, Wallet } from "../types";
@@ -78,78 +79,78 @@ function OverviewTab({
         }}
       />
       <div className="g-grid">
-        <Card title="결정 분포" subtitle="모든 결제는 서명 직전에 허용 · 사람 승인 · 차단 중 하나로 판단됩니다">
+        <Card title="Decision breakdown" subtitle="Every payment is decided right before signing: Allowed · Approval · Blocked">
           <DecisionSplit allowed={s.allowed ?? 0} approvals={s.approvals ?? 0} blocked={s.blocked ?? 0} />
-          <ol className="g-flow" aria-label="가드 판단 흐름">
+          <ol className="g-flow" aria-label="Guard decision flow">
             <li>
-              <strong>허용</strong> → 보관 키로 EIP-712 서명 → HSP Gateway 온체인 정산
+              <strong>Allowed</strong> → EIP-712 signature with the custodied key → on-chain settlement through HSP Gateway
             </li>
             <li>
-              <strong>승인 필요</strong> → 서명하지 않고 대기 → 사람이 승인하면 재검사 후 서명(승인된 건은 허용으로 집계)
+              <strong>Approval</strong> → waits unsigned → once a person approves, it is re-checked and signed (approved payments count as Allowed)
             </li>
             <li>
-              <strong>차단</strong> → 키를 꺼내지 않고 거부 → 아무것도 제출하지 않음
+              <strong>Blocked</strong> → refused without touching the key → nothing is submitted
             </li>
           </ol>
         </Card>
-        <Card title="지출 한도" subtitle="실행 완료된 결제 기준 누적 (검증된 환불은 다시 반영)">
+        <Card title="Spend limits" subtitle="Running total of executed payments (verified refunds are credited back)">
           <SpendMeter
-            label="24시간 지출"
+            label="24-hour spend"
             spent={s.spent_24h_usd}
             limit={s.daily_limit_usd ?? policy?.daily_limit_usd}
             remaining={s.daily_remaining_usd}
-            hint="초과 시 DAILY_LIMIT"
+            hint="DAILY_LIMIT if exceeded"
           />
           <SpendMeter
-            label="30일 지출"
+            label="30-day spend"
             spent={s.spent_30d_usd}
             limit={s.monthly_limit_usd}
             remaining={s.monthly_remaining_usd}
-            hint={s.monthly_limit_usd ? "초과 시 MONTHLY_LIMIT" : undefined}
+            hint={s.monthly_limit_usd ? "MONTHLY_LIMIT if exceeded" : undefined}
           />
           <Link className="ext-link small" to={guardLink({ tab: "budgets", from })}>
-            대화별 세션 예산 보기 →
+            View conversation budgets →
           </Link>
         </Card>
-        <Card title="위반 코드" subtitle="차단된 결정에서 어긴 규칙">
+        <Card title="Violation codes" subtitle="Rules broken in blocked decisions">
           <ViolationBars data={s.violation_codes ?? []} />
         </Card>
-        <Card title="채널별 결정" subtitle="결제 요청이 들어온 경로 · 채널을 누르면 결정 로그">
+        <Card title="Decisions by channel" subtitle="Where payment requests came from · select a channel to open its decision log">
           <ChannelBreakdown channels={s.channels ?? []} onSelect={onFilterChannel} />
         </Card>
         <Card
           className="g-span-2"
-          title="최근 결정"
-          subtitle="눌러서 가드 판단 상세 보기"
+          title="Recent decisions"
+          subtitle="Select one to view the guard decision"
           actions={
             <Link className="ext-link small" to={guardLink({ tab: "decisions", from })}>
-              결정 로그 →
+              Decision log →
             </Link>
           }
         >
           {recent.data === null ? (
             recent.error ? (
-              <Alert tone="danger" title="최근 결정을 불러오지 못했습니다">
+              <Alert tone="danger" title="Couldn't load recent decisions">
                 {recent.error}
               </Alert>
             ) : (
-              <Spinner size={14} label="불러오는 중…" />
+              <Spinner size={14} label="Loading…" />
             )
           ) : (
             <DecisionList
               decisions={recent.data}
               onOpen={onOpenDecision}
-              emptyDescription="대화형 에이전트에게 스킬 구매를 요청하면 가드의 모든 판단이 여기에 기록됩니다."
+              emptyDescription="Delegate a task to Delego or call an agent on AgentPort, and every guard decision is recorded here."
             />
           )}
         </Card>
-        <Card className="g-span-2" title="안전 장치" subtitle="에이전트가 할 수 있는 일과 없는 일">
+        <Card className="g-span-2" title="Safeguards" subtitle="What the agent can and can't do">
           <AgentReadOnlyNote />
           <ul className="g-bullets">
-            <li>지갑 키는 가드가 보관하고 에이전트에게 주지 않습니다.</li>
-            <li>정책 위반이면 키를 꺼내지 않으므로 서명 자체가 존재하지 않습니다.</li>
-            <li>각 대화는 자기 예산(scope)만 쓸 수 있습니다 — SCOPE_BUDGET.</li>
-            <li>킬 스위치를 켜면 모든 서명이 즉시 WALLET_FROZEN 으로 막힙니다.</li>
+            <li>The guard holds the wallet key and never hands it to the agent.</li>
+            <li>On a policy violation the key is never touched, so no signature exists at all.</li>
+            <li>Each conversation can spend only its own budget (scope) — SCOPE_BUDGET.</li>
+            <li>Turning on the kill switch blocks every signature at once with WALLET_FROZEN.</li>
           </ul>
         </Card>
       </div>
@@ -205,28 +206,28 @@ function DecisionsTab({
 
   return (
     <div className="stack">
-      <div className="g-toolbar" role="group" aria-label="결정 로그 필터">
+      <div className="g-toolbar" role="group" aria-label="Decision log filters">
         <Segmented<ResultFilter>
-          label="결과"
+          label="Result"
           value={result}
           onChange={(v) => patch({ result: v || null })}
           options={[
-            { id: "", label: "전체" },
-            { id: "allow", label: "허용" },
-            { id: "approval_required", label: "승인 필요" },
-            { id: "deny", label: "차단" },
+            { id: "", label: "All" },
+            { id: "allow", label: "Allowed" },
+            { id: "approval_required", label: "Approval" },
+            { id: "deny", label: "Blocked" },
           ]}
         />
-        <select aria-label="채널" value={channel} onChange={(e) => patch({ channel: e.target.value || null })} className="g-select">
-          <option value="">전체 채널</option>
+        <select aria-label="Channel" value={channel} onChange={(e) => patch({ channel: e.target.value || null })} className="g-select">
+          <option value="">All channels</option>
           {channelOptions.map(([id, label]) => (
             <option key={id} value={id}>
               {label}
             </option>
           ))}
         </select>
-        <select aria-label="대화 세션" value={session} onChange={(e) => patch({ session: e.target.value || null })} className="g-select">
-          <option value="">전체 대화</option>
+        <select aria-label="Conversation" value={session} onChange={(e) => patch({ session: e.target.value || null })} className="g-select">
+          <option value="">All conversations</option>
           {sessionOptions.map(([id, label]) => (
             <option key={id} value={id}>
               {label}
@@ -234,62 +235,62 @@ function DecisionsTab({
           ))}
         </select>
         <select
-          aria-label="최대 건수"
+          aria-label="Rows to show"
           value={limit}
           onChange={(e) => patch({ limit: e.target.value === "50" ? null : e.target.value })}
           className="g-select g-select-sm"
         >
           {LIMITS.map((l) => (
             <option key={l} value={l}>
-              최근 {l}건
+              Latest {l}
             </option>
           ))}
         </select>
         {scope && (
-          <button type="button" className="chip chip-sm active" onClick={() => patch({ scope: null })} title="예산 범위 필터 해제">
-            예산 {scope} ×
+          <button type="button" className="chip chip-sm active" onClick={() => patch({ scope: null })} title="Clear budget scope filter">
+            Budget {scope} ×
           </button>
         )}
         {filtered && (
           <Button size="sm" variant="ghost" onClick={() => patch({ result: null, channel: null, session: null, scope: null })}>
-            필터 초기화
+            Reset filters
           </Button>
         )}
       </div>
 
       <div className="g-summary-bar" aria-live="polite">
         <span>
-          표시 <strong>{formatCount(rows.length)}</strong>건
+          Showing <strong>{formatCount(rows.length)}</strong>
         </span>
-        <span className="g-sum is-allow">허용 {formatCount(counts.allow)}</span>
-        <span className="g-sum is-approval">승인 필요 {formatCount(counts.approval)}</span>
-        <span className="g-sum is-block">차단 {formatCount(counts.deny)}</span>
+        <span className="g-sum is-allow">Allowed {formatCount(counts.allow)}</span>
+        <span className="g-sum is-approval">Approval {formatCount(counts.approval)}</span>
+        <span className="g-sum is-block">Blocked {formatCount(counts.deny)}</span>
         <span className="g-spacer" />
-        <span className="muted small">{POLL_MS / 1000}초마다 자동 갱신</span>
+        <span className="muted small">Auto-refresh every {POLL_MS / 1000} s</span>
         {list.loading && list.data !== null && <Spinner size={12} />}
       </div>
 
       <div className={cx("g-refetch", list.loading && list.data !== null && "is-refetching")}>
         {list.data === null ? (
           list.error ? (
-            <Alert tone="danger" title="결정 로그를 불러오지 못했습니다">
+            <Alert tone="danger" title="Couldn't load the decision log">
               <p>{list.error}</p>
               <div>
                 <Button size="sm" variant="secondary" onClick={() => void list.reload()}>
-                  다시 시도
+                  Retry
                 </Button>
               </div>
             </Alert>
           ) : (
-            <PageLoader label="결정 로그를 불러오는 중…" />
+            <PageLoader label="Loading decision log…" />
           )
         ) : (
           <DecisionList
             decisions={rows}
             onOpen={onOpenDecision}
             highlightId={focusId}
-            emptyTitle={filtered ? "조건에 맞는 결정이 없습니다" : "아직 가드 결정이 없습니다"}
-            emptyDescription={filtered ? "필터를 바꾸거나 초기화해 보세요." : "에이전트가 결제를 요청하면 모든 판단이 여기에 기록됩니다."}
+            emptyTitle={filtered ? "No decisions match these filters" : "No guard decisions yet"}
+            emptyDescription={filtered ? "Change or reset the filters." : "When an agent requests a payment, every decision is recorded here."}
           />
         )}
       </div>
@@ -299,7 +300,7 @@ function DecisionsTab({
 
 // ------------------------------------------------------------------ page
 export default function GuardPage() {
-  useDocumentTitle("지출 가드");
+  useDocumentTitle("Spend Guard");
   const [params, setParams] = useSearchParams();
   const { refreshWallet } = useAuth();
   const { system } = useSystem();
@@ -340,56 +341,56 @@ export default function GuardPage() {
   };
 
   const tabs = [
-    { id: "overview" as const, label: "개요" },
-    { id: "decisions" as const, label: "결정 로그" },
+    { id: "overview" as const, label: "Overview" },
+    { id: "decisions" as const, label: "Decision log" },
     {
       id: "approvals" as const,
       label: (
         <>
-          승인
+          Approvals
           {pending > 0 && (
             <span className="g-tab-count">
               {pending}
-              <span className="sr-only">건 대기</span>
+              <span className="sr-only"> pending</span>
             </span>
           )}
         </>
       ),
     },
-    { id: "policy" as const, label: "정책" },
-    { id: "budgets" as const, label: "예산" },
+    { id: "policy" as const, label: "Policy" },
+    { id: "budgets" as const, label: "Budgets" },
   ];
-  const tabLabel: Record<GuardTab, string> = { overview: "개요", decisions: "결정 로그", approvals: "승인", policy: "정책", budgets: "예산" };
+  const tabLabel: Record<GuardTab, string> = { overview: "Overview", decisions: "Decision log", approvals: "Approvals", policy: "Policy", budgets: "Budgets" };
 
-  const backTo = from ? `/chat/${encodeURIComponent(from)}` : "/chat";
+  const backTo = delegoChat(from);
 
   return (
     <div className="container page guard-page">
-      <nav className="g-crumb" aria-label="위치">
+      <nav className="g-crumb" aria-label="Breadcrumb">
         <Link to={backTo}>
-          <span aria-hidden="true">←</span> 대화형 에이전트{from ? " (대화로 돌아가기)" : ""}
+          <span aria-hidden="true">←</span> Delego chat{from ? " (back to the conversation)" : ""}
         </Link>
         <span aria-hidden="true">/</span>
-        <span aria-current="page">지출 가드</span>
+        <span aria-current="page">Spend Guard</span>
       </nav>
 
       <header className="page-head g-page-head">
         <div>
           <h1>
-            <span aria-hidden="true">🛡</span> 지출 가드
+            <span aria-hidden="true">🛡</span> Spend Guard
           </h1>
           <p className="page-sub">
-            대화형 에이전트에 내장된 지출 정책 가드입니다. 에이전트가 스킬을 살 때마다 지갑이 EIP-712 서명을 하기 <strong>직전에</strong> 한도·세션
-            예산·가맹점·만료·빈도를 검사하고, 위반이면 서명하지 않습니다.
+            The spend policy guard built into Delego. For every payment made for delegated tasks (and through the account wallet's other channels), it checks
+            limits, conversation budgets, merchants, expiry and frequency <strong>right before</strong> the wallet's EIP-712 signature, and refuses to sign on any violation.
           </p>
         </div>
         <div className="page-head-actions g-head-actions">
           <GuardModeBadge mode={overview?.mode ?? system?.hsp.mode} embedded={overview?.embedded ?? system?.hsp.guard?.embedded} />
-          <LinkButton to="/policy" size="sm" icon="🧭">
-            지출 정책 설정
+          <LinkButton to={DELEGO.policy} size="sm" icon="🧭">
+            Spend policy settings
           </LinkButton>
           <Button variant="secondary" size="sm" icon="↻" onClick={() => void ov.reload()} loading={ov.loading && ov.data !== null}>
-            새로고침
+            Refresh
           </Button>
         </div>
       </header>
@@ -397,16 +398,19 @@ export default function GuardPage() {
       <KillSwitch wallet={wallet} onChanged={onWalletChange} />
       {wallet && (
         <p className="g-wallet-line">
-          보호 중인 지갑 <strong>{wallet.label}</strong> <Hash value={wallet.address} label="지갑 주소" head={8} tail={6} />
-          {wallet.policy?.enabled === false && <span className="danger-text"> · 정책 비활성 (모든 결제 거부)</span>}
-          <Link to="/wallet" className="ext-link small">
-            잔액·호출 내역 →
+          Protected wallet <strong>{wallet.label}</strong> <Hash value={wallet.address} label="Wallet address" head={8} tail={6} />
+          {wallet.policy?.enabled === false && <span className="danger-text"> · Policy disabled (all payments refused)</span>}
+          <Link to={DELEGO.wallet} className="ext-link small">
+            Wallet →
+          </Link>
+          <Link to={DELEGO.history} className="ext-link small">
+            History →
           </Link>
         </p>
       )}
 
       <Tabs<GuardTab>
-        label="지출 가드 보기"
+        label="Spend Guard views"
         value={tab}
         onChange={(id) => patch({ tab: id, decision: null, approval: id === "approvals" ? approvalId : null })}
         tabs={tabs}
@@ -414,11 +418,11 @@ export default function GuardPage() {
       />
 
       {ov.data === null && ov.error && tab !== "approvals" && tab !== "decisions" ? (
-        <Alert tone="danger" title="가드 정보를 불러오지 못했습니다">
+        <Alert tone="danger" title="Couldn't load guard data">
           <p>{ov.error}</p>
           <div>
             <Button size="sm" variant="secondary" onClick={() => void ov.reload()}>
-              다시 시도
+              Retry
             </Button>
           </div>
         </Alert>
@@ -428,18 +432,18 @@ export default function GuardPage() {
             (overview ? (
               <OverviewTab overview={overview} from={from} onOpenDecision={openDecision} onFilterChannel={(c) => patch({ tab: "decisions", channel: c })} />
             ) : (
-              <PageLoader label="가드 개요를 불러오는 중…" />
+              <PageLoader label="Loading guard overview…" />
             ))}
 
           {tab === "decisions" && <DecisionsTab overview={overview} params={params} patch={patch} focusId={decisionId} onOpenDecision={openDecision} />}
 
           {tab === "approvals" && (
             <div className="stack">
-              <Alert tone="warning" title="사람 승인">
+              <Alert tone="warning" title="Human approval">
                 <p>
-                  승인 기준을 넘는 결제는 서명하지 않고 여기서 기다립니다. <strong>승인</strong>하면 가드가 정책을 다시 검사한 뒤(다른 위반이 있으면
-                  차단) 보관 키로 서명해 HSP Gateway 에 제출하고, <strong>거절</strong>하면 서명 없이 끝납니다. 대화 에이전트는 이 결정을 대신할 수
-                  없습니다.
+                  Payments over the approval threshold wait here unsigned. If you <strong>approve</strong>, the guard re-checks the policy (and blocks on any
+                  other violation), signs with the custodied key and submits to HSP Gateway; if you <strong>reject</strong>, it ends without a signature. The chat
+                  agent cannot make this decision for you.
                 </p>
               </Alert>
               <ApprovalInbox highlightId={approvalId} onOpenDecision={openDecision} onChanged={() => void ov.refresh()} />
@@ -449,26 +453,26 @@ export default function GuardPage() {
           {tab === "policy" &&
             (overview && wallet?.policy ? (
               <>
-              <Alert tone="info" title="말로 정하기 · 스킬 범위 · 결제 경로 · 시간대">
-                자연어로 정책을 정하고, 스킬·카테고리별 허용/승인/금지와 결제 경로·시간대를 미리보기와 함께 설정하려면{" "}
-                <Link to="/policy">지출 정책</Link> 페이지를 쓰세요. 이 탭은 기존 한도·가맹점·안전장치 항목을 직접 고칩니다.
+              <Alert tone="info" title="Natural-language policy · agent scope · payment channels · allowed hours">
+                To write the policy in plain language and set auto-pay / approval / block per agent and category, payment channels and allowed hours with a
+                preview, use the <Link to={DELEGO.policy}>Spend policy</Link> page. This tab edits the existing limits, merchants and safeguards directly.
               </Alert>
               <div className="g-policy-layout">
-                <Card title="지출 정책" subtitle="저장하면 다음 서명 요청부터 적용됩니다 · 바꾼 항목만 PUT 으로 보냅니다">
+                <Card title="Spend policy" subtitle="Applies from the next signing request after you save · only changed fields are sent with PUT">
                   <PolicyEditor wallet={wallet} merchants={overview.merchants ?? []} defaultPolicy={overview.default_policy} onSaved={onWalletChange} />
                 </Card>
-                <Card title="규칙 카탈로그" subtitle="가드가 서명 전에 검사하는 규칙과 지금 정책 값">
+                <Card title="Rule catalog" subtitle="Rules the guard checks before signing, with the current policy values">
                   <RuleCatalog rules={overview.rules ?? []} policy={wallet.policy} />
                 </Card>
               </div>
               </>
             ) : (
-              <PageLoader label="정책을 불러오는 중…" />
+              <PageLoader label="Loading policy…" />
             ))}
 
           {tab === "budgets" &&
             (overview ? (
-              <Card title="예산 범위 (scope)" subtitle="대화마다 전용 예산이 있고, 누적 결제가 예산을 넘으면 서명 전에 SCOPE_BUDGET 으로 차단됩니다">
+              <Card title="Budget scopes" subtitle="Each conversation has its own budget; once total payments would exceed it, signing is blocked with SCOPE_BUDGET">
                 <BudgetList
                   budgets={overview.budgets ?? []}
                   currentSessionId={from}
@@ -478,7 +482,7 @@ export default function GuardPage() {
                 />
               </Card>
             ) : (
-              <PageLoader label="예산을 불러오는 중…" />
+              <PageLoader label="Loading budgets…" />
             ))}
         </TabPanel>
       )}

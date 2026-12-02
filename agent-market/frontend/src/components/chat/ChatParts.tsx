@@ -14,24 +14,24 @@ export function ProtocolBadges({ llmModel }: { llmModel: string | null }) {
   const { system, gatewayUrl } = useSystem();
   const available = system ? system.llm.available && !system.llm.disabled : true;
   const model = llmModel ?? system?.llm.model ?? "gemma4";
-  const short = model === "rule-based-fallback" ? "규칙 기반 폴백" : model.split(":")[0];
+  const short = model === "rule-based-fallback" ? "Rule-based fallback" : model.split(":")[0];
   return (
-    <div className="proto-badges" aria-label="사용 중인 프로토콜">
+    <div className="proto-badges" aria-label="Protocols in use">
       <span
         className={available && model !== "rule-based-fallback" ? "proto-badge" : "proto-badge is-warn"}
-        title={`사용자 에이전트 LLM: ${model} — OpenAI 호환 Chat Completions API 로 호출`}
+        title={`Delego LLM: ${model} — called over the OpenAI-compatible Chat Completions API`}
       >
-        <span className="proto-key">LLM</span> {short} · OpenAI 호환 API
+        <span className="proto-key">LLM</span> {short} · OpenAI-compatible API
       </span>
-      <Link to="/standards/mandatepay" className="proto-badge" title="스킬 구매: MCP tools/call + MandatePay 결제 확장 (org.hsp2026/mandatepay v0.1)">
-        <span className="proto-key">Protocol</span> MCP + MandatePay
+      <Link to="/standards/mandatepay" className="proto-badge" title="Delegation: A2A message/send to AgentPort agents · Payment: A2A x402 extension + MandatePay (org.hsp2026/mandatepay v0.1)">
+        <span className="proto-key">Protocol</span> A2A + x402
       </Link>
       <a
         href={`${gatewayUrl}/`}
         target="_blank"
         rel="noopener noreferrer"
         className="proto-badge"
-        title={`정산: HSP Gateway (${system?.hsp.mode ?? "sandbox"}) — Cart Mandate → Payment Mandate → 온체인`}
+        title={`Settlement: HSP Gateway (${system?.hsp.mode ?? "sandbox"}) — Cart Mandate → Payment Mandate → on chain`}
       >
         <span className="proto-key">Settlement</span> HSP
       </a>
@@ -41,10 +41,10 @@ export function ProtocolBadges({ llmModel }: { llmModel: string | null }) {
 
 export function SpendCard({ items, total }: { items: SpendItem[]; total: string | null }) {
   return (
-    <article className="spend-card" aria-label="지출 요약">
+    <article className="spend-card" aria-label="Spend summary">
       <header className="spend-head">
         <span>
-          <span aria-hidden="true">💳</span> 이번 요청 지출 요약 <span className="muted small">(HSP 영수증 기준)</span>
+          <span aria-hidden="true">💳</span> Spend summary for this request <span className="muted small">(based on HSP receipts)</span>
         </span>
         <Money value={total ?? "0"} strong />
       </header>
@@ -55,7 +55,7 @@ export function SpendCard({ items, total }: { items: SpendItem[]; total: string 
             <li key={`${it.call_id ?? it.tx_hash ?? i}`}>
               <span className="spend-agent">{it.agent ?? it.agent_id}</span>
               <Badge tone={s.tone}>{s.label}</Badge>
-              {it.refunded && <Badge tone="warning">환불됨</Badge>}
+              {it.refunded && <Badge tone="warning">Refunded</Badge>}
               <Money value={it.amount} />
               <TxHash hash={it.tx_hash} flowId={it.flow_id} />
             </li>
@@ -75,10 +75,10 @@ export function BudgetGauge({ budget }: { budget: Budget | null }) {
   return (
     <div
       className="budget-gauge"
-      title={`세션 예산(가드 scope): 사용 ${formatUsd(budget.spent_usd)} / 한도 ${formatUsd(budget.limit_usd)} · 남은 ${formatUsd(budget.remaining_usd)}`}
+      title={`Conversation budget (guard scope): spent ${formatUsd(budget.spent_usd)} / limit ${formatUsd(budget.limit_usd)} · ${formatUsd(budget.remaining_usd)} left`}
     >
       <div className="budget-text">
-        <span className="budget-label">세션 예산</span>
+        <span className="budget-label">Conversation budget</span>
         <span>
           <Money value={budget.spent_usd} strong /> <span className="muted">/ {formatUsd(budget.limit_usd)}</span>
         </span>
@@ -86,7 +86,7 @@ export function BudgetGauge({ budget }: { budget: Budget | null }) {
       <div
         className="budget-bar"
         role="progressbar"
-        aria-label="세션 예산 사용률"
+        aria-label="Conversation budget used"
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={Math.round(pct)}
@@ -140,9 +140,9 @@ export function Composer({
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={onKeyDown}
         placeholder={placeholder}
-        aria-label="메시지 입력 (Enter 전송, Shift+Enter 줄바꿈)"
+        aria-label="Message (Enter to send, Shift+Enter for a new line)"
       />
-      <button type="submit" className="send-btn" disabled={busy || !value.trim()} aria-label="보내기">
+      <button type="submit" className="send-btn" disabled={busy || !value.trim()} aria-label="Send">
         {busy ? <span className="spinner" style={{ width: 16, height: 16 }} aria-hidden="true" /> : <span aria-hidden="true">↑</span>}
       </button>
     </form>

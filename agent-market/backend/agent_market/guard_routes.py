@@ -1,4 +1,4 @@
-"""User-facing Spend Guard endpoints of the conversational agent (대화형 에이전트 › 지출 가드).
+"""User-facing Spend Guard endpoints (Delego › Spend policy · Wallet · Spend Guard console).
 
 Everything here is scoped to the signed-in user's custodied agent wallet. The chat agent itself only *reads* this
 state (``spend_guard_status`` tool); changing the policy, freezing the wallet and approving payments are human-only
@@ -27,11 +27,12 @@ EDITABLE = ("enabled", "max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd",
             "skill_rules", "default_skill_action", "channel_rules", "time_window")
 NULLABLE = ("monthly_limit_usd", "require_approval_over_usd", "time_window")
 CHANNEL_HELP = {
-    "chat": "이 사이트의 대화형 에이전트(gemma4)가 스킬을 살 때",
-    "mcp": "Claude 같은 외부 MCP 호스트가 내 토큰으로 위임 결제할 때",
-    "openai": "OpenAI 호환 API(/v1)로 내 토큰을 써서 결제할 때",
-    "web": "웹 화면의 체험 콘솔에서 직접 결제할 때",
-    "api": "그 밖의 HTTP API 호출로 결제할 때",
+    "chat": "When Delego chat (web app or OpenAI-compatible agent model) pays AgentPort agents for delegated work",
+    "a2a": "When an external agent calls Delego over A2A and Delego pays on its behalf",
+    "mcp": "When an external MCP host such as Claude pays on your behalf with your token",
+    "openai": "When you pay for skill/* models on the OpenAI-compatible API (/v1) with your token",
+    "web": "When you pay directly from the Call console in the AgentPort web app",
+    "api": "When you pay through any other HTTP API call",
 }
 
 
@@ -102,7 +103,7 @@ def policy_update(body: PolicyIn) -> dict[str, Any]:
             upd[k] = seen
     for k in ("max_cart_ttl_sec", "min_remaining_sec", "velocity_max_tx", "velocity_window_sec"):
         if k in upd and int(upd[k]) < 1:
-            raise HTTPException(400, f"{k} 는 1 이상이어야 합니다")
+            raise HTTPException(400, f"{k} must be at least 1")
     return upd
 
 
@@ -128,14 +129,14 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
         if not row:
             row = chat.db.one("SELECT a.id, a.name, a.category FROM paywall_orders o JOIN agents a ON a.id = o.sku "
                               "WHERE o.flow_id = ?", (flow_id,))
-        return {"agent_id": row["id"], "agent_name": row["name"], "category": row["category"] or "기타"} if row else None
+        return {"agent_id": row["id"], "agent_name": row["name"], "category": row["category"] or "Other"} if row else None
 
     guard.item_resolver = resolve_item
 
     def saved_policy(user: dict[str, Any]) -> SpendPolicy:
         w = guard.wallet_row(user["wallet_id"])
         if not w:
-            raise HTTPException(404, "지갑을 찾을 수 없습니다")
+            raise HTTPException(404, "Wallet not found")
         return SpendPolicy(**loads(w["policy"]))
 
     def merged_policy(user: dict[str, Any], partial: dict[str, Any] | None) -> SpendPolicy:
@@ -143,7 +144,7 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
         try:
             return SpendPolicy(**{**base, **(partial or {})})
         except ValueError as e:
-            raise HTTPException(400, f"정책 값이 올바르지 않습니다: {e}") from e
+            raise HTTPException(400, f"Invalid policy value: {e}") from e
 
     def check_targets(rules: list[dict[str, Any]] | None) -> None:
         if not rules:
@@ -154,9 +155,9 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
         for r in rules:
             v = str(r.get("value") or "")
             if r.get("match") == "agent" and v not in ids:
-                raise HTTPException(400, f"마켓에 없는 에이전트입니다: {v}")
+                raise HTTPException(400, f"Agent not found in the market: {v}")
             if r.get("match", "category") == "category" and v not in cats:
-                raise HTTPException(400, f"마켓에 없는 카테고리입니다: {v}")
+                raise HTTPException(400, f"Category not found in the market: {v}")
 
     def sessions_by_scope(user_id: str) -> dict[str, dict[str, Any]]:
         return {s["scope_id"]: s for s in chat.sessions(user_id) if s.get("scope_id")}
@@ -171,15 +172,15 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
         try:
             d = guard.decision_view(decision_id)
         except GuardHttpError as e:
-            raise HTTPException(404, "가드 결정을 찾을 수 없습니다") from e
+            raise HTTPException(404, "Guard decision not found") from e
         if d["wallet_id"] != user["wallet_id"]:
-            raise HTTPException(404, "가드 결정을 찾을 수 없습니다")
+            raise HTTPException(404, "Guard decision not found")
         return d
 
     async def wallet_view(user: dict[str, Any]) -> dict[str, Any]:
         w = guard.wallet_row(user["wallet_id"])
         if not w:
-            raise HTTPException(404, "지갑을 찾을 수 없습니다")
+            raise HTTPException(404, "Wallet not found")
         view = guard.wallet_view(w)
         view["balances"] = await guard.balances(w["address"])
         return view
@@ -213,7 +214,7 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
         if session_id:
             s = chat.session(session_id, user["id"])
             if not s:
-                raise HTTPException(404, "대화를 찾을 수 없습니다")
+                raise HTTPException(404, "Conversation not found")
             scope_id = s["scope_id"]
         index = sessions_by_scope(user["id"])
         rows = guard.decisions(None, wallet_id=user["wallet_id"], result=result or None, scope_id=scope_id or None,
@@ -234,12 +235,12 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
     async def me_policy(body: PolicyIn, user: dict = Depends(human)) -> dict:
         upd = policy_update(body)
         if not upd:
-            raise HTTPException(400, "변경할 정책 항목이 없습니다")
+            raise HTTPException(400, "No policy fields to change")
         check_targets(upd.get("skill_rules"))
         try:
             guard.set_policy(user["wallet_id"], upd)
         except ValueError as e:  # pydantic ValidationError (bad amount, negative limit…)
-            raise HTTPException(400, f"정책 값이 올바르지 않습니다: {e}") from e
+            raise HTTPException(400, f"Invalid policy value: {e}") from e
         return await wallet_view(user)
 
     # ------------------------------------------------------------ policy studio (natural language + preview)
@@ -252,7 +253,7 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
             llm_ok = await llm.available()
         except Exception:  # noqa: BLE001
             llm_ok = False
-        scope_rules = [r for r in RULES if r["group"] in ("범위", "방식", "한도", "승인")]
+        scope_rules = [r for r in RULES if r["group"] in ("Scope", "Method", "Limits", "Approval")]
         return {"wallet": wallet, "policy": wallet["policy"],
                 "default_policy": guard.default_policy("agent", user_policy).model_dump(),
                 "describe": policy_nl.describe(wallet["policy"], cat), "catalog": cat,
@@ -275,8 +276,9 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
         w = guard.wallet_row(user["wallet_id"])
         assert w
         await guard.sync_merchants(force=not guard.merchants())
-        m = guard.merchant("Agent Market") or next(iter(guard.merchants()), None)
-        merchant = m["name"] if m else "Agent Market"
+        ours = (user_policy.get("allowed_merchants") or ["AgentPort"])[0]
+        m = guard.merchant(ours) or next(iter(guard.merchants()), None)
+        merchant = m["name"] if m else ours
         pay_to = (m.get("pay_to") or ["0x" + "0" * 40])[0] if m else "0x" + "0" * 40
         probe = PaymentIntent(kind="payment", payer=w["address"], merchant_name=merchant, pay_to=pay_to,
                               amount_usd="0.01", token="USDC", network="hashkey-testnet")
@@ -313,10 +315,11 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
     async def decide(approval_id: str, approve: bool, note: str, user: dict[str, Any]) -> dict[str, Any]:
         a = guard.db.one("SELECT * FROM approvals WHERE id = ?", (approval_id,))
         if not a or a["wallet_id"] != user["wallet_id"]:
-            raise HTTPException(404, "승인 요청을 찾을 수 없습니다")
+            raise HTTPException(404, "Approval request not found")
         if a["status"] != "pending":  # approved / rejected (incl. withdrawn after an agent's wait) / expired
-            label = {"approved": "승인됨", "rejected": "거절·철회됨", "expired": "만료됨"}.get(a["status"], a["status"])
-            raise HTTPException(409, f"이미 처리된 승인 요청입니다 ({label})")
+            label = {"approved": "approved", "rejected": "rejected or withdrawn",
+                     "expired": "expired"}.get(a["status"], a["status"])
+            raise HTTPException(409, f"This approval request was already handled ({label})")
         try:
             _status, out = await guard.decide_approval({"name": a["project"]}, approval_id, approve, note,
                                                        user["username"])
@@ -326,10 +329,10 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
 
     @router.post("/api/v1/me/approvals/{approval_id}/approve")
     async def me_approve(approval_id: str, body: NoteIn, user: dict = Depends(human)) -> dict:
-        return await decide(approval_id, True, body.note or f"{user['username']} 승인", user)
+        return await decide(approval_id, True, body.note or f"Approved by {user['username']}", user)
 
     @router.post("/api/v1/me/approvals/{approval_id}/reject")
     async def me_reject(approval_id: str, body: NoteIn, user: dict = Depends(human)) -> dict:
-        return await decide(approval_id, False, body.note or f"{user['username']} 거절", user)
+        return await decide(approval_id, False, body.note or f"Rejected by {user['username']}", user)
 
     return router

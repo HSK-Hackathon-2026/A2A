@@ -1,4 +1,10 @@
-"""Agent Market HTTP API."""
+"""AgentPort + Delego HTTP API — two services on one origin.
+
+AgentPort (``/``): the gateway to the agent economy — agent market, registration, A2A · MCP · OpenAI-compatible
+bindings, the MandatePay standard, provider settlement and per-account wallets.
+Delego (``/delego``): the user's AI agent — it delegates to AgentPort agents over A2A, pays within the spend policy of
+its built-in guard, and is itself reachable over A2A (``/a2a/delego``).
+"""
 from __future__ import annotations
 
 import asyncio
@@ -29,19 +35,23 @@ from hspkit.util import env_int, iso_now
 from hspkit.web import mount_spa
 from pydantic import BaseModel, StrictInt
 
+from .a2a_agentport import AgentPortA2A
 from .agent import UserAgent
+from .agents import PROVIDERS
 from .auth import CSRF_COOKIE, SESSION_COOKIE, SESSION_DAYS, TOKEN_TTL_DAYS, Auth
 from .calls import CallJobs
 from .chat import ChatService
+from .delego import DelegoService
 from .demo_sellers import ChainData, seed_demo_sellers
 from .demo_sellers import build_router as build_demo_router
 from .guard import RULES, EmbeddedGuard
 from .guard_routes import build_router as build_guard_router
 from .http_agent import verify_market_signature
-from .market import MERCHANT_KEY, Market
+from .market import LEGACY_MERCHANT_NAMES, MERCHANT_KEY, MERCHANT_NAME, MERCHANT_PREFIX, Market
 from .mcp_bridge import MarketBackend
 from .mcp_rail import McpRail
 from .mcp_server import build_server, sync_skills
+from .migrate_en import migrate_guard, migrate_market
 from .openai_api import build_router as build_openai_router
 from .reputation_service import Reputation
 from .sandbox_runner import PYTHON_TEMPLATE, check_code, run_python_agent
@@ -54,7 +64,7 @@ SPEC_PATH = ROOT.parent / "docs" / "standards" / "MandatePay-v0.1.md"
 EXAMPLE_HTTP_SECRET = "demo-endpoint-secret"
 
 USER_POLICY = {"max_per_tx_usd": "1.00", "daily_limit_usd": "10.00", "require_approval_over_usd": "0.08",
-               "allowed_merchants": ["Agent Market"], "max_cart_ttl_sec": 3600, "velocity_max_tx": 20}
+               "allowed_merchants": [MERCHANT_NAME], "max_cart_ttl_sec": 3600, "velocity_max_tx": 20}
 
 
 class SignupIn(BaseModel):
@@ -230,9 +240,12 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     public = (public_url or os.environ.get("PUBLIC_URL") or f"http://localhost:{port}").rstrip("/")
     gateway = (gateway_url or os.environ.get("HSP_GATEWAY_URL") or "http://localhost:4000").rstrip("/")
     mode = os.environ.get("HSP_MODE", "sandbox")
+    merchant_name = os.environ.get("HSP_MERCHANT_NAME") or MERCHANT_NAME
+    user_policy = {**USER_POLICY, "allowed_merchants": [merchant_name]}
     db = Database(data / "market.db", SCHEMA)
-    # Spend Guard built into the conversational agent: key custody + policy check before every signature,
-    # human approvals and the decision log, running in this process (no separate service).
+    # Spend Guard built into Delego: custody of the account wallet + policy check before every signature (every
+    # channel: Delego, A2A, MCP, OpenAI API, AgentPort web console, HTTP API), human approvals and the decision log,
+    # running in this process (no separate service).
     guard = EmbeddedGuard(data / "guard", gateway, mode)
     rt = HspRuntime("agent-market", data, public, guard=guard.client("agent-market"), gateway_url=gateway, mode=mode)
     llm = LlmClient()
@@ -257,53 +270,67 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     async def ensure_user_wallet(u: dict[str, Any]) -> dict[str, Any]:
         if u.get("wallet_id") and guard.guard.wallet_row(u["wallet_id"]):
             return u
-        w = await rt.agent_wallet(f"user:{u['id']}", f"{u['username']} 사용자 에이전트 지갑", kind="agent",
-                                  policy=USER_POLICY, fund={"USDC": "20"}, owner=u["username"])
+        w = await rt.agent_wallet(f"user:{u['id']}", f"{u['username']} agent wallet", kind="agent",
+                                  policy=user_policy, fund={"USDC": "20"}, owner=u["username"])
         db.update("users", "id", u["id"], {"wallet_id": w["id"], "wallet_address": w["address"]})
         return auth.user(u["id"])  # type: ignore[return-value]
 
-    # MandatePay: MCP server (protocol binding) + gemma4 user agent (MCP client) + OpenAI-compatible API (API binding)
+    # MandatePay bindings: A2A (AgentPort agents as A2A agents) + MCP server + OpenAI-compatible API
     backend = MarketBackend(db=db, market=market, calls=calls, rt=rt, auth=auth, self_url=public, public_url=public,
+                            merchant_name=merchant_name,
                             ensure_wallet=ensure_user_wallet)
     mcp_server = build_server(backend)
     mcp_app = mcp_server.streamable_http_app(streamable_http_path="/mcp")
-    agent_runtime = UserAgent(llm, rt, f"{public}/mcp")
+    agentport_a2a = AgentPortA2A(db=db, market=market, backend=backend, public_url=public)
+    # Delego: LLM over the OpenAI-compatible API, delegation to AgentPort agents over A2A (the registry at /a2a/agents)
+    agent_runtime = UserAgent(llm, rt, public)
     chat = ChatService(db, rt, agent_runtime)
+    delego = DelegoService(db=db, chat=chat, auth=auth, ensure_wallet=ensure_user_wallet, public_url=public)
+
+    # demo agents a user published (one Python upload, one external HTTP API); also the reference for migrate_en
+    seed_agents: dict[str, dict[str, Any]] = {
+        "word-stats": {
+            "kind": "python", "id": "word-stats", "name": "Word stats (Python upload)", "category": "Data",
+            "summary": "Counts the characters and words in a text and lists the top words. An example of a Python agent "
+                       "uploaded by a user.",
+            "description": "An agent uploaded as Python code. It runs in the market's isolated sandbox (no network, only "
+                           "part of the standard library allowed).",
+            "tags": ["python", "text", "statistics"], "pricing": {"model": "per_call", "price": "0.005"},
+            "sample_input": {"text": "Agents pay other agents. Payments are settled on HSP."},
+            "input_schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}},
+            "provider_name": "Community Dev"},
+        "unit-converter": {
+            "kind": "http", "id": "unit-converter", "name": "Unit converter (API)", "category": "Utility",
+            "summary": "Converts units of length, weight and temperature. An example of an agent registered as an "
+                       "external HTTP endpoint.",
+            "description": "An example of a provider-run HTTP API published on the market. Once the payment is confirmed, "
+                           "the market calls the endpoint with an HMAC signature header.",
+            "tags": ["api", "conversion"], "pricing": {"model": "per_call", "price": "0.002"},
+            "sample_input": {"value": 12, "from": "in", "to": "cm"},
+            "input_schema": {"type": "object", "required": ["value", "from", "to"], "properties": {
+                "value": {"type": "number"}, "from": {"type": "string"}, "to": {"type": "string"}}},
+            "endpoint": f"{public}/examples/agents/unit-convert", "endpoint_secret": EXAMPLE_HTTP_SECRET,
+            "provider_name": "Community Dev"},
+    }
 
     async def seed_demo() -> None:
-        for username, pw, name, role in (("demo", "demo1234", "데모 사용자", "user"),
+        for username, pw, name, role in (("demo", "demo1234", "Demo user", "user"),
                                          ("provider", "provider1234", "Community Dev", "provider"),
-                                         ("admin", "admin1234", "운영자", "admin")):
+                                         ("admin", "admin1234", "Operator", "admin")):
             u = auth.by_username(username) or auth.create_user(username, pw, name, role)
             await ensure_user_wallet(auth.user(u["id"]))  # type: ignore[arg-type]
         prov = auth.user(auth.by_username("provider")["id"])  # type: ignore[index]
         assert prov
-        if not db.one("SELECT 1 FROM agents WHERE id = 'word-stats'"):
+        for aid, spec in seed_agents.items():
+            if db.one("SELECT 1 FROM agents WHERE id = ?", (aid,)):
+                continue
+            body = dict(spec)
+            if body["kind"] == "python":
+                body["code"] = (EXAMPLES / "word_stats.py").read_text(encoding="utf-8")
             try:
-                await market.register(prov, {
-                    "kind": "python", "id": "word-stats", "name": "단어 통계 (Python 업로드)", "category": "데이터",
-                    "summary": "텍스트의 글자·단어 수와 상위 단어를 계산합니다. 사용자가 업로드한 Python 에이전트 예시.",
-                    "description": "Python 코드로 업로드된 에이전트입니다. 마켓의 격리 샌드박스(네트워크 차단, 표준 라이브러리 일부만 허용)에서 실행됩니다.",
-                    "tags": ["python", "텍스트", "통계"], "pricing": {"model": "per_call", "price": "0.005"},
-                    "sample_input": {"text": "에이전트가 에이전트에게 결제합니다. 결제는 HSP 로 정산됩니다."},
-                    "input_schema": {"type": "object", "required": ["text"], "properties": {"text": {"type": "string"}}},
-                    "code": (EXAMPLES / "word_stats.py").read_text(encoding="utf-8"), "provider_name": "Community Dev"})
+                await market.register(prov, body)
             except HTTPException as e:
-                log.warning("seed python agent failed: %s", e.detail)
-        if not db.one("SELECT 1 FROM agents WHERE id = 'unit-converter'"):
-            try:
-                await market.register(prov, {
-                    "kind": "http", "id": "unit-converter", "name": "단위 변환 (API 등록)", "category": "유틸리티",
-                    "summary": "길이·무게·온도 단위를 변환합니다. 외부 HTTP 엔드포인트로 등록된 에이전트 예시.",
-                    "description": "공급자가 직접 운영하는 HTTP API 를 마켓에 등록한 예시입니다. 마켓은 결제 확인 후 HMAC 서명 헤더와 함께 엔드포인트를 호출합니다.",
-                    "tags": ["api", "변환"], "pricing": {"model": "per_call", "price": "0.002"},
-                    "sample_input": {"value": 12, "from": "in", "to": "cm"},
-                    "input_schema": {"type": "object", "required": ["value", "from", "to"], "properties": {
-                        "value": {"type": "number"}, "from": {"type": "string"}, "to": {"type": "string"}}},
-                    "endpoint": f"{public}/examples/agents/unit-convert", "endpoint_secret": EXAMPLE_HTTP_SECRET,
-                    "provider_name": "Community Dev"})
-            except HTTPException as e:
-                log.warning("seed http agent failed: %s", e.detail)
+                log.warning("seed %s agent failed: %s", body["kind"], e.detail)
 
     async def housekeeping() -> None:
         while True:
@@ -349,8 +376,20 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         guard.start()
-        await rt.start([MerchantSpec(MERCHANT_KEY, "Agent Market", prefix="AM", confirmation="payment-included",
-                                     default_ttl=1800)])
+        # English-only release: system-written values stored in Korean by earlier releases (idempotent)
+        moved_en = {**migrate_market(db, seeds=seed_agents, providers=PROVIDERS,
+                                    seed_code={"word-stats": (EXAMPLES / "word_stats.py").read_text(encoding="utf-8")}),
+                    **migrate_guard(guard.guard.db)}
+        if any(moved_en.values()):
+            log.info("carried stored values over to English: %s", {k: v for k, v in moved_en.items() if v})
+        # the HSP merchant was renamed (Agent Market → AgentPort): carry spend policies and the treasury label over
+        # before the first payment; the gateway record itself is renamed in place by rt.start (same app_key)
+        moved = guard.guard.rename_merchant(LEGACY_MERCHANT_NAMES, merchant_name)
+        if any(moved.values()):
+            log.info("merchant renamed to %s: %s", merchant_name, moved)
+        await rt.start([MerchantSpec(MERCHANT_KEY, merchant_name, prefix=MERCHANT_PREFIX, confirmation="payment-included",
+                                     default_ttl=1800, previous_names=LEGACY_MERCHANT_NAMES)])
+        await guard.guard.sync_merchants(force=True)      # sandbox: the directory now shows the renamed merchant
         if rt.mode == "live":
             # HSP has no merchant directory: the guard trusts our own merchant key and treasury
             for pw in rt.paywalls.values():
@@ -393,8 +432,9 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         await rt.stop()
         await guard.stop()
 
-    app = FastAPI(title="Agent Market", version="1.0.0", lifespan=lifespan,
-                  description="Pay-per-call AI agent marketplace on HSP (x402 / AP2 mandates).")
+    app = FastAPI(title="AgentPort · Delego", version="1.0.0", lifespan=lifespan,
+                  description="AgentPort — The Gateway to Agent Economy (A2A · MCP · OpenAI-compatible bindings, "
+                              "pay-per-call on HSP) and Delego, the A2A AI agent service on top of it.")
     app.state.market = market
     app.state.reputation = reputation
     app.state.mcp_rail = rail
@@ -407,7 +447,13 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     app.include_router(build_openai_router(market=market, backend=backend, chat=chat, auth=auth,
                                            ensure_wallet=ensure_user_wallet, llm=llm))
     app.include_router(build_guard_router(embedded=guard, auth=auth, chat=chat, ensure_wallet=ensure_user_wallet,
-                                          user_policy=USER_POLICY, gateway_url=rt.gateway_url))
+                                          user_policy=user_policy, gateway_url=rt.gateway_url))
+    app.include_router(agentport_a2a.router())
+
+    def read_scope(request: Request) -> dict[str, Any]:
+        return auth.require_scope(request, "read")
+
+    app.include_router(delego.router(read_scope))
 
     # authority levels (auth.py): read → pay (API token scopes) → human session (+CSRF on cookies) → admin
     def current(request: Request) -> dict[str, Any]:
@@ -446,22 +492,26 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     @app.get("/api/v1/system")
     async def system() -> dict:
         await llm.available()
-        return {"hsp": {"mode": rt.mode, "gateway_url": rt.gateway_url, "merchant": "Agent Market",
+        pw = rt.paywalls.get(MERCHANT_KEY)
+        return {"hsp": {"mode": rt.mode, "gateway_url": rt.gateway_url,
+                        "merchant": pw.merchant.cfg.merchant_name if pw else merchant_name,
                         "treasury": rt.treasuries.get(MERCHANT_KEY, {}).get("address"),
                         "guard": {"embedded": True, "rules": len(RULES)}},
                 "settlement": {"auto": auto_settle["interval_sec"] > 0, **auto_settle},
+                "services": {
+                    "agentport": {"name": "AgentPort", "path": "/", "tagline": "The Gateway to Agent Economy",
+                                  "a2a": {"card": f"{public}/.well-known/agent-card.json", "registry": f"{public}/a2a/agents",
+                                          "gateway": f"{public}/a2a"},
+                                  "mcp": f"{public}/mcp", "openai": f"{public}/v1"},
+                    "delego": {"name": "Delego", "path": "/delego", "tagline": "Think, Delegate, and Execute",
+                               "model": "delego/auto",
+                               "a2a": {"card": f"{public}/a2a/delego/.well-known/agent-card.json",
+                                       "endpoint": f"{public}/a2a/delego"}}},
                 "llm": llm.info(), "stats": market.stats(), "public_url": public}
 
     @app.get("/.well-known/agent-card.json")
     async def agent_card() -> dict:
-        return {"name": "Agent Market", "description": "Pay-per-call AI agent marketplace settled on HSP",
-                "url": public, "payment": {"protocol": "MandatePay 0.1 (org.hsp2026/mandatepay) · x402 v2 · AP2 mandates",
-                                           "mcp": f"{public}/mcp", "openai": f"{public}/v1",
-                                           "headers": ["PAYMENT-REQUIRED", "PAYMENT-SIGNATURE", "PAYMENT-RESPONSE",
-                                                       "X-HSP-Payment"],
-                                           "network": "hashkey-testnet", "assets": ["USDC", "USDT"]},
-                "skills": [{"id": a["id"], "name": a["name"], "description": a["summary"], "price_list": a["price_list"],
-                            "invoke": f"{public}/api/v1/agents/{a['id']}/invoke"} for a in market.list_agents()]}
+        return agentport_a2a.gateway_card()
 
     # ------------------------------------------------------------ auth
     @app.post("/api/v1/auth/signup")
@@ -562,7 +612,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     async def test_code(body: CodeTestIn, user: dict = Depends(actor)) -> dict:
         issues = check_code(body.code)
         if issues:
-            return {"ok": False, "issues": issues, "error": "코드 정책 위반"}
+            return {"ok": False, "issues": issues, "error": "Code policy violation"}
         return await run_python_agent(body.code, body.input)
 
     @app.post("/api/v1/agents", status_code=201)
@@ -575,7 +625,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     async def patch_agent(agent_id: str, body: AgentPatch, user: dict = Depends(actor)) -> dict:
         a = market.agent(agent_id)
         if a["owner_user_id"] != user["id"]:
-            raise HTTPException(403, "본인이 등록한 에이전트만 수정할 수 있습니다")
+            raise HTTPException(403, "You can only edit agents you published")
         upd: dict[str, Any] = {}
         if body.status in ("active", "disabled"):
             upd["status"] = body.status
@@ -660,32 +710,32 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     async def mcp_config() -> dict:
         py = mcp_python
         q = shlex.quote(py)
-        env = {"AGENT_MARKET_URL": public, "AGENT_MARKET_TOKEN": "<발급한 토큰>"}
+        env = {"AGENT_MARKET_URL": public, "AGENT_MARKET_TOKEN": "<your token>"}
         return {
             "mcp_url": f"{public}/mcp",
             "openai_base_url": f"{public}/v1",
             "extension": {"identifier": "org.hsp2026/mandatepay", "version": "0.1", "spec": f"{public}/standards/mandatepay"},
             "claude_code": f"claude mcp add --transport http agent-market {public}/mcp "
-                           f"--header 'Authorization: Bearer <발급한 토큰>'",
+                           f"--header 'Authorization: Bearer <your token>'",
             "claude_desktop": {"mcpServers": {"agent-market": {"command": py, "args": ["-m", "agent_market.mcp_server"],
                                                                "env": env}}},
             "claude_code_stdio": f"claude mcp add agent-market --env AGENT_MARKET_URL={public} "
-                                 f"--env AGENT_MARKET_TOKEN='<발급한 토큰>' -- {q} -m agent_market.mcp_server",
+                                 f"--env AGENT_MARKET_TOKEN='<your token>' -- {q} -m agent_market.mcp_server",
             "openai_python": (
                 "from openai import OpenAI\n"
-                f"client = OpenAI(base_url=\"{public}/v1\", api_key=\"<발급한 토큰>\")\n"
+                f"client = OpenAI(base_url=\"{public}/v1\", api_key=\"<your token>\")\n"
                 "r = client.chat.completions.create(model=\"agent-market/auto\", "
-                "messages=[{\"role\": \"user\", \"content\": \"'안녕하세요'를 영어로 번역해줘\"}],\n"
+                "messages=[{\"role\": \"user\", \"content\": \"Translate 'Hello' into Korean\"}],\n"
                 "    extra_body={\"mandatepay\": {\"budget_usd\": \"0.50\"}})\n"
                 "print(r.choices[0].message.content, r.model_extra[\"mandatepay\"][\"totalUsd\"])"),
             "openai_curl_skill": (f"curl -i {public}/v1/chat/completions -H 'Content-Type: application/json' "
                                   "-d '{\"model\":\"skill/translator-lite\",\"messages\":[{\"role\":\"user\","
-                                  "\"content\":\"{\\\"text\\\":\\\"안녕하세요\\\",\\\"target_lang\\\":\\\"en\\\"}\"}]}'"),
+                                  "\"content\":\"{\\\"text\\\":\\\"Hello\\\",\\\"target_lang\\\":\\\"ko\\\"}\"}]}'"),
         }
 
     @app.get("/api/v1/standards/mandatepay")
     async def mandatepay_spec() -> dict:
-        text = SPEC_PATH.read_text(encoding="utf-8") if SPEC_PATH.exists() else "# MandatePay v0.1\n\n(명세 파일 없음)"
+        text = SPEC_PATH.read_text(encoding="utf-8") if SPEC_PATH.exists() else "# MandatePay v0.1\n\n(spec file not found)"
         return {"identifier": "org.hsp2026/mandatepay", "version": "0.1", "markdown": text}
 
     # ------------------------------------------------------------ provider / ledger
@@ -868,7 +918,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     async def chat_get(sid: str, user: dict = Depends(current)) -> dict:
         s = chat.session(sid, user["id"])
         if not s:
-            raise HTTPException(404, "대화를 찾을 수 없습니다")
+            raise HTTPException(404, "Conversation not found")
         assert rt.guard
         try:
             budget = await rt.guard.get_budget(s["scope_id"])
@@ -884,11 +934,11 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     @app.post("/api/v1/chat/sessions/{sid}/messages")
     async def chat_send(sid: str, body: ChatMsgIn, user: dict = Depends(actor)) -> dict:
         if not body.text.strip():
-            raise HTTPException(400, "메시지를 입력하세요")
+            raise HTTPException(400, "Enter a message")
         user = await ensure_user_wallet(user)
         s = chat.session(sid, user["id"])
         if not s:
-            raise HTTPException(404, "대화를 찾을 수 없습니다")
+            raise HTTPException(404, "Conversation not found")
         try:
             run = chat.start(user, text=body.text.strip(), session=s)
         except RuntimeError as e:
@@ -926,13 +976,13 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         elif f in factors and t in factors:
             out = v * factors[f] / factors[t]
         else:
-            raise HTTPException(400, f"지원하지 않는 단위: {f} → {t}")
+            raise HTTPException(400, f"Unsupported units: {f} → {t}")
         return {"output": {"value": v, "from": f, "to": t, "result": round(out, 6)}}
 
     if demo_sellers:
         app.state.chain_data = ChainData()
         app.include_router(build_demo_router(app.state.chain_data))
-    mount_spa(app, ROOT / "frontend" / "dist", "Agent Market")
+    mount_spa(app, Path(os.environ.get("AGENT_MARKET_DIST") or ROOT / "frontend" / "dist"), "AgentPort · Delego")
     return app
 
 

@@ -4,7 +4,7 @@ Usage::
 
     payer = GuardPayer(guard_client, wallet_id, scope_id="chat:123", approval_wait_sec=120)
     async with Client("http://localhost:4100/mcp", extensions=[MandatePayClient(payer, on_event=cb)]) as c:
-        result = await c.call_tool("skill_translator", {"text": "안녕", "target_lang": "en"})
+        result = await c.call_tool("skill_translator", {"text": "Hello", "target_lang": "ko"})
         result.meta[META_RECEIPT]   # HSP receipt
 
 When the server answers with the claimed ``payment-required`` result, the extension asks the
@@ -97,10 +97,10 @@ class GuardPayer:
         amount = requirement_amount_usd(required)
         ref = hsp_ref(required)
         if self.max_price_usd and to_decimal(amount) > to_decimal(self.max_price_usd):
-            await _emit(emit, "guard", "blocked", "클라이언트 가격 상한 초과",
-                        detail=f"${amount} > 상한 ${fmt_amount(self.max_price_usd)}")
-            return PayResult(Codes.PRICE_EXCEEDED, message=f"가격 ${amount} 이(가) 상한 ${fmt_amount(self.max_price_usd)} 을 넘습니다")
-        await _emit(emit, "guard", "running", "지출 정책 가드 검사 중", amount=amount)
+            await _emit(emit, "guard", "blocked", "Client price cap exceeded",
+                        detail=f"${amount} > cap ${fmt_amount(self.max_price_usd)}")
+            return PayResult(Codes.PRICE_EXCEEDED, message=f"Price ${amount} exceeds the cap ${fmt_amount(self.max_price_usd)}")
+        await _emit(emit, "guard", "running", "Checking the spend policy", amount=amount)
         try:
             auth = await self.guard.authorize(self.wallet_id, ref["flowId"], scope_id=self.scope_id, purpose=self.purpose,
                                               agent=self.agent, wait_for=self.wait_for,
@@ -108,12 +108,12 @@ class GuardPayer:
                                                        "tool": (call or {}).get("name"), "protocol": "mcp+mandatepay"})
         except PaymentBlocked as e:
             d = e.decision
-            await _emit(emit, "guard", "blocked", "정책 위반 — 서명 차단", detail=d.get("summary"),
+            await _emit(emit, "guard", "blocked", "Policy violation — not signed", detail=d.get("summary"),
                         decision_id=d.get("decision_id"), violations=d.get("violations"))
             return PayResult(Codes.POLICY_BLOCKED, decision=d, message=d.get("summary") or "blocked")
         except ApprovalPending as e:
             d = e.decision
-            await _emit(emit, "guard", "approval", "사람 승인 대기", detail=d.get("summary"),
+            await _emit(emit, "guard", "approval", "Waiting for human approval", detail=d.get("summary"),
                         decision_id=d.get("decision_id"), approval_id=d.get("approval_id"), amount=amount,
                         wait_sec=self.approval_wait_sec)
             if self.on_approval:
@@ -121,23 +121,23 @@ class GuardPayer:
                 if asyncio.iscoroutine(r):
                     await r
             if self.approval_wait_sec <= 0:
-                return PayResult(Codes.APPROVAL_REQUIRED, decision=d, message="사람 승인 대기 중")
+                return PayResult(Codes.APPROVAL_REQUIRED, decision=d, message="Waiting for human approval")
             res = await self._wait_approval(d, emit)
             if res.status != "paid":
                 return res
             auth = res.decision or {}
         except GuardError as e:
-            await _emit(emit, "guard", "failed", "가드 오류", detail=str(e))
+            await _emit(emit, "guard", "failed", "Guard error", detail=str(e))
             return PayResult("failed", message=str(e))
-        await _emit(emit, "guard", "done", "정책 검사 통과", detail=auth.get("summary"),
+        await _emit(emit, "guard", "done", "Policy check passed", detail=auth.get("summary"),
                     decision_id=auth.get("decision_id") or auth.get("id"), checks=auth.get("checks"))
-        await _emit(emit, "sign", "done", "Payment Mandate 지갑 서명 (EIP-712)", payer=auth.get("payer"),
+        await _emit(emit, "sign", "done", "Payment Mandate signed by the wallet (EIP-712)", payer=auth.get("payer"),
                     mandate_hash=auth.get("mandate_hash"), signature=(auth.get("signature") or "")[:20] + "…")
         pay = auth.get("payment") or {}
         if pay.get("status") == "payment-failed" or auth.get("execution_status") == "failed":
-            await _emit(emit, "hsp", "failed", "HSP 결제 실패", detail=pay.get("status_reason") or auth.get("error"))
+            await _emit(emit, "hsp", "failed", "HSP payment failed", detail=pay.get("status_reason") or auth.get("error"))
             return PayResult("failed", decision=auth, message=pay.get("status_reason") or "payment failed")
-        await _emit(emit, "hsp", "done", "HSP Gateway 검증·온체인 실행", hsp_status=pay.get("status"),
+        await _emit(emit, "hsp", "done", "HSP Gateway verified and executed on chain", hsp_status=pay.get("status"),
                     tx_hash=pay.get("tx_signature"), flow_id=ref.get("flowId"), block_number=pay.get("block_number"))
         payload = hsp_payment_payload(required, payment_id=ref.get("paymentId") or "", flow_id=ref.get("flowId") or "",
                                       tx_hash=pay.get("tx_signature"), payer=auth.get("payer") or pay.get("payer_address"),
@@ -150,27 +150,27 @@ class GuardPayer:
         while loop.time() < end:
             cur = await self.guard.get_decision(d["decision_id"])
             if cur.get("execution_status") == "executed":
-                await _emit(emit, "guard", "done", "사람 승인 완료", detail=cur.get("summary"))
+                await _emit(emit, "guard", "done", "Human approval granted", detail=cur.get("summary"))
                 return PayResult("paid", decision={**cur, "decision_id": cur.get("id")})
             if cur.get("result") in ("deny", "rejected") or cur.get("execution_status") in ("rejected", "failed", "blocked"):
-                await _emit(emit, "guard", "blocked", "승인 거절", detail=cur.get("summary"))
+                await _emit(emit, "guard", "blocked", "Approval rejected", detail=cur.get("summary"))
                 return PayResult(Codes.APPROVAL_REJECTED, decision=cur, message=cur.get("summary") or "rejected")
             await asyncio.sleep(1.0)
         # give up: withdraw the pending approval so a late click can never execute an orphan payment
         cur: dict[str, Any] = d
         if d.get("approval_id"):
             try:
-                cur = await self.guard.reject(d["approval_id"], f"승인 대기 시간 초과({int(self.approval_wait_sec)}초) — "
-                                                                "에이전트가 결제 요청을 취소함")
+                cur = await self.guard.reject(d["approval_id"], f"Approval timed out ({int(self.approval_wait_sec)}s) — "
+                                                                "the agent withdrew the payment request")
             except GuardError:
                 cur = await self.guard.get_decision(d["decision_id"])     # approved at the last moment?
                 if cur.get("execution_status") == "executed":
-                    await _emit(emit, "guard", "done", "사람 승인 완료", detail=cur.get("summary"))
+                    await _emit(emit, "guard", "done", "Human approval granted", detail=cur.get("summary"))
                     return PayResult("paid", decision={**cur, "decision_id": cur.get("id")})
-        await _emit(emit, "guard", "blocked", "승인 대기 시간 초과 — 승인 요청 취소",
-                    detail=f"{int(self.approval_wait_sec)}초 안에 승인되지 않아 서명하지 않았습니다")
+        await _emit(emit, "guard", "blocked", "Approval timed out — request withdrawn",
+                    detail=f"Not approved within {int(self.approval_wait_sec)}s, so nothing was signed")
         return PayResult(Codes.APPROVAL_TIMEOUT, decision={**cur, "approval_id": d.get("approval_id")},
-                         message="승인 대기 시간 초과 — 승인 요청을 취소했습니다")
+                         message="Approval timed out — the approval request was withdrawn")
 
 
 class LocalKeyPayer:
@@ -218,7 +218,7 @@ class LocalKeyPayer:
         ref = hsp_ref(required)
         amount = requirement_amount_usd(required)
         extra = accepted.get("extra") or {}
-        await _emit(emit, "guard", "running", "로컬 지출 정책 검사 중", amount=amount)
+        await _emit(emit, "guard", "running", "Checking the local spend policy", amount=amount)
         gateway = ref.get("gateway") or ""
         async with httpx.AsyncClient(timeout=self.timeout) as http:
             fr = await http.get(f"{gateway}/api/v1/payment/flow/{ref['flowId']}")
@@ -234,10 +234,10 @@ class LocalKeyPayer:
         if decision.result != "allow":
             # a local key has no human-approval channel: anything not plainly allowed is not signed
             viol = [v.model_dump() for v in decision.violations]
-            await _emit(emit, "guard", "blocked", "로컬 정책 위반 — 서명하지 않음", detail=decision.summary, violations=viol)
+            await _emit(emit, "guard", "blocked", "Local policy violation — not signed", detail=decision.summary, violations=viol)
             return PayResult(Codes.POLICY_BLOCKED, decision={"result": "deny", "summary": decision.summary, "violations": viol},
                              message=decision.summary)
-        await _emit(emit, "guard", "done", "로컬 정책 통과", detail=decision.summary)
+        await _emit(emit, "guard", "done", "Local policy passed", detail=decision.summary)
         async with httpx.AsyncClient(timeout=self.timeout) as http:
             r = await http.get(f"{gateway}/api/v1/payment/flow/{ref['flowId']}/typed-data",
                                params={"payer": self.address, "method_index": 0})
@@ -246,7 +246,7 @@ class LocalKeyPayer:
         signature = sign_typed_data(self.private_key, unsigned["typed_data"])
         signed = attach_signature(unsigned, signature)
         self.spent_today += to_decimal(amount)
-        await _emit(emit, "sign", "done", "Payment Mandate 로컬 서명 (EIP-712)", payer=self.address,
+        await _emit(emit, "sign", "done", "Payment Mandate signed locally (EIP-712)", payer=self.address,
                     mandate_hash=unsigned.get("mandate_hash"), signature=signature[:20] + "…")
         return PayResult("paid", payload=signed_mandate_payload(required, payment_mandate=signed, payer=self.address),
                          extra={"method_index": idx})
@@ -283,7 +283,7 @@ class MandatePayClient(ClientExtension):
         ref = hsp_ref(required)
         await self._log("in", "tools/call", r.model_dump(by_alias=True, exclude_none=True),
                         f"← payment-required ${amount} ({ref.get('merchant')})")
-        await _emit(self.on_event, "mandate", "done", "Cart Mandate 수신 (payment-required)", merchant=ref.get("merchant"),
+        await _emit(self.on_event, "mandate", "done", "Cart Mandate received (payment-required)", merchant=ref.get("merchant"),
                     amount=amount, flow_id=ref.get("flowId"), cart_mandate_id=ref.get("cartMandateId"),
                     cart_expiry=ref.get("cartExpiry"), items=ref.get("items"), tool=name)
         res = await self.payer.pay(required, call={"name": name, "arguments": args}, emit=self.on_event)
@@ -297,14 +297,14 @@ class MandatePayClient(ClientExtension):
                                                                             "approvalId": (res.decision or {}).get("approval_id")}})
         await self._log("out", "tools/call", {"name": name, "arguments": args, "_meta": {META_PAYMENT: res.payload}},
                         f"→ retry with _meta payment ({res.payload['payload']['type']})")
-        await _emit(self.on_event, "result", "running", "결제 증명과 함께 재호출", tool=name)
+        await _emit(self.on_event, "result", "running", "Retrying with payment proof", tool=name)
         final = await cctx.session.call_tool(name, args, read_timeout_seconds=cctx.read_timeout_seconds,
                                              meta={META_PAYMENT: res.payload})
         ok = isinstance(final, mt.CallToolResult) and not final.is_error
         rc = ((getattr(final, "meta", None) or {}) .get(f"{IDENTIFIER}/receipt") or {})
         await self._log("in", "tools/call", {"isError": getattr(final, "is_error", None), "_meta": getattr(final, "meta", None)},
                         "← result + receipt" if ok else "← error")
-        await _emit(self.on_event, "result", "done" if ok else "failed", "결과 수신" if ok else "결과 실패",
+        await _emit(self.on_event, "result", "done" if ok else "failed", "Result received" if ok else "Result failed",
                     tx_hash=rc.get("txHash"), hsp_status=rc.get("status"))
         return final  # type: ignore[return-value]
 

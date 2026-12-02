@@ -56,7 +56,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               {ICONS[t.tone]}
             </span>
             <span className="toast-msg">{t.message}</span>
-            <button type="button" className="toast-close" aria-label="알림 닫기" onClick={() => dismiss(t.id)}>
+            <button type="button" className="toast-close" aria-label="Dismiss notification" onClick={() => dismiss(t.id)}>
               ×
             </button>
           </div>

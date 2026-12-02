@@ -4,13 +4,13 @@ import { cx } from "./ui";
 
 /** Returns an error message when `text` is not a JSON object (empty allowed when `optional`). */
 export function jsonObjectError(text: string, optional = false): string | null {
-  if (!text.trim()) return optional ? null : "JSON 객체를 입력하세요";
+  if (!text.trim()) return optional ? null : "Enter a JSON object";
   try {
     const v: unknown = JSON.parse(text);
-    if (typeof v !== "object" || v === null || Array.isArray(v)) return "최상위 값은 JSON 객체({ … })여야 합니다";
+    if (typeof v !== "object" || v === null || Array.isArray(v)) return "The top-level value must be a JSON object ({ … })";
     return null;
   } catch (e) {
-    return e instanceof Error ? e.message : "JSON 형식 오류";
+    return e instanceof Error ? e.message : "Invalid JSON";
   }
 }
 
@@ -68,13 +68,13 @@ export function JsonEditor({
       <div className="json-editor-foot">
         {error ? (
           <span className="field-error" id={errId}>
-            JSON 오류: {error}
+            JSON error: {error}
           </span>
         ) : (
-          <span className="field-ok">{value.trim() ? "✓ 올바른 JSON" : "비워 두면 자동 생성"}</span>
+          <span className="field-ok">{value.trim() ? "✓ Valid JSON" : "Leave empty to generate automatically"}</span>
         )}
         <button type="button" className="link-btn" onClick={format} disabled={!!error || !value.trim()}>
-          정렬
+          Format
         </button>
       </div>
     </div>

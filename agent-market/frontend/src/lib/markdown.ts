@@ -30,7 +30,7 @@ function ensureHooks(): void {
 
 /**
  * CommonMark cannot close `**` when the closing run follows punctuation and precedes a letter,
- * which is very common in Korean (e.g. `**"Thank you"**입니다`). Convert such bold spans to
+ * which is very common in Korean (e.g. a particle written right after `**"Thank you"**`). Convert such bold spans to
  * <strong> outside code; the result is sanitized by DOMPurify afterwards.
  */
 function fixCjkEmphasis(md: string): string {
@@ -99,7 +99,7 @@ export function renderMarkdownDoc(md: string): { html: string; toc: TocItem[] } 
         const text = plainText(inner);
         const id = slugify(text, used);
         if (depth === 2 || depth === 3) toc.push({ id, text, depth });
-        const anchor = depth >= 2 ? `<a class="md-anchor" href="#${id}" aria-label="이 섹션 링크">#</a>` : "";
+        const anchor = depth >= 2 ? `<a class="md-anchor" href="#${id}" aria-label="Link to this section">#</a>` : "";
         return `<h${depth} id="${id}">${inner}${anchor}</h${depth}>\n`;
       },
     },

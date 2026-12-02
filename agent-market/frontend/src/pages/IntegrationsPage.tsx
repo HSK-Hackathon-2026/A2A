@@ -1,5 +1,5 @@
-// MCP · API 연동: the MandatePay standard, MCP connection (Streamable HTTP / stdio), the OpenAI-compatible API
-// with its priced models, and the three payment modes. Tokens and installed skills need a login.
+// Integrations (A2A · MCP · API): the MandatePay standard, A2A, MCP connection (Streamable HTTP / stdio), the
+// OpenAI-compatible API with its priced models, and the three payment modes. Tokens and installed agents need a login.
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { api, errorMessage } from "../api";
@@ -8,72 +8,77 @@ import { guardLink } from "../components/guard/links";
 import { Money } from "../components/Money";
 import { Alert, Badge, Button, Card, CopyButton, EmptyState, Field, LinkButton, PageLoader, Tabs } from "../components/ui";
 import { useAuth } from "../lib/auth";
+import { DELEGO } from "../lib/service";
+import { useSystem } from "../lib/system";
 import { formatDateTime, skillToolName, timeAgo } from "../lib/format";
 import { useAsync, useDocumentTitle } from "../lib/hooks";
 import { toMicro } from "../lib/pricing";
 import { useToast } from "../lib/toast";
 import type { ApiToken, InstalledAgent, McpConfig, OpenAIModel, TokenScope } from "../types";
 
-const TOKEN_PLACEHOLDER = "<발급한 토큰>";
+const TOKEN_PLACEHOLDER = "<your token>";
+// Token placeholder inside the backend's snippets (GET /api/v1/mcp/config). Matches any `<…token…>` wording, plus the
+// old Korean placeholder, so the issued token is filled in whichever form the backend sends.
+const TOKEN_PLACEHOLDER_RE = /<[\w -]*token[\w -]*>|<\uBC1C\uAE09\uD55C \uD1A0\uD070>/gi;
 
 const MCP_TOOLS: { name: string; paid?: boolean; delegated?: boolean; desc: string }[] = [
-  { name: "skill_<id>", paid: true, desc: "스킬마다 하나씩 있는 유료 도구 — _meta 에 MandatePay 가격표 (예: skill_image_gen)" },
-  { name: "market_call", paid: true, desc: "agent_id 로 아무 스킬이나 1회 구매·호출 (max_price_usd 상한)" },
-  { name: "market_search", desc: "스킬 검색 — 도구 이름, 요약, 가격표(수수료 포함)" },
-  { name: "market_agent_info", desc: "스킬 상세 — 설명, 입력 스키마, 샘플 입력, 가격표" },
-  { name: "market_quote", desc: "입력에 대한 정확한 견적 (결제 없음)" },
-  { name: "payment_status", desc: "승인 대기·처리 중인 결제의 결과 조회 (call_id / payment_id)" },
-  { name: "wallet_status", delegated: true, desc: "지갑 잔액, 24시간 지출, 가드 정책" },
-  { name: "spending_report", delegated: true, desc: "최근 유료 호출과 tx 해시, 가드 차단 내역" },
-  { name: "pending_approvals", delegated: true, desc: "사람 승인을 기다리는 결제 목록" },
-  { name: "market_install", delegated: true, desc: "스킬을 내 도구 목록에 설치 (delegated 호스트용), 호출당 상한" },
+  { name: "skill_<id>", paid: true, desc: "One paid tool per agent — MandatePay price list in _meta (e.g. skill_image_gen)" },
+  { name: "market_call", paid: true, desc: "Buy and call any agent once by agent_id (capped by max_price_usd)" },
+  { name: "market_search", desc: "Search agents — tool name, summary, price list (incl. fee)" },
+  { name: "market_agent_info", desc: "Agent details — description, input schema, sample input, price list" },
+  { name: "market_quote", desc: "Exact quote for an input (no payment)" },
+  { name: "payment_status", desc: "Result of a payment that is awaiting approval or in progress (call_id / payment_id)" },
+  { name: "wallet_status", delegated: true, desc: "Wallet balance, 24-hour spend, guard policy" },
+  { name: "spending_report", delegated: true, desc: "Recent paid calls with tx hashes, and guard blocks" },
+  { name: "pending_approvals", delegated: true, desc: "Payments awaiting human approval" },
+  { name: "market_install", delegated: true, desc: "Install an agent into your tool list (for delegated hosts), with a per-call cap" },
 ];
 
 const FLOW: { title: string; text: ReactNode }[] = [
-  { title: "tools/call", text: "클라이언트가 결제 정보 없이 유료 도구를 호출" },
-  { title: "payment-required", text: "x402 v2 PaymentRequired + 가맹점 서명 HSP Cart Mandate" },
-  { title: "지출 정책 가드", text: "한도·세션 예산·수신자·만료를 서명 전에 검사" },
-  { title: "EIP-712 서명", text: "통과하면 지갑이 Payment Mandate 에 서명" },
-  { title: "HSP 정산", text: "HSP Gateway 가 검증 후 온체인 실행" },
-  { title: "재호출 · 영수증", text: "_meta 결제 증명과 함께 재호출 → 결과 + HSP 영수증" },
+  { title: "tools/call", text: "The client calls a paid tool without payment details" },
+  { title: "payment-required", text: "x402 v2 PaymentRequired + merchant-signed HSP Cart Mandate" },
+  { title: "Spend Guard", text: "Checks limits, conversation budget, recipient and expiry before signing" },
+  { title: "EIP-712 signature", text: "If it passes, the wallet signs the Payment Mandate" },
+  { title: "HSP settlement", text: "HSP Gateway verifies it and executes on chain" },
+  { title: "Retry · Receipt", text: "Retry with the payment proof in _meta → result + HSP receipt" },
 ];
 
 const MODES: { id: string; who: string; signal: ReactNode; payer: string; guard: string }[] = [
   {
     id: "native",
-    who: "MandatePay 확장을 initialize 때 광고하는 클라이언트 (예: 이 마켓의 gemma4 에이전트)",
+    who: "Clients that advertise the MandatePay extension at initialize (e.g. this market's gemma4 agent)",
     signal: (
       <>
-        claimed 결과 <code className="mono-sm">org.hsp2026/mandatepay/payment-required</code> → 클라이언트가 직접 결제 후{" "}
-        <code className="mono-sm">_meta["org.hsp2026/mandatepay/payment"]</code> 로 재호출
+        A claimed <code className="mono-sm">org.hsp2026/mandatepay/payment-required</code> result → the client pays itself, then retries with{" "}
+        <code className="mono-sm">_meta["org.hsp2026/mandatepay/payment"]</code>
       </>
     ),
-    payer: "클라이언트 자신의 지갑 (가드 보관 지갑 또는 로컬 키)",
-    guard: "클라이언트 측 지출 정책 가드 / 로컬 정책",
+    payer: "The client's own wallet (guard-held wallet or local key)",
+    guard: "Client-side Spend Guard / local policy",
   },
   {
     id: "x402",
-    who: "확장이 없는 x402 v2 MCP 클라이언트",
+    who: "x402 v2 MCP clients without the extension",
     signal: (
       <>
-        <code className="mono-sm">isError</code> 결과의 structuredContent 가 PaymentRequired → <code className="mono-sm">_meta["x402/payment"]</code> 로
-        재호출, 응답 <code className="mono-sm">_meta["x402/payment-response"]</code>
+        An <code className="mono-sm">isError</code> result whose structuredContent is a PaymentRequired → retry with{" "}
+        <code className="mono-sm">_meta["x402/payment"]</code>; the response carries <code className="mono-sm">_meta["x402/payment-response"]</code>
       </>
     ),
-    payer: "클라이언트",
-    guard: "클라이언트 책임",
+    payer: "The client",
+    guard: "Up to the client",
   },
   {
     id: "delegated",
-    who: "Bearer 토큰으로 인증된, 확장이 없는 호스트 (Claude Desktop / Claude Code)",
-    signal: "결제 신호 없이 바로 결과 — 서버가 사용자 대신 결제하고 결과에 영수증(_meta)을 붙임",
-    payer: "서버가 사용자 보관 지갑으로",
-    guard: "서버 측 지출 정책 가드 (승인 필요 시 URL elicitation · payment_status)",
+    who: "Hosts without the extension, authenticated with a Bearer token (Claude Desktop / Claude Code)",
+    signal: "The result comes back directly with no payment signal — the server pays on the user's behalf and attaches the receipt (_meta)",
+    payer: "The server, from the user's custodial wallet",
+    guard: "Server-side Spend Guard (URL elicitation · payment_status when approval is needed)",
   },
 ];
 
 function withToken(s: string, token: string | null): string {
-  return token ? s.split(TOKEN_PLACEHOLDER).join(token) : s;
+  return token ? s.replace(TOKEN_PLACEHOLDER_RE, () => token) : s;
 }
 
 function CodeSnippet({ text, hint }: { text: string; hint?: ReactNode }) {
@@ -104,10 +109,10 @@ function CopyField({ label, value, hint }: { label: string; value: string; hint?
 }
 
 function TokenHint({ token }: { token: string | null }) {
-  if (token) return <p className="small success-text">발급한 토큰이 아래 명령과 설정에 채워져 있습니다.</p>;
+  if (token) return <p className="small success-text">Your issued token is filled into the commands and config below.</p>;
   return (
     <p className="small warning-text">
-      ⚠️ 아직 토큰이 없습니다. 토큰을 발급하면 <code className="mono-sm">{TOKEN_PLACEHOLDER}</code> 자리에 자동으로 채워집니다.
+      ⚠️ No token yet. Issue one and it replaces <code className="mono-sm">{TOKEN_PLACEHOLDER}</code> automatically.
     </p>
   );
 }
@@ -120,7 +125,7 @@ function McpSnippets({ cfg, token }: { cfg: McpConfig; token: string | null }) {
   return (
     <div className="snippets">
       <Tabs<McpTab>
-        label="MCP 클라이언트"
+        label="MCP client"
         value={tab}
         onChange={setTab}
         tabs={[
@@ -132,7 +137,7 @@ function McpSnippets({ cfg, token }: { cfg: McpConfig; token: string | null }) {
       {tab === "http" && (
         <CodeSnippet
           text={withToken(cfg.claude_code, token)}
-          hint={<>터미널에서 한 번 실행하면 Claude Code 가 Streamable HTTP 로 연결합니다. Bearer 토큰이 있으면 delegated 모드로 내 지갑에서 결제됩니다.</>}
+          hint={<>Run this once in a terminal and Claude Code connects over Streamable HTTP. With a Bearer token, calls are paid from your wallet in delegated mode.</>}
         />
       )}
       {tab === "desktop" && (
@@ -140,13 +145,13 @@ function McpSnippets({ cfg, token }: { cfg: McpConfig; token: string | null }) {
           text={desktop}
           hint={
             <>
-              <code className="mono-sm">claude_desktop_config.json</code> 의 <code className="mono-sm">mcpServers</code> 에 추가하고 Claude Desktop 을
-              재시작하세요. stdio 프록시가 <code className="mono-sm">{cfg.mcp_url}</code> 로 중계합니다.
+              Add this to <code className="mono-sm">mcpServers</code> in <code className="mono-sm">claude_desktop_config.json</code> and restart Claude
+              Desktop. A stdio proxy relays to <code className="mono-sm">{cfg.mcp_url}</code>.
             </>
           }
         />
       )}
-      {tab === "stdio" && <CodeSnippet text={withToken(cfg.claude_code_stdio, token)} hint="stdio 프록시를 Claude Code 에 등록합니다 (HTTP 연결이 어려울 때)." />}
+      {tab === "stdio" && <CodeSnippet text={withToken(cfg.claude_code_stdio, token)} hint="Registers the stdio proxy with Claude Code (when HTTP isn't an option)." />}
       <TokenHint token={token} />
     </div>
   );
@@ -158,7 +163,7 @@ function agentCurl(baseUrl: string, token: string | null): string {
   const body = {
     model: "agent-market/auto",
     stream: true,
-    messages: [{ role: "user", content: "'안녕하세요'를 영어로 번역해줘" }],
+    messages: [{ role: "user", content: "Translate 'Hello' into Korean" }],
     mandatepay: { budget_usd: "0.50", approval_wait_sec: 60 },
   };
   return [
@@ -174,13 +179,13 @@ function ApiSnippets({ cfg, token }: { cfg: McpConfig; token: string | null }) {
   return (
     <div className="snippets">
       <Tabs<ApiTab>
-        label="API 예제"
+        label="API examples"
         value={tab}
         onChange={setTab}
         tabs={[
           { id: "python", label: "Python (openai SDK)" },
-          { id: "stream", label: "curl · 에이전트 스트림" },
-          { id: "skill", label: "curl · 스킬 402" },
+          { id: "stream", label: "curl · Delego stream" },
+          { id: "skill", label: "curl · agent model 402" },
         ]}
       />
       {tab === "python" && (
@@ -188,8 +193,8 @@ function ApiSnippets({ cfg, token }: { cfg: McpConfig; token: string | null }) {
           text={withToken(cfg.openai_python, token)}
           hint={
             <>
-              공식 OpenAI SDK 그대로 씁니다. <code className="mono-sm">extra_body.mandatepay.budget_usd</code> 가 이번 요청의 지출 예산이고, 응답의{" "}
-              <code className="mono-sm">mandatepay</code> 필드에 영수증과 합계가 옵니다.
+              Use the official OpenAI SDK as is. <code className="mono-sm">extra_body.mandatepay.budget_usd</code> is the spend budget for this request,
+              and the response's <code className="mono-sm">mandatepay</code> field carries the receipts and the total.
             </>
           }
         />
@@ -199,8 +204,9 @@ function ApiSnippets({ cfg, token }: { cfg: McpConfig; token: string | null }) {
           text={agentCurl(cfg.openai_base_url, token)}
           hint={
             <>
-              SSE 로 <code className="mono-sm">choices[0].delta.content</code>(답변)와 <code className="mono-sm">mandatepay.event</code>(MCP·결제 이벤트)가
-              흐르고, 마지막 청크의 <code className="mono-sm">mandatepay.summary</code> 에 영수증이 옵니다. 대화형 에이전트 페이지가 이 방식입니다.
+              Over SSE, <code className="mono-sm">choices[0].delta.content</code> (the answer) and <code className="mono-sm">mandatepay.event</code> (MCP
+              and payment events) stream in, and the last chunk's <code className="mono-sm">mandatepay.summary</code> carries the receipts. Delego's chat
+              works this way.
             </>
           }
         />
@@ -210,9 +216,9 @@ function ApiSnippets({ cfg, token }: { cfg: McpConfig; token: string | null }) {
           text={cfg.openai_curl_skill}
           hint={
             <>
-              토큰 없이 스킬 모델을 부르면 HTTP 402 와 <code className="mono-sm">PAYMENT-REQUIRED</code> 헤더(base64 x402 PaymentRequired)가 옵니다.{" "}
-              <code className="mono-sm">PAYMENT-SIGNATURE</code> 또는 <code className="mono-sm">X-HSP-Payment</code> 헤더로 재요청하면 결과와{" "}
-              <code className="mono-sm">PAYMENT-RESPONSE</code> 가 옵니다.
+              Call an agent model without a token and you get HTTP 402 with a <code className="mono-sm">PAYMENT-REQUIRED</code> header (base64 x402
+              PaymentRequired). Retry with a <code className="mono-sm">PAYMENT-SIGNATURE</code> or <code className="mono-sm">X-HSP-Payment</code> header
+              to get the result and <code className="mono-sm">PAYMENT-RESPONSE</code>.
             </>
           }
         />
@@ -236,8 +242,8 @@ function priceRange(m: OpenAIModel): ReactNode {
 
 function ModelsTable() {
   const models = useAsync(() => api.openaiModels(), []);
-  if (models.loading && !models.data) return <PageLoader label="모델 목록 불러오는 중…" />;
-  if (models.error || !models.data) return <Alert tone="danger">{models.error ?? "모델 목록을 불러오지 못했습니다"}</Alert>;
+  if (models.loading && !models.data) return <PageLoader label="Loading models…" />;
+  if (models.error || !models.data) return <Alert tone="danger">{models.error ?? "Couldn't load models"}</Alert>;
   const rows = models.data.data;
   return (
     <div className="table-wrap">
@@ -245,11 +251,11 @@ function ModelsTable() {
         <thead>
           <tr>
             <th scope="col">model</th>
-            <th scope="col">종류</th>
-            <th scope="col">이름</th>
-            <th scope="col">가격 (수수료 포함)</th>
-            <th scope="col">가격표</th>
-            <th scope="col">MCP 도구</th>
+            <th scope="col">Kind</th>
+            <th scope="col">Name</th>
+            <th scope="col">Price (incl. fee)</th>
+            <th scope="col">Price list</th>
+            <th scope="col">MCP tool</th>
           </tr>
         </thead>
         <tbody>
@@ -261,13 +267,13 @@ function ModelsTable() {
                 <th scope="row">
                   <code className="mono-sm">{m.id}</code>
                 </th>
-                <td>{agent ? <Badge tone="accent">에이전트</Badge> : <Badge>스킬</Badge>}</td>
+                <td>{agent ? <Badge tone="accent">Orchestrator</Badge> : <Badge>Agent</Badge>}</td>
                 <td className="cell-wide">
                   {agent ? (
                     <>
-                      <strong>gemma4 사용자 에이전트</strong>
+                      <strong>Delego · gemma4 agent</strong>
                       <div className="small muted">
-                        {x?.llm} · {x?.llmApi} · 옵션 {x?.options?.join(", ")}
+                        {x?.llm} · {x?.llmApi} · options {x?.options?.join(", ")}
                       </div>
                     </>
                   ) : (
@@ -277,7 +283,7 @@ function ModelsTable() {
                     </>
                   )}
                 </td>
-                <td>{agent ? <span className="small muted">예산 안에서 스킬별 과금</span> : priceRange(m)}</td>
+                <td>{agent ? <span className="small muted">Billed per agent within the budget</span> : priceRange(m)}</td>
                 <td className="cell-wide">
                   {agent ? (
                     <span className="small muted">{x?.payment}</span>
@@ -302,9 +308,9 @@ function ModelsTable() {
 }
 
 const TTL_OPTIONS = [7, 30, 90, 365];
-const SCOPE_LABEL: Record<string, string> = { read: "조회", pay: "결제" };
+const SCOPE_LABEL: Record<string, string> = { read: "Read", pay: "Pay" };
 const STATUS_TONE = { active: "success", expired: "neutral", revoked: "danger" } as const;
-const STATUS_LABEL = { active: "사용 중", expired: "만료", revoked: "폐기" } as const;
+const STATUS_LABEL = { active: "Active", expired: "Expired", revoked: "Revoked" } as const;
 
 function TokenRow({ t, onRevoked }: { t: ApiToken; onRevoked: () => void }) {
   const toast = useToast();
@@ -314,7 +320,7 @@ function TokenRow({ t, onRevoked }: { t: ApiToken; onRevoked: () => void }) {
     setBusy(true);
     try {
       await api.revokeToken(t.id);
-      toast.success(`토큰 ${t.prefix}… 을(를) 폐기했습니다 — 이 토큰을 쓰던 연결은 바로 끊깁니다`);
+      toast.success(`Token ${t.prefix}… revoked — connections using it stop working immediately`);
       onRevoked();
     } catch (e) {
       toast.error(errorMessage(e));
@@ -325,17 +331,17 @@ function TokenRow({ t, onRevoked }: { t: ApiToken; onRevoked: () => void }) {
   };
   const action =
     t.status !== "active" ? null : confirming ? (
-      <span className="inline-confirm" role="group" aria-label="토큰 폐기 확인">
+      <span className="inline-confirm" role="group" aria-label="Confirm token revocation">
         <Button size="sm" variant="danger" loading={busy} onClick={() => void revoke()}>
-          폐기
+          Revoke
         </Button>
         <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirming(false)}>
-          취소
+          Cancel
         </Button>
       </span>
     ) : (
-      <Button size="sm" variant="ghost" onClick={() => setConfirming(true)} aria-label={`${t.label ?? t.prefix} 토큰 폐기`}>
-        폐기
+      <Button size="sm" variant="ghost" onClick={() => setConfirming(true)} aria-label={`Revoke token ${t.label ?? t.prefix}`}>
+        Revoke
       </Button>
     );
   return (
@@ -355,10 +361,10 @@ function TokenRow({ t, onRevoked }: { t: ApiToken; onRevoked: () => void }) {
         <div className="token-meta">
           <code className="mono-sm">{t.prefix}…</code>
           <span title={t.expires_at ? formatDateTime(t.expires_at) : undefined}>
-            만료 {t.expires_at ? formatDateTime(t.expires_at) : "—"}
+            Expires {t.expires_at ? formatDateTime(t.expires_at) : "—"}
           </span>
-          <span>{t.last_used_at ? `마지막 사용 ${timeAgo(t.last_used_at)}` : "사용 안 함"}</span>
-          {t.revoked_at && <span>{timeAgo(t.revoked_at)} 폐기</span>}
+          <span>{t.last_used_at ? `Last used ${timeAgo(t.last_used_at)}` : "Never used"}</span>
+          {t.revoked_at && <span>Revoked {timeAgo(t.revoked_at)}</span>}
         </div>
       </div>
       {action && <div className="token-action">{action}</div>}
@@ -379,7 +385,7 @@ function TokenSection({ token, onIssued }: { token: string | null; onIssued: (t:
       const scopes: TokenScope[] = canPay ? ["read", "pay"] : ["read"];
       const r = await api.createToken(label.trim() || "MCP", scopes, ttl);
       onIssued(r.token);
-      toast.success(`API 토큰을 발급했습니다 (${canPay ? "조회·결제" : "조회 전용"}, ${ttl}일) — 지금 복사해 두세요`);
+      toast.success(`API token issued (${canPay ? "read + pay" : "read-only"}, ${ttl} days) — copy it now`);
       await tokens.reload();
     } catch (e) {
       toast.error(errorMessage(e));
@@ -390,42 +396,44 @@ function TokenSection({ token, onIssued }: { token: string | null; onIssued: (t:
   return (
     <div className="stack">
       <p className="small muted">
-        API 토큰은 에이전트에게 주는 열쇠입니다. 권한은 조회·결제까지이고 정해진 날짜에 만료됩니다.{" "}
-        <strong>지출 정책 변경·결제 승인·지갑 동결·토큰 발급은 토큰으로 할 수 없고</strong>, 로그인한 사람만 화면에서 할 수 있습니다.
+        An API token is the key you hand to an agent. It can read and pay, nothing more, and it expires on a set date.{" "}
+        <strong>A token can't change the spend policy, approve payments, freeze the wallet or issue tokens</strong> — only a signed-in person can,
+        in the app.
       </p>
       <div className="token-form token-form-wrap">
-        <Field label="토큰 이름" htmlFor="tok-label">
+        <Field label="Token name" htmlFor="tok-label">
           <input id="tok-label" value={label} onChange={(e) => setLabel(e.target.value)} maxLength={40} />
         </Field>
-        <Field label="만료" htmlFor="tok-ttl">
+        <Field label="Expires in" htmlFor="tok-ttl">
           <select id="tok-ttl" value={ttl} onChange={(e) => setTtl(Number(e.target.value))}>
             {TTL_OPTIONS.map((d) => (
               <option key={d} value={d}>
-                {d}일{d === 30 ? " (기본)" : ""}
+                {d} days{d === 30 ? " (default)" : ""}
               </option>
             ))}
           </select>
         </Field>
         <Button onClick={issue} loading={busy} icon="🔑">
-          토큰 발급
+          Issue token
         </Button>
       </div>
       <label className="checkbox">
         <input type="checkbox" checked={canPay} onChange={(e) => setCanPay(e.target.checked)} />
-        결제 권한 포함 — 끄면 지갑·지출 조회만 되는 조회 전용 토큰입니다 (MCP 위임 결제·OpenAI API 결제 불가)
+        Include pay permission — turn it off for a read-only token that can only view the wallet and spending (no delegated MCP payments or OpenAI API
+        payments)
       </label>
       {token && (
         <div className="token-reveal" role="status">
-          <p className="token-warn">이 토큰은 지금 한 번만 표시됩니다. 안전한 곳에 복사해 두세요.</p>
+          <p className="token-warn">This token is shown only once. Copy it somewhere safe.</p>
           <div className="token-value">
             <code>{token}</code>
-            <CopyButton text={token} label="토큰 복사" variant="primary" />
+            <CopyButton text={token} label="Copy token" variant="primary" />
           </div>
         </div>
       )}
       {tokens.error && <Alert tone="danger">{tokens.error}</Alert>}
       {tokens.data && tokens.data.length > 0 && (
-        <ul className="token-list" aria-label="발급한 API 토큰">
+        <ul className="token-list" aria-label="Issued API tokens">
           {tokens.data.map((t) => (
             <TokenRow key={t.id ?? t.prefix + t.created_at} t={t} onRevoked={() => void tokens.reload()} />
           ))}
@@ -444,7 +452,7 @@ function InstalledRow({ agent, onChanged }: { agent: InstalledAgent; onChanged: 
     setBusy(true);
     try {
       await api.install(agent.id, cap.trim() || null);
-      toast.success("호출당 상한을 저장했습니다");
+      toast.success("Per-call cap saved");
       onChanged();
     } catch (e) {
       toast.error(errorMessage(e));
@@ -456,7 +464,7 @@ function InstalledRow({ agent, onChanged }: { agent: InstalledAgent; onChanged: 
     setBusy(true);
     try {
       await api.uninstall(agent.id);
-      toast.info(`${agent.name} 설치를 해제했습니다`);
+      toast.info(`${agent.name} uninstalled`);
       onChanged();
     } catch (e) {
       toast.error(errorMessage(e));
@@ -471,12 +479,12 @@ function InstalledRow({ agent, onChanged }: { agent: InstalledAgent; onChanged: 
           {agent.name}
         </Link>
         <span className="small muted">
-          <code className="mono-sm">{skillToolName(agent.id)}</code> · {agent.price_summary} · 설치 {timeAgo(agent.installed_at)}
+          <code className="mono-sm">{skillToolName(agent.id)}</code> · {agent.price_summary} · installed {timeAgo(agent.installed_at)}
         </span>
       </div>
       <div className="install-cap">
         <label className="sr-only" htmlFor={`cap-${agent.id}`}>
-          {agent.name} 호출당 상한
+          {agent.name} per-call cap
         </label>
         <div className="input-affix input-sm">
           <span aria-hidden="true">$</span>
@@ -485,15 +493,15 @@ function InstalledRow({ agent, onChanged }: { agent: InstalledAgent; onChanged: 
             inputMode="decimal"
             value={cap}
             onChange={(e) => setCap(e.target.value)}
-            placeholder="상한 없음"
+            placeholder="No cap"
             aria-invalid={invalid}
           />
         </div>
         <Button size="sm" variant="secondary" onClick={save} disabled={busy || invalid || cap === (agent.max_price_usd ?? "")}>
-          저장
+          Save
         </Button>
-        <Button size="sm" variant="ghost" onClick={remove} disabled={busy} aria-label={`${agent.name} 설치 해제`}>
-          제거
+        <Button size="sm" variant="ghost" onClick={remove} disabled={busy} aria-label={`Uninstall ${agent.name}`}>
+          Remove
         </Button>
       </div>
     </li>
@@ -514,8 +522,90 @@ function SectionHead({ num, title, sub, id }: { num: string; title: string; sub:
   );
 }
 
+const A2A_STEPS: { title: string; text: string }[] = [
+  { title: "message/send", text: "Send the input as a DataPart (no payment details)" },
+  { title: "input-required", text: "x402.payment.status = payment-required · x402.payment.required = HSP Cart Mandate" },
+  { title: "Payment", text: "Spend Guard → EIP-712 signature → HSP on-chain settlement (or a local-key signed-mandate)" },
+  { title: "payment-submitted", text: "Send x402.payment.payload with the same taskId" },
+  { title: "completed", text: "Result artifact · payment-completed · x402.payment.receipts + HSP receipt" },
+];
+
+function A2aSection() {
+  const { publicUrl } = useSystem();
+  const example = [
+    `# 1) Delegate — you get a payment request (input-required + payment-required)`,
+    `curl -s ${publicUrl}/a2a/agents/translator-lite -H 'Content-Type: application/json' \\`,
+    `  -H 'X-A2A-Extensions: https://github.com/google-agentic-commerce/a2a-x402/blob/main/spec/v0.1' -d '{`,
+    `  "jsonrpc": "2.0", "id": 1, "method": "message/send",`,
+    `  "params": {"message": {"kind": "message", "role": "user", "messageId": "m-1",`,
+    `    "parts": [{"kind": "data", "data": {"text": "Hello", "target_lang": "ko"}}]}}}'`,
+    ``,
+    `# 2) After paying, send the payment proof to the same task; it completes with the result and a receipt`,
+    `#    {"message": {"taskId": "<task id>", "parts": [...],`,
+    `#      "metadata": {"x402.payment.status": "payment-submitted", "x402.payment.payload": {...}}}}`,
+  ].join("\n");
+  return (
+    <section className="int-section" aria-labelledby="a2a-title">
+      <SectionHead
+        num="2"
+        id="a2a"
+        title="A2A connection — agent-to-agent delegation"
+        sub="Every agent on AgentPort is an A2A agent. Find it by its Agent Card and delegate with JSON-RPC message/send; the task goes through the A2A x402 extension's payment request and ends with the result and an HSP receipt."
+      />
+      <div className="integrations-grid">
+        <div className="stack-lg">
+          <Card title="Registry · Agent Card" subtitle="A2A 0.3 · JSON-RPC 2.0 · message/send · tasks/get · tasks/cancel">
+            <div className="stack">
+              <CopyField label="A2A registry (list of Agent Cards)" value={`${publicUrl}/a2a/agents`} />
+              <CopyField label="AgentPort gateway card" value={`${publicUrl}/.well-known/agent-card.json`} hint="There's also a gateway endpoint (/a2a) that picks the agent from agentport.skillId in the metadata." />
+              <CopyField label="Per-agent endpoint" value={`${publicUrl}/a2a/agents/<agent id>`} hint="Card: …/<agent id>/.well-known/agent-card.json" />
+            </div>
+          </Card>
+          <Card title="Extensions (capabilities.extensions)">
+            <ul className="mp-key-list">
+              <li>
+                <code className="mono-sm">a2a-x402 v0.1</code> payments — required · scheme <code className="mono-sm">hsp-mandate</code> (MandatePay x402 v2
+                object)
+              </li>
+              <li>
+                <code className="mono-sm">urn:agentport:pricing:v1</code> price list, input schema, merchant
+              </li>
+            </ul>
+          </Card>
+        </div>
+        <div className="stack-lg">
+          <Card title="One delegation, step by step" subtitle="Payment status travels in the metadata of Task status messages">
+            <ol className="a2a-steps" aria-label="A2A x402 flow">
+              {A2A_STEPS.map((f, i) => (
+                <li key={f.title}>
+                  <span className="a2a-step-num">{i + 1}</span>
+                  <span className="a2a-step-text">
+                    <code className="mono-sm">{f.title}</code>
+                    <span>{f.text}</span>
+                  </span>
+                </li>
+              ))}
+            </ol>
+            <div className="row-actions">
+              <LinkButton to={DELEGO.home} icon="🤝">
+                Delego — the AI agent that delegates over A2A
+              </LinkButton>
+              <LinkButton to={DELEGO.connect} variant="secondary">
+                Call Delego over A2A
+              </LinkButton>
+            </div>
+          </Card>
+        </div>
+      </div>
+      <Card title="Example request (curl)" className="a2a-example">
+        <CodeSnippet text={example} />
+      </Card>
+    </section>
+  );
+}
+
 export default function IntegrationsPage() {
-  useDocumentTitle("MCP · API 연동");
+  useDocumentTitle("Integrations · A2A · MCP · API");
   const { user, loading } = useAuth();
   const [token, setToken] = useState<string | null>(null);
   const cfg = useAsync(() => api.mcpConfig(), []);
@@ -534,24 +624,26 @@ export default function IntegrationsPage() {
     <div className="container page integrations-page">
       <header className="page-head">
         <div>
-          <h1>MCP · API 연동</h1>
+          <h1>Integrations · A2A · MCP · API</h1>
           <p className="page-sub">
-            Agent Market 의 스킬은 <strong>MCP</strong> 도구와 <strong>OpenAI 호환 API</strong> 모델로 똑같이 열려 있습니다. 어느 쪽이든 유료 호출은{" "}
-            <strong>MandatePay</strong> 결제 확장으로 처리되고, HSP 에서 호출마다 정산됩니다.
+            Every AgentPort agent is open the same way as an <strong>A2A</strong> agent, an <strong>MCP</strong> tool and an{" "}
+            <strong>OpenAI-compatible API</strong> model. Whichever you use, paid calls go through the <strong>MandatePay</strong> payment extension and
+            settle per call on HSP.
           </p>
         </div>
-        <nav className="int-jump" aria-label="섹션 바로가기">
-          <a href="#mandatepay">표준</a>
+        <nav className="int-jump" aria-label="Jump to section">
+          <a href="#mandatepay">Standard</a>
+          <a href="#a2a">A2A</a>
           <a href="#mcp">MCP</a>
           <a href="#openai">OpenAI API</a>
-          <a href="#modes">결제 모드</a>
+          <a href="#modes">Payment modes</a>
         </nav>
       </header>
 
       {cfg.loading && !c ? (
-        <PageLoader label="연동 정보를 불러오는 중…" />
+        <PageLoader label="Loading integration details…" />
       ) : cfg.error || !c ? (
-        <Alert tone="danger" title="연동 정보를 불러오지 못했습니다">
+        <Alert tone="danger" title="Couldn't load integration details">
           {cfg.error}
         </Alert>
       ) : (
@@ -561,8 +653,8 @@ export default function IntegrationsPage() {
             <SectionHead
               num="1"
               id="mandatepay"
-              title="MandatePay 결제 표준"
-              sub="MCP(프로토콜)와 OpenAI 호환 API 에 공통으로 붙는 호출 단위 결제 확장 — x402 v2 호환 객체 + HSP Cart/Payment Mandate"
+              title="MandatePay payment standard"
+              sub="A per-call payment extension shared by A2A, MCP (protocol) and the OpenAI-compatible API — x402 v2-compatible objects + HSP Cart/Payment Mandate"
             />
             <Card className="mp-card">
               <div className="mp-intro">
@@ -571,16 +663,18 @@ export default function IntegrationsPage() {
                     {c.extension.identifier}
                   </code>
                   <Badge tone="accent">v{c.extension.version}</Badge>
-                  <Badge tone="info">MCP 확장 (SEP-2133)</Badge>
-                  <Badge>OpenAI 바인딩</Badge>
+                  <Badge tone="info">A2A x402 binding</Badge>
+                  <Badge tone="info">MCP extension (SEP-2133)</Badge>
+                  <Badge>OpenAI binding</Badge>
                 </div>
                 <p>
-                  유료 도구를 결제 정보 없이 부르면 서버는 <strong>payment-required</strong>(x402 v2 PaymentRequired + 가맹점이 서명한 HSP Cart
-                  Mandate)로 답합니다. 클라이언트는 <strong>지출 정책 가드</strong>를 통과한 경우에만 EIP-712 로 서명하고, HSP Gateway 가 온체인에서
-                  정산하면 결제 증명을 <code className="mono-sm">_meta</code> 에 담아 같은 호출을 다시 보냅니다. 결과에는 HSP 영수증이 붙습니다.
+                  Call a paid tool without payment details and the server answers with <strong>payment-required</strong> (an x402 v2 PaymentRequired + a
+                  merchant-signed HSP Cart Mandate). The client signs with EIP-712 only if the payment passes <strong>Spend Guard</strong>; once HSP Gateway
+                  settles on chain, the client sends the same call again with the payment proof in <code className="mono-sm">_meta</code>. The result comes
+                  with an HSP receipt.
                 </p>
               </div>
-              <ol className="mp-flow" aria-label="MandatePay 호출 흐름">
+              <ol className="mp-flow" aria-label="MandatePay call flow">
                 {FLOW.map((f, i) => (
                   <li key={f.title}>
                     <span className="mp-flow-num">{i + 1}</span>
@@ -591,68 +685,71 @@ export default function IntegrationsPage() {
               </ol>
               <div className="mp-keys">
                 <div>
-                  <p className="subhead">MCP _meta 키</p>
+                  <p className="subhead">MCP _meta keys</p>
                   <ul className="mp-key-list">
                     <li>
-                      <code className="mono-sm">…/pricing</code> 도구 가격표
+                      <code className="mono-sm">…/pricing</code> tool price list
                     </li>
                     <li>
-                      <code className="mono-sm">…/payment</code> 결제 증명 (재호출)
+                      <code className="mono-sm">…/payment</code> payment proof (retry)
                     </li>
                     <li>
-                      <code className="mono-sm">…/receipt</code> HSP 영수증
+                      <code className="mono-sm">…/receipt</code> HSP receipt
                     </li>
                     <li>
-                      <code className="mono-sm">…/decision</code> 가드 결정 (차단 사유)
+                      <code className="mono-sm">…/decision</code> guard decision (block reason)
                     </li>
                   </ul>
                 </div>
                 <div>
-                  <p className="subhead">HTTP / OpenAI 헤더</p>
+                  <p className="subhead">HTTP / OpenAI headers</p>
                   <ul className="mp-key-list">
                     <li>
-                      <code className="mono-sm">PAYMENT-REQUIRED</code> 402 응답
+                      <code className="mono-sm">PAYMENT-REQUIRED</code> 402 response
                     </li>
                     <li>
-                      <code className="mono-sm">PAYMENT-SIGNATURE</code> 결제 페이로드
+                      <code className="mono-sm">PAYMENT-SIGNATURE</code> payment payload
                     </li>
                     <li>
-                      <code className="mono-sm">X-HSP-Payment</code> HSP 결제 ID 단축형
+                      <code className="mono-sm">X-HSP-Payment</code> HSP payment ID shorthand
                     </li>
                     <li>
-                      <code className="mono-sm">PAYMENT-RESPONSE</code> 정산 결과
+                      <code className="mono-sm">PAYMENT-RESPONSE</code> settlement result
                     </li>
                   </ul>
                 </div>
               </div>
               <div className="row-actions">
                 <LinkButton to="/standards/mandatepay" icon="📄">
-                  표준 문서 보기
+                  Read the standard
                 </LinkButton>
-                <LinkButton to="/chat" variant="secondary">
-                  대화형 에이전트로 체험
+                <LinkButton to={DELEGO.home} variant="secondary">
+                  Try delegating to Delego
                 </LinkButton>
               </div>
             </Card>
           </section>
 
-          {/* 2. MCP ------------------------------------------------------------- */}
+          {/* 2. A2A ------------------------------------------------------------- */}
+          <A2aSection />
+
+          {/* 3. MCP ------------------------------------------------------------- */}
           <section className="int-section" aria-labelledby="mcp-title">
             <SectionHead
-              num="2"
+              num="3"
               id="mcp"
-              title="MCP 연결"
-              sub="Claude Desktop / Claude Code 같은 MCP 호스트에 연결하면 스킬이 skill_<id> 도구로 보이고, 호출마다 MandatePay 로 결제됩니다."
+              title="MCP connection"
+              sub="Connect an MCP host such as Claude Desktop or Claude Code and each agent shows up as a skill_<id> tool, paid per call with MandatePay."
             />
             <div className="integrations-grid">
               <div className="stack-lg">
-                <Card title="Streamable HTTP 엔드포인트" subtitle="MandatePay 확장을 지원하는 클라이언트는 이 URL 로 직접 연결합니다.">
+                <Card title="Streamable HTTP endpoint" subtitle="Clients that support the MandatePay extension connect to this URL directly.">
                   <div className="stack">
-                    <CopyField label="MCP URL" value={c.mcp_url} hint="POST · Streamable HTTP · Authorization: Bearer <토큰> (delegated 모드)" />
+                    <CopyField label="MCP URL" value={c.mcp_url} hint="POST · Streamable HTTP · Authorization: Bearer <token> (delegated mode)" />
                     <McpSnippets cfg={c} token={token} />
                   </div>
                 </Card>
-                <Card title="API 토큰" subtitle="MCP 호스트와 OpenAI 호환 API 가 Authorization: Bearer 로 사용합니다. 토큰으로 한 결제도 지갑의 지출 정책을 그대로 적용받고, 토큰은 정책을 바꿀 수 없습니다.">
+                <Card title="API tokens" subtitle="MCP hosts and the OpenAI-compatible API send them as Authorization: Bearer. Payments made with a token follow your wallet's spend policy, and a token can't change the policy.">
                   {loading ? (
                     <PageLoader />
                   ) : user ? (
@@ -661,35 +758,36 @@ export default function IntegrationsPage() {
                     <EmptyState
                       compact
                       icon="🔑"
-                      title="로그인이 필요합니다"
-                      description="토큰은 내 지갑으로 결제하는 권한을 가집니다. 로그인 후 발급하세요."
-                      action={<LinkButton to="/login?next=/integrations">로그인</LinkButton>}
+                      title="Sign in required"
+                      description="A token can pay from your wallet. Sign in to issue one."
+                      action={<LinkButton to="/login?next=/integrations">Sign in</LinkButton>}
                     />
                   )}
                 </Card>
               </div>
               <div className="stack-lg">
-                <Card title="제공 MCP 도구">
+                <Card title="MCP tools">
                   <ul className="tool-list">
                     {MCP_TOOLS.map((t) => (
                       <li key={t.name}>
                         <code className="mono-sm">{t.name}</code>
-                        {t.paid ? <Badge tone="warning">유료</Badge> : t.delegated ? <Badge tone="info">토큰</Badge> : <Badge>무료</Badge>}
+                        {t.paid ? <Badge tone="warning">Paid</Badge> : t.delegated ? <Badge tone="info">Token</Badge> : <Badge>Free</Badge>}
                         <span>{t.desc}</span>
                       </li>
                     ))}
                   </ul>
                   <p className="muted small">
-                    MandatePay 클라이언트와 x402 클라이언트는 전체 스킬 카탈로그를, 토큰으로 연결한 delegated 호스트는 설치한 스킬과 지갑 도구를 봅니다.
+                    MandatePay and x402 clients see the full agent catalog; delegated hosts connected with a token see their installed agents and the wallet
+                    tools.
                   </p>
                 </Card>
                 {user && (
                   <Card
-                    title="설치한 스킬 (delegated 호스트용)"
-                    subtitle="Claude 같은 delegated 호스트에는 설치한 스킬만 도구로 보입니다. 상한을 넘는 견적은 결제하지 않습니다."
+                    title="Installed agents (for delegated hosts)"
+                    subtitle="Delegated hosts such as Claude see only installed agents as tools. Quotes above the cap are not paid."
                     actions={
-                      <LinkButton to="/" size="sm" variant="secondary">
-                        마켓에서 찾기
+                      <LinkButton to="/market" size="sm" variant="secondary">
+                        Browse the market
                       </LinkButton>
                     }
                   >
@@ -705,8 +803,8 @@ export default function IntegrationsPage() {
                       <EmptyState
                         compact
                         icon="🧩"
-                        title="아직 설치한 스킬이 없습니다"
-                        description="에이전트 상세 페이지에서 ‘MCP에 연동(내 스킬로 설치)’을 누르세요."
+                        title="No installed agents yet"
+                        description="Open an agent's page and install it for MCP to use it as a tool here."
                       />
                     )}
                   </Card>
@@ -715,84 +813,84 @@ export default function IntegrationsPage() {
             </div>
           </section>
 
-          {/* 3. OpenAI-compatible API ------------------------------------------- */}
+          {/* 4. OpenAI-compatible API ------------------------------------------- */}
           <section className="int-section" aria-labelledby="openai-title">
             <SectionHead
-              num="3"
+              num="4"
               id="openai"
-              title="OpenAI 호환 API"
-              sub="OpenAI SDK 의 base_url 만 바꾸면 됩니다. 스킬마다 모델 하나(skill/<id>), 그리고 스킬을 알아서 사서 쓰는 에이전트 모델(agent-market/auto)."
+              title="OpenAI-compatible API"
+              sub="Just change the OpenAI SDK's base_url. There's one model per agent (skill/<id>), plus the Delego agent model (delego/auto), which delegates over A2A on its own."
             />
             <div className="integrations-grid">
-              <Card title="엔드포인트">
+              <Card title="Endpoint">
                 <div className="stack">
                   <CopyField label="base_url" value={c.openai_base_url} hint="GET /models · POST /chat/completions (stream / non-stream)" />
                   <ApiSnippets cfg={c} token={token} />
                 </div>
               </Card>
-              <Card title="MandatePay 확장 필드">
+              <Card title="MandatePay extension fields">
                 <dl className="ext-fields">
                   <div>
                     <dt>
-                      요청 <code className="mono-sm">mandatepay</code>
+                      Request <code className="mono-sm">mandatepay</code>
                     </dt>
                     <dd>
-                      <code className="mono-sm">budget_usd</code> 요청 예산 · <code className="mono-sm">session_id</code> 대화 예산 사용 ·{" "}
-                      <code className="mono-sm">max_price_usd</code> 호출당 상한 · <code className="mono-sm">approval_wait_sec</code> 사람 승인 대기 ·{" "}
-                      <code className="mono-sm">input</code> 스킬 입력(JSON)
+                      <code className="mono-sm">budget_usd</code> request budget · <code className="mono-sm">session_id</code> use a conversation budget ·{" "}
+                      <code className="mono-sm">max_price_usd</code> per-call cap · <code className="mono-sm">approval_wait_sec</code> wait for human approval ·{" "}
+                      <code className="mono-sm">input</code> agent input (JSON)
                     </dd>
                   </div>
                   <div>
                     <dt>
-                      응답 <code className="mono-sm">mandatepay</code>
+                      Response <code className="mono-sm">mandatepay</code>
                     </dt>
                     <dd>
-                      <code className="mono-sm">mode</code> · <code className="mono-sm">receipts[]</code> HSP 영수증 · <code className="mono-sm">totalUsd</code> ·{" "}
-                      <code className="mono-sm">settlement</code> · <code className="mono-sm">decision</code> 가드 결정
+                      <code className="mono-sm">mode</code> · <code className="mono-sm">receipts[]</code> HSP receipts · <code className="mono-sm">totalUsd</code> ·{" "}
+                      <code className="mono-sm">settlement</code> · <code className="mono-sm">decision</code> guard decision
                     </dd>
                   </div>
                   <div>
-                    <dt>스트림</dt>
+                    <dt>Stream</dt>
                     <dd>
-                      <code className="mono-sm">chunk.mandatepay.event</code> 에이전트·MCP·결제 이벤트, 마지막 청크{" "}
+                      <code className="mono-sm">chunk.mandatepay.event</code> agent, MCP and payment events; last chunk{" "}
                       <code className="mono-sm">chunk.mandatepay.summary</code>
                     </dd>
                   </div>
                   <div>
-                    <dt>오류</dt>
+                    <dt>Errors</dt>
                     <dd>
-                      OpenAI 형식 <code className="mono-sm">{"{error: {code, message}}"}</code> — <code className="mono-sm">payment_required</code>(402),{" "}
-                      <code className="mono-sm">spend_policy_blocked</code>(403), <code className="mono-sm">approval_required</code>,{" "}
-                      <code className="mono-sm">execution_failed</code>(502, 자동 환불) …
+                      OpenAI format <code className="mono-sm">{"{error: {code, message}}"}</code> — <code className="mono-sm">payment_required</code> (402),{" "}
+                      <code className="mono-sm">spend_policy_blocked</code> (403), <code className="mono-sm">approval_required</code>,{" "}
+                      <code className="mono-sm">execution_failed</code> (502, auto refund) …
                     </dd>
                   </div>
                 </dl>
               </Card>
             </div>
-            <Card title="모델 · 가격표" subtitle={<>GET /v1/models — 각 모델의 <code className="mono-sm">mandatepay.pricing</code> 은 MCP 도구의 가격표와 같습니다.</>}>
+            <Card title="Models · Price list" subtitle={<>GET /v1/models — each model's <code className="mono-sm">mandatepay.pricing</code> matches the MCP tool's price list.</>}>
               <ModelsTable />
             </Card>
           </section>
 
-          {/* 4. Payment modes --------------------------------------------------- */}
+          {/* 5. Payment modes --------------------------------------------------- */}
           <section className="int-section" aria-labelledby="modes-title">
             <SectionHead
-              num="4"
+              num="5"
               id="modes"
-              title="세 가지 결제 모드"
-              sub="서버는 클라이언트가 무엇을 지원하는지 보고 모드를 고릅니다. 어느 모드든 서명 전 지출 정책 검사를 거칩니다."
+              title="Three payment modes"
+              sub="The server picks the mode from what the client supports. In every mode, the spend policy is checked before signing."
             />
             <Card>
               <div className="table-wrap">
                 <table className="table modes-table">
-                  <caption className="sr-only">MandatePay 결제 모드 비교</caption>
+                  <caption className="sr-only">MandatePay payment modes compared</caption>
                   <thead>
                     <tr>
-                      <th scope="col">모드</th>
-                      <th scope="col">대상 클라이언트</th>
-                      <th scope="col">결제 신호 · 재시도</th>
-                      <th scope="col">결제 주체</th>
-                      <th scope="col">지출 정책</th>
+                      <th scope="col">Mode</th>
+                      <th scope="col">Clients</th>
+                      <th scope="col">Payment signal · retry</th>
+                      <th scope="col">Payer</th>
+                      <th scope="col">Spend policy</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -801,16 +899,16 @@ export default function IntegrationsPage() {
                         <th scope="row">
                           <code className="mode-name">{m.id}</code>
                         </th>
-                        <td className="cell-wide" data-label="대상 클라이언트">
+                        <td className="cell-wide" data-label="Clients">
                           {m.who}
                         </td>
-                        <td className="cell-wide" data-label="결제 신호 · 재시도">
+                        <td className="cell-wide" data-label="Payment signal · retry">
                           {m.signal}
                         </td>
-                        <td className="cell-wide" data-label="결제 주체">
+                        <td className="cell-wide" data-label="Payer">
                           {m.payer}
                         </td>
-                        <td className="cell-wide" data-label="지출 정책">
+                        <td className="cell-wide" data-label="Spend policy">
                           {m.guard}
                         </td>
                       </tr>
@@ -819,9 +917,10 @@ export default function IntegrationsPage() {
                 </table>
               </div>
               <p className="muted small">
-                예: 대화형 에이전트(gemma4)는 <strong>native</strong> — 세션 예산 scope 를 가진 가드 지갑으로 직접 결제합니다. Claude Desktop 은{" "}
-                <strong>delegated</strong> — 서버가 토큰 주인의 지갑에서 <Money value="0.011" /> 같은 소액을 가드를 거쳐 결제합니다. 건당 한도·승인 기준
-                같은 정책은 <Link to={guardLink({ tab: "policy" })}>지출 가드</Link> 에서 바꿀 수 있습니다 (사람만 변경 가능).
+                For example, Delego delegates over A2A and pays directly, like <strong>native</strong> — from a guard wallet with a conversation budget
+                scope. Claude Desktop is <strong>delegated</strong> — the server pays small amounts such as <Money value="0.011" /> from the token owner's
+                wallet, through the guard. Policies such as the per-transaction limit and approval threshold can be changed in Delego's{" "}
+                <Link to={DELEGO.policy}>Spend policy</Link> or <Link to={guardLink({ tab: "policy" })}>Spend Guard</Link> (people only).
               </p>
             </Card>
           </section>

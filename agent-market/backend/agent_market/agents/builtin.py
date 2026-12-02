@@ -1,6 +1,6 @@
 """Built-in market agents: web search, translation, image generation, summarization.
 
-Each agent publishes a price list (가격표). Handlers receive the frozen input and an
+Each agent publishes a price list. Handlers receive the frozen input and an
 AgentContext (LLM client, media dir) and return a JSON-serialisable result.
 """
 from __future__ import annotations
@@ -41,37 +41,40 @@ class AgentInputError(ValueError):
 def _req(input_: dict[str, Any], key: str, max_len: int = 20000) -> str:
     v = input_.get(key)
     if not isinstance(v, str) or not v.strip():
-        raise AgentInputError(f"input.{key} (문자열) 이 필요합니다")
+        raise AgentInputError(f"input.{key} (string) is required")
     if len(v) > max_len:
-        raise AgentInputError(f"input.{key} 는 최대 {max_len:,}자입니다")
+        raise AgentInputError(f"input.{key} must be at most {max_len:,} characters")
     return v.strip()
 
 
 # ------------------------------------------------------------------ search
+# (title, text, search keywords). The keywords are only used for matching, never shown: besides English they keep the
+# Korean search terms so that Korean queries (the agent also searches Korean Wikipedia) still find entries offline.
 OFFLINE_CORPUS = [
-    ("HSP (HashKey Settlement Platform)", "HashKey 의 결제·정산 플랫폼. 가맹점이 Cart Mandate 를 만들면 지불자가 Payment Mandate 에 지갑 서명하고 게이트웨이가 온체인 결제를 검증·실행한다. HMAC 인증, ES256K 가맹점 서명, 웹훅을 제공한다.", "hsp hashkey 결제 정산 settlement payment"),
-    ("x402 프로토콜", "HTTP 402 Payment Required 상태코드를 이용해 API 호출 단위로 스테이블코인 결제를 요구하는 개방형 결제 프로토콜. 클라이언트는 결제 증명을 헤더에 실어 재요청한다.", "x402 http 402 결제 api 스테이블코인"),
-    ("AP2 (Agent Payments Protocol)", "AI 에이전트 결제를 위한 프로토콜. 가맹점의 Cart Mandate 와 사용자의 Payment Mandate 를 검증 가능한 디지털 자격증명(VDC)으로 표현해 거래 범위와 권한을 암호학적으로 묶는다.", "ap2 agent payments mandate 에이전트 결제"),
-    ("EIP-712", "이더리움 구조화 데이터 서명 표준. 지갑이 사람이 읽을 수 있는 타입 데이터에 서명하게 해 피싱 위험을 줄이며 EIP-3009, Permit2 등에 쓰인다.", "eip712 서명 signature typed data 지갑"),
-    ("EIP-3009 transferWithAuthorization", "토큰 보유자가 오프체인 서명으로 이체를 승인하고 제3자가 가스를 내고 실행하는 표준. USDC 가 지원하며 nonce 로 재사용을 막는다.", "eip3009 usdc 이체 서명 gasless"),
-    ("스테이블코인", "법정화폐 가치에 연동되도록 설계된 암호자산. USDC, USDT 가 대표적이며 소액·국경 간 결제와 에이전트 간 자동 결제에 활용된다.", "stablecoin usdc usdt 스테이블코인 결제"),
-    ("HashKey Chain", "HashKey 가 운영하는 EVM 호환 레이어2 블록체인. 테스트넷 체인 ID 는 133, 메인넷은 177 이다.", "hashkey chain 블록체인 레이어2 evm"),
-    ("MCP (Model Context Protocol)", "LLM 애플리케이션이 외부 도구·데이터에 연결하기 위한 개방형 프로토콜. 서버가 tools, resources, prompts 를 노출하고 Claude 같은 클라이언트가 이를 호출한다.", "mcp model context protocol claude 도구"),
-    ("Gemma", "Google 이 공개한 오픈 가중치 언어모델 계열. Gemma 4 는 MoE 구조 변형을 포함해 로컬 추론과 도구 호출을 지원한다.", "gemma google llm moe 로컬 모델"),
-    ("Mixture of Experts", "여러 전문가 하위 네트워크 중 일부만 활성화해 연산량을 줄이는 신경망 구조. 26B-A4B 처럼 전체 파라미터 대비 활성 파라미터가 작다.", "moe mixture experts 전문가 모델"),
-    ("Saga 패턴", "분산 트랜잭션을 여러 로컬 트랜잭션으로 나누고 실패 시 보상 트랜잭션으로 되돌리는 설계 패턴.", "saga 보상 트랜잭션 롤백 분산"),
-    ("서울", "대한민국의 수도이자 최대 도시. 한강을 중심으로 발달했으며 정치·경제·문화의 중심지다.", "서울 seoul 수도 한국"),
-    ("부산", "대한민국 제2의 도시이자 최대 항구 도시. 해운대, 광안리 해변으로 유명하다.", "부산 busan 항구 해변"),
-    ("제주도", "대한민국 최남단의 화산섬. 한라산과 해안 경관으로 유명한 관광지다.", "제주 jeju 섬 관광 한라산"),
-    ("오사카", "일본 간사이 지방의 중심 도시. 먹거리와 상업 문화로 알려져 있다.", "오사카 osaka 일본 여행"),
-    ("인공지능 에이전트", "목표를 받아 스스로 계획하고 도구를 호출해 작업을 수행하는 AI 시스템. 결제 권한을 위임할 때는 한도와 정책 통제가 필요하다.", "ai agent 에이전트 자율 인공지능"),
-    ("RAG (검색 증강 생성)", "외부 문서를 검색해 LLM 프롬프트에 넣어 답변 정확도를 높이는 기법.", "rag retrieval 검색 증강 생성"),
-    ("블록 확정성(Finality)", "블록에 포함된 트랜잭션이 되돌려질 수 없게 확정되는 성질. 확인 블록 수가 늘수록 재구성 위험이 줄어든다.", "finality 확정 블록 reorg 컨펌"),
+    ("HSP (HashKey Settlement Platform)", "HashKey's payment and settlement platform. A merchant creates a Cart Mandate, the payer signs a Payment Mandate with their wallet, and the gateway verifies and executes the payment on chain. It provides HMAC authentication, ES256K merchant signatures and webhooks.", "hsp hashkey settlement payment 결제 정산"),
+    ("x402 protocol", "An open payment protocol that uses the HTTP 402 Payment Required status code to request a stablecoin payment per API call. The client retries the request with a payment proof in a header.", "x402 http 402 payment api stablecoin 결제 스테이블코인"),
+    ("AP2 (Agent Payments Protocol)", "A protocol for payments made by AI agents. It expresses the merchant's Cart Mandate and the user's Payment Mandate as verifiable digital credentials (VDCs), cryptographically binding the scope and authority of a transaction.", "ap2 agent payments mandate 에이전트 결제"),
+    ("EIP-712", "The Ethereum standard for signing structured data. Wallets sign human-readable typed data, which reduces phishing risk; EIP-3009, Permit2 and others use it.", "eip712 signature typed data wallet 서명 지갑"),
+    ("EIP-3009 transferWithAuthorization", "A standard in which a token holder approves a transfer with an off-chain signature and a third party pays the gas to execute it. USDC supports it, and a nonce prevents reuse.", "eip3009 usdc transfer signature gasless 이체 서명"),
+    ("Stablecoins", "Crypto assets designed to track the value of a fiat currency. USDC and USDT are the best known; they are used for small and cross-border payments and for automatic payments between agents.", "stablecoin usdc usdt payment 스테이블코인 결제"),
+    ("HashKey Chain", "An EVM-compatible layer-2 blockchain operated by HashKey. The testnet chain ID is 133 and the mainnet chain ID is 177.", "hashkey chain blockchain layer2 evm 블록체인 레이어2"),
+    ("MCP (Model Context Protocol)", "An open protocol for connecting LLM applications to external tools and data. A server exposes tools, resources and prompts, and clients such as Claude call them.", "mcp model context protocol claude tools 도구"),
+    ("Gemma", "A family of open-weight language models released by Google. Gemma 4 includes MoE variants and supports local inference and tool calling.", "gemma google llm moe local model 로컬 모델"),
+    ("Mixture of Experts", "A neural network architecture that activates only some of its expert sub-networks to reduce compute. As in 26B-A4B, the active parameters are a small share of the total.", "moe mixture experts model 전문가 모델"),
+    ("Saga pattern", "A design pattern that splits a distributed transaction into several local transactions and undoes them with compensating transactions on failure.", "saga compensation transaction rollback distributed 보상 트랜잭션 롤백 분산"),
+    ("Seoul", "The capital and largest city of South Korea. It grew up along the Han River and is the country's political, economic and cultural center.", "seoul capital korea 서울 수도 한국"),
+    ("Busan", "South Korea's second-largest city and its largest port, known for Haeundae and Gwangalli beaches.", "busan port beach korea 부산 항구 해변"),
+    ("Jeju Island", "A volcanic island at the southern tip of South Korea, a tourist destination known for Hallasan and its coastal scenery.", "jeju island travel hallasan 제주 섬 관광 한라산"),
+    ("Osaka", "The main city of Japan's Kansai region, known for its food and merchant culture.", "osaka japan travel 오사카 일본 여행"),
+    ("AI agents", "AI systems that take a goal, plan on their own and call tools to get the work done. Delegating payment authority to them requires limits and policy controls.", "ai agent autonomous artificial intelligence 에이전트 자율 인공지능"),
+    ("RAG (retrieval-augmented generation)", "A technique that retrieves external documents and adds them to the LLM prompt to make answers more accurate.", "rag retrieval augmented generation search 검색 증강 생성"),
+    ("Block finality", "The property that a transaction included in a block can no longer be reversed. The more confirmation blocks, the lower the risk of a reorg.", "finality block reorg confirmation 확정 블록 컨펌"),
 ]
 
 
+# \uac00-\ud7a3 in the regexes below = the Hangul syllable range (Korean text)
 def _tokens(s: str) -> list[str]:
-    return [t for t in re.split(r"[^0-9a-zA-Z가-힣]+", s.lower()) if len(t) > 1]
+    return [t for t in re.split(r"[^0-9a-zA-Z\uac00-\ud7a3]+", s.lower()) if len(t) > 1]
 
 
 def offline_search(q: str, n: int) -> list[dict[str, Any]]:
@@ -90,7 +93,7 @@ async def web_search(input_: dict[str, Any], ctx: AgentContext) -> dict[str, Any
     q = _req(input_, "query", 300)
     depth = input_.get("depth") or "basic"
     n = 8 if depth == "deep" else 4
-    lang = "ko" if re.search(r"[가-힣]", q) else "en"
+    lang = "ko" if re.search(r"[\uac00-\ud7a3]", q) else "en"
     if ctx.offline_search:
         return {"query": q, "source": "offline-kb", "results": offline_search(q, n)}
     try:
@@ -119,6 +122,7 @@ async def web_search(input_: dict[str, Any], ctx: AgentContext) -> dict[str, Any
 # ------------------------------------------------------------------ translation
 LANGS = {"ko": "Korean", "en": "English", "ja": "Japanese", "zh": "Chinese (Simplified)", "es": "Spanish",
          "fr": "French", "de": "German", "vi": "Vietnamese"}
+# offline fallback dictionary (language data: Korean <-> English phrases)
 PHRASEBOOK = {
     ("ko", "en"): {"안녕하세요": "Hello", "감사합니다": "Thank you", "만나서 반갑습니다": "Nice to meet you",
                    "결제": "payment", "에이전트": "agent", "데이터": "data", "여행": "travel", "예산": "budget"},
@@ -131,8 +135,8 @@ async def translate(input_: dict[str, Any], ctx: AgentContext) -> dict[str, Any]
     text = _req(input_, "text", 8000)
     target = (input_.get("target_lang") or "en").lower()
     if target not in LANGS:
-        raise AgentInputError(f"target_lang 은 {', '.join(LANGS)} 중 하나여야 합니다")
-    source = "ko" if re.search(r"[가-힣]", text) else "ja" if re.search(r"[ぁ-んァ-ン]", text) else "en"
+        raise AgentInputError(f"target_lang must be one of {', '.join(LANGS)}")
+    source = "ko" if re.search(r"[\uac00-\ud7a3]", text) else "ja" if re.search(r"[ぁ-んァ-ン]", text) else "en"
     if await ctx.llm.available():
         try:
             res = await ctx.llm.chat([
@@ -148,13 +152,13 @@ async def translate(input_: dict[str, Any], ctx: AgentContext) -> dict[str, Any]
     for k, v in sorted(book.items(), key=lambda kv: -len(kv[0])):
         out = re.sub(re.escape(k), v, out, flags=re.I)
     return {"translation": out, "source_lang": source, "target_lang": target, "engine": "phrasebook-fallback",
-            "chars": len(text), "note": "LLM 미사용 — 사전 기반 근사 번역"}
+            "chars": len(text), "note": "No LLM — approximate phrasebook translation"}
 
 
 # ------------------------------------------------------------------ image generation
 ART_DIRECTOR = (
     "You are an art director for a vector illustration renderer. Given the user's image request, reply with JSON only: "
-    '{"title": short Korean title (<=20 chars), "subtitle": short caption (<=30 chars), '
+    '{"title": short English title (<=20 chars), "subtitle": short caption (<=30 chars), '
     '"scene": one of ["mountains","city","sea","space","forest","desert","snow","abstract"], '
     '"time": one of ["day","sunset","night","dawn"], '
     '"subject": one of ["cat","dog","rocket","tree","house","car","robot","heart","star","coin","none"], '
@@ -168,7 +172,7 @@ async def generate_image(input_: dict[str, Any], ctx: AgentContext) -> dict[str,
     prompt = _req(input_, "prompt", 500)
     quality = input_.get("quality") or "standard"
     if quality not in SIZES:
-        raise AgentInputError("quality 는 standard | hd | ultra 중 하나입니다")
+        raise AgentInputError("quality must be one of standard | hd | ultra")
     engine = "procedural-fallback"
     spec = fallback_spec(prompt)
     if await ctx.llm.available():
@@ -213,7 +217,7 @@ async def sketch_image(input_: dict[str, Any], ctx: AgentContext) -> dict[str, A
 
 # ------------------------------------------------------------------ summarization
 def _sentences(text: str) -> list[str]:
-    parts = re.split(r"(?<=[.!?。])\s+|(?<=다\.)\s*|\n+", re.sub(r"[ \t]+", " ", text))
+    parts = re.split(r"(?<=[.!?。])\s+|(?<=\ub2e4\.)\s*|\n+", re.sub(r"[ \t]+", " ", text))  # \ub2e4\. = Korean "-da."
     return [p.strip() for p in parts if len(p.strip()) > 5]
 
 
@@ -231,7 +235,7 @@ async def summarize(input_: dict[str, Any], ctx: AgentContext) -> dict[str, Any]
     if await ctx.llm.available() and len(text) > 200:
         try:
             res = await ctx.llm.chat([
-                {"role": "system", "content": f"Summarize the user's text in Korean in at most {n} sentences. "
+                {"role": "system", "content": f"Summarize the user's text in English in at most {n} sentences. "
                                               "Then list up to 3 key points as '- ' bullets. Output plain text."},
                 {"role": "user", "content": text}], temperature=0.2, max_tokens=600)
             return {"summary": res.content.strip(), "engine": ctx.llm.model, "chars": len(text)}
@@ -242,90 +246,95 @@ async def summarize(input_: dict[str, Any], ctx: AgentContext) -> dict[str, Any]
 
 # ------------------------------------------------------------------ catalogue
 PROVIDERS = [
-    {"id": "market-labs", "name": "Market Labs", "description": "검색·요약 등 범용 정보 에이전트 공급자"},
-    {"id": "linguabridge", "name": "LinguaBridge", "description": "다국어 번역 에이전트 공급자"},
-    {"id": "pixelforge", "name": "PixelForge", "description": "이미지 생성 에이전트 공급자"},
-    {"id": "translite", "name": "TransLite", "description": "짧은 문장 전용 저가 번역 공급자"},
-    {"id": "sketchbot", "name": "SketchBot", "description": "저가 스케치 이미지 공급자"},
+    {"id": "market-labs", "name": "Market Labs", "description": "Provider of general-purpose information agents such as search and summarization"},
+    {"id": "linguabridge", "name": "LinguaBridge", "description": "Provider of multilingual translation agents"},
+    {"id": "pixelforge", "name": "PixelForge", "description": "Provider of image generation agents"},
+    {"id": "translite", "name": "TransLite", "description": "Low-cost translation provider for short texts"},
+    {"id": "sketchbot", "name": "SketchBot", "description": "Low-cost sketch image provider"},
 ]
 
 BUILTIN_AGENTS: list[dict[str, Any]] = [
     {
-        "id": "web-search", "name": "웹 검색 에이전트", "provider_id": "market-labs", "category": "검색", "icon": "🔎",
-        "handler": web_search, "tags": ["검색", "위키백과", "리서치"],
-        "summary": "질의에 맞는 웹(위키백과) 문서를 찾아 제목·요약·링크를 돌려줍니다.",
-        "description": "한국어/영어 질의를 받아 위키백과 검색 API로 상위 문서를 찾습니다. deep 모드는 본문 요약(extract)까지 포함합니다. "
-                       "네트워크가 없으면 내장 지식베이스로 대체합니다.",
+        "id": "web-search", "name": "Web search agent", "provider_id": "market-labs", "category": "Search", "icon": "🔎",
+        "handler": web_search, "tags": ["search", "Wikipedia", "research"],
+        "summary": "Finds web (Wikipedia) articles for a query and returns their titles, snippets and links.",
+        "description": "Takes a query in English or Korean and finds the top articles with the Wikipedia search API. Deep mode also "
+                       "includes article extracts. Without a network connection it falls back to a built-in knowledge base.",
         "pricing": {"model": "tiered", "field": "depth", "default": "basic",
-                    "tiers": {"basic": {"price": "0.01", "label": "기본 검색 (4건)"},
-                              "deep": {"price": "0.03", "label": "심층 검색 (8건+본문)"}}},
+                    "tiers": {"basic": {"price": "0.01", "label": "Basic search (4 results)"},
+                              "deep": {"price": "0.03", "label": "Deep search (8 results + extracts)"}}},
         "input_schema": {"type": "object", "required": ["query"], "properties": {
-            "query": {"type": "string", "description": "검색어"},
-            "depth": {"type": "string", "enum": ["basic", "deep"], "description": "검색 깊이"}}},
-        "sample_input": {"query": "스테이블코인 결제", "depth": "basic"}, "featured": 1,
+            "query": {"type": "string", "description": "Search query"},
+            "depth": {"type": "string", "enum": ["basic", "deep"], "description": "Search depth"}}},
+        "sample_input": {"query": "stablecoin payments", "depth": "basic"}, "featured": 1,
     },
     {
-        "id": "translator", "name": "번역 에이전트", "provider_id": "linguabridge", "category": "언어", "icon": "🌐",
-        "handler": translate, "tags": ["번역", "다국어", "gemma4"],
-        "summary": "gemma4 기반 다국어 번역. 1,000자 단위 과금.",
-        "description": "한국어·영어·일본어·중국어·스페인어·프랑스어·독일어·베트남어 간 번역. 로컬 gemma4 26B-A4B MoE 모델을 사용하며, "
-                       "모델이 없으면 사전 기반 근사 번역으로 대체합니다.",
-        "pricing": {"model": "per_unit", "field": "text", "unit_size": 1000, "unit_label": "1,000자",
+        "id": "translator", "name": "Translation agent", "provider_id": "linguabridge", "category": "Language", "icon": "🌐",
+        "handler": translate, "tags": ["translation", "multilingual", "gemma4"],
+        "summary": "Multilingual translation powered by gemma4. Billed per 1,000 characters.",
+        "description": "Translates between Korean, English, Japanese, Chinese, Spanish, French, German and Vietnamese. Runs the local "
+                       "gemma4 26B-A4B MoE model and falls back to an approximate phrasebook translation when the model is unavailable.",
+        "pricing": {"model": "per_unit", "field": "text", "unit_size": 1000, "unit_label": "1,000 chars",
                     "price_per_unit": "0.01", "min": "0.005", "max": "0.50"},
         "input_schema": {"type": "object", "required": ["text", "target_lang"], "properties": {
-            "text": {"type": "string", "description": "번역할 텍스트"},
-            "target_lang": {"type": "string", "enum": list(LANGS), "description": "목표 언어 코드"}}},
-        "sample_input": {"text": "안녕하세요, 만나서 반갑습니다. 오늘 결제는 에이전트가 처리합니다.", "target_lang": "en"},
+            "text": {"type": "string", "description": "Text to translate"},
+            "target_lang": {"type": "string", "enum": list(LANGS), "description": "Target language code"}}},
+        "sample_input": {"text": "Hello, nice to meet you. An agent handles today's payment.", "target_lang": "ko"},
         "featured": 1,
     },
     {
-        "id": "image-gen", "name": "이미지 생성 에이전트", "provider_id": "pixelforge", "category": "이미지", "icon": "🎨",
-        "handler": generate_image, "tags": ["이미지", "일러스트", "생성"],
-        "summary": "프롬프트로 일러스트를 생성합니다. 품질별 가격표(512px / 1024px / 2048px 포스터).",
-        "description": "gemma4 아트 디렉터가 장면(배경·시간대·피사체·팔레트)을 설계하고 벡터 렌더러가 SVG/PNG 이미지를 만듭니다. "
-                       "ultra(포스터) 등급은 $1.20 로 기본 지출 정책(건당 $1.00)을 넘어 가드 차단 데모에 쓰입니다.",
+        "id": "image-gen", "name": "Image generation agent", "provider_id": "pixelforge", "category": "Image", "icon": "🎨",
+        "handler": generate_image, "tags": ["image", "illustration", "generation"],
+        "summary": "Generates an illustration from a prompt. Priced by quality (512px / 1024px / 2048px poster).",
+        "description": "A gemma4 art director designs the scene (setting, time of day, subject, palette) and a vector renderer "
+                       "produces the SVG/PNG image. The ultra (poster) tier costs $1.20, above the default spend policy "
+                       "($1.00 per transaction), so it is used to demo a guard block.",
         "pricing": {"model": "tiered", "field": "quality", "default": "standard",
-                    "tiers": {"standard": {"price": "0.04", "label": "표준 512px"},
+                    "tiers": {"standard": {"price": "0.04", "label": "Standard 512px"},
                               "hd": {"price": "0.08", "label": "HD 1024px"},
-                              "ultra": {"price": "1.20", "label": "포스터 2048px"}}},
+                              "ultra": {"price": "1.20", "label": "Poster 2048px"}}},
         "input_schema": {"type": "object", "required": ["prompt"], "properties": {
-            "prompt": {"type": "string", "description": "그릴 장면 설명"},
-            "quality": {"type": "string", "enum": ["standard", "hd", "ultra"], "description": "품질 등급"}}},
-        "sample_input": {"prompt": "노을 지는 바다 위를 나는 로켓", "quality": "standard"}, "featured": 1,
+            "prompt": {"type": "string", "description": "Scene to draw"},
+            "quality": {"type": "string", "enum": ["standard", "hd", "ultra"], "description": "Quality tier"}}},
+        "sample_input": {"prompt": "A rocket flying over the sea at sunset", "quality": "standard"}, "featured": 1,
     },
     {
-        "id": "summarizer", "name": "문서 요약 에이전트", "provider_id": "market-labs", "category": "언어", "icon": "📝",
-        "handler": summarize, "tags": ["요약", "문서"],
-        "summary": "긴 문서를 핵심 문장과 요점으로 요약합니다.",
-        "description": "gemma4 로 한국어 요약과 핵심 요점을 생성합니다. 모델이 없으면 추출 요약으로 대체합니다.",
-        "pricing": {"model": "per_unit", "field": "text", "unit_size": 2000, "unit_label": "2,000자",
+        "id": "summarizer", "name": "Document summarizer", "provider_id": "market-labs", "category": "Language", "icon": "📝",
+        "handler": summarize, "tags": ["summary", "documents"],
+        "summary": "Summarizes a long document into key sentences and points.",
+        "description": "Writes a summary and key points with gemma4. Falls back to an extractive summary when the model is "
+                       "unavailable.",
+        "pricing": {"model": "per_unit", "field": "text", "unit_size": 2000, "unit_label": "2,000 chars",
                     "price_per_unit": "0.005", "min": "0.005", "max": "0.20"},
         "input_schema": {"type": "object", "required": ["text"], "properties": {
-            "text": {"type": "string", "description": "요약할 문서"},
-            "sentences": {"type": "integer", "description": "요약 문장 수"}}},
-        "sample_input": {"text": "이번 분기 신규 서비스는 3개 고객사를 대상으로 시범 운영되었다. A사는 결제 연동을 완료했고 B사는 데이터 이관이 지연되고 있다. "
-                                 "지연 원인은 레거시 파일의 메타데이터 누락이다. C사는 다음 달 착수 예정이다.", "sentences": 2},
+            "text": {"type": "string", "description": "Document to summarize"},
+            "sentences": {"type": "integer", "description": "Number of summary sentences"}}},
+        "sample_input": {"text": "This quarter the new service ran as a pilot with three customers. Company A finished the payment "
+                                 "integration, while data migration at Company B is delayed. The delay is caused by missing metadata "
+                                 "in legacy files. Company C is scheduled to start next month.", "sentences": 2},
     },
     {
-        "id": "translator-lite", "name": "라이트 번역", "provider_id": "translite", "category": "언어", "icon": "💬",
-        "handler": translate_lite, "tags": ["번역", "저가", "짧은 문장"],
-        "summary": "1,000자 이하 짧은 문장 전용 저가 번역. 호출당 정액.",
-        "description": "짧은 문장(최대 1,000자)만 처리하는 대신 저렴한 경쟁 번역 에이전트입니다. 긴 문서는 번역 에이전트(LinguaBridge)를 쓰세요.",
+        "id": "translator-lite", "name": "Translator Lite", "provider_id": "translite", "category": "Language", "icon": "💬",
+        "handler": translate_lite, "tags": ["translation", "low-cost", "short text"],
+        "summary": "Low-cost translation for short texts of up to 1,000 characters. Flat price per call.",
+        "description": "A cheaper rival translation agent that handles only short texts (up to 1,000 characters). For long "
+                       "documents, use the Translation agent (LinguaBridge).",
         "pricing": {"model": "per_call", "price": "0.004"},
         "input_schema": {"type": "object", "required": ["text", "target_lang"], "properties": {
-            "text": {"type": "string", "description": "번역할 텍스트 (최대 1,000자)"},
-            "target_lang": {"type": "string", "enum": list(LANGS), "description": "목표 언어 코드"}}},
-        "sample_input": {"text": "오늘 회의는 3시에 시작합니다.", "target_lang": "en"},
+            "text": {"type": "string", "description": "Text to translate (up to 1,000 characters)"},
+            "target_lang": {"type": "string", "enum": list(LANGS), "description": "Target language code"}}},
+        "sample_input": {"text": "Today's meeting starts at 3 p.m.", "target_lang": "ko"},
     },
     {
-        "id": "sketch-image", "name": "스케치 이미지", "provider_id": "sketchbot", "category": "이미지", "icon": "✏️",
-        "handler": sketch_image, "tags": ["이미지", "저가", "스케치"],
-        "summary": "키워드 기반 절차적 스케치(512px). 아트 디렉터 없이 빠르고 저렴합니다.",
-        "description": "LLM 아트 디렉터 없이 키워드로 장면을 구성하는 저가 이미지 에이전트입니다. 품질보다 속도·비용이 중요할 때 적합합니다.",
+        "id": "sketch-image", "name": "Sketch image", "provider_id": "sketchbot", "category": "Image", "icon": "✏️",
+        "handler": sketch_image, "tags": ["image", "low-cost", "sketch"],
+        "summary": "Keyword-based procedural sketch (512px). Fast and cheap, with no art director.",
+        "description": "A low-cost image agent that composes the scene from keywords, without the LLM art director. A good fit "
+                       "when speed and cost matter more than quality.",
         "pricing": {"model": "per_call", "price": "0.015"},
         "input_schema": {"type": "object", "required": ["prompt"], "properties": {
-            "prompt": {"type": "string", "description": "그릴 장면 설명"}}},
-        "sample_input": {"prompt": "밤하늘 아래 도시"},
+            "prompt": {"type": "string", "description": "Scene to draw"}}},
+        "sample_input": {"prompt": "A city under the night sky"},
     },
 ]
 

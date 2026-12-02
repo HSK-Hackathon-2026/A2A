@@ -1,9 +1,9 @@
-"""Agent price lists (가격표) and quotes.
+"""Agent price lists and quotes.
 
 Supported models
 ----------------
 per_call   {"model": "per_call", "price": "0.01"}
-per_unit   {"model": "per_unit", "field": "text", "unit_size": 1000, "unit_label": "1,000자",
+per_unit   {"model": "per_unit", "field": "text", "unit_size": 1000, "unit_label": "1,000 chars",
             "price_per_unit": "0.01", "min": "0.005", "max": "0.50"}
 tiered     {"model": "tiered", "field": "quality", "default": "standard",
             "tiers": {"standard": {"price": "0.04", "label": "512px"}, ...}}
@@ -57,7 +57,7 @@ def validate_pricing(p: dict[str, Any]) -> dict[str, Any]:
 
 
 def price_list(p: dict[str, Any], fee_rate: str) -> list[dict[str, str]]:
-    """Human-readable 가격표 rows."""
+    """Human-readable price list rows."""
     fr = to_decimal(fee_rate)
 
     def row(label: str, base: Decimal, note: str = "") -> dict[str, str]:
@@ -66,11 +66,11 @@ def price_list(p: dict[str, Any], fee_rate: str) -> list[dict[str, str]]:
                 "note": note}
 
     if p["model"] == "per_call":
-        return [row("1회 호출", to_decimal(p["price"]))]
+        return [row("Per call", to_decimal(p["price"]))]
     if p["model"] == "per_unit":
-        rows = [row(f"{p['unit_label']}당", to_decimal(p["price_per_unit"]), f"최소 ${p['min']}")]
+        rows = [row(f"per {p['unit_label']}", to_decimal(p["price_per_unit"]), f"min ${p['min']}")]
         if p.get("max"):
-            rows[0]["note"] += f", 최대 ${p['max']}"
+            rows[0]["note"] += f", max ${p['max']}"
         return rows
     return [row(t["label"], to_decimal(t["price"]), k) for k, t in p["tiers"].items()]
 
@@ -80,7 +80,7 @@ def quote(p: dict[str, Any], fee_rate: str, input_: dict[str, Any]) -> dict[str,
     detail = ""
     if p["model"] == "per_call":
         base = to_decimal(p["price"])
-        detail = "1회 호출"
+        detail = "flat price"
     elif p["model"] == "per_unit":
         val = input_.get(p["field"], "")
         length = len(val) if isinstance(val, str) else len(str(val))
@@ -89,13 +89,13 @@ def quote(p: dict[str, Any], fee_rate: str, input_: dict[str, Any]) -> dict[str,
         base = max(base, to_decimal(p["min"]))
         if p.get("max"):
             base = min(base, to_decimal(p["max"]))
-        detail = f"{length:,}자 → {units} × {p['unit_label']}"
+        detail = f"{length:,} chars → {units} × {p['unit_label']}"
     else:
         tier = str(input_.get(p["field"]) or p["default"])
         if tier not in p["tiers"]:
             raise PricingError(f"unknown {p['field']} '{tier}' (options: {', '.join(p['tiers'])})")
         base = to_decimal(p["tiers"][tier]["price"])
-        detail = f"{p['tiers'][tier]['label']} ({tier})"
+        detail = f"{p['tiers'][tier]['label']} · {tier}"
     base = base.quantize(Decimal("0.000001"), rounding=ROUND_UP)
     fee = (base * fr).quantize(Decimal("0.000001"), rounding=ROUND_UP)
     return {"base": fmt_amount(base), "fee": fmt_amount(fee), "total": fmt_amount(base + fee),
@@ -104,8 +104,8 @@ def quote(p: dict[str, Any], fee_rate: str, input_: dict[str, Any]) -> dict[str,
 
 def summary(p: dict[str, Any]) -> str:
     if p["model"] == "per_call":
-        return f"${p['price']}/회"
+        return f"${p['price']}/call"
     if p["model"] == "per_unit":
         return f"${p['price_per_unit']}/{p['unit_label']}"
     prices = sorted(to_decimal(t["price"]) for t in p["tiers"].values())
-    return f"${fmt_amount(prices[0])}~${fmt_amount(prices[-1])}/회"
+    return f"${fmt_amount(prices[0])}~${fmt_amount(prices[-1])}/call"

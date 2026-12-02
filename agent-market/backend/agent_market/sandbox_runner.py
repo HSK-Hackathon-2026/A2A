@@ -245,43 +245,43 @@ def check_code(code: str) -> list[str]:
     """Return a list of policy violations (empty == OK)."""
     issues: list[str] = []
     if len(code) > MAX_CODE:
-        return [f"코드가 너무 깁니다 (최대 {MAX_CODE:,}자)"]
+        return [f"Code is too long (max {MAX_CODE:,} characters)"]
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
-        return [f"문법 오류: {e.msg} (line {e.lineno})"]
+        return [f"Syntax error: {e.msg} (line {e.lineno})"]
     has_run = False
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name == "run" and node in tree.body:
             has_run = True
             if not node.args.args:
-                issues.append("run(input) 은 인자 1개를 받아야 합니다")
+                issues.append("run(input) must take one argument")
         if isinstance(node, ast.Import):
             for a in node.names:
                 if a.name not in ALLOWED_MODULES and a.name.split(".")[0] not in {m for m in ALLOWED_MODULES if "." not in m}:
-                    issues.append(f"허용되지 않은 import: {a.name} (line {node.lineno})")
+                    issues.append(f"Import not allowed: {a.name} (line {node.lineno})")
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             if node.level or (mod not in ALLOWED_MODULES and mod.split(".")[0] not in {m for m in ALLOWED_MODULES if "." not in m}):
-                issues.append(f"허용되지 않은 import: from {mod} (line {node.lineno})")
+                issues.append(f"Import not allowed: from {mod} (line {node.lineno})")
             for a in node.names:
                 if a.name in BANNED_ATTRS or a.name == "*":
-                    issues.append(f"허용되지 않은 import: from {mod} import {a.name} (line {node.lineno})")
+                    issues.append(f"Import not allowed: from {mod} import {a.name} (line {node.lineno})")
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in BANNED_CALLS:
-            issues.append(f"금지된 함수 호출: {node.func.id}() (line {node.lineno})")
+            issues.append(f"Forbidden function call: {node.func.id}() (line {node.lineno})")
         elif isinstance(node, ast.Name) and node.id in BANNED_CALLS and isinstance(node.ctx, ast.Load):
-            issues.append(f"금지된 이름 참조: {node.id} (line {node.lineno})")
+            issues.append(f"Forbidden name: {node.id} (line {node.lineno})")
         elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
-            issues.append(f"던더 속성 접근 금지: .{node.attr} (line {node.lineno})")
+            issues.append(f"Dunder attribute access is not allowed: .{node.attr} (line {node.lineno})")
         elif isinstance(node, ast.Attribute) and node.attr in BANNED_ATTRS:
-            issues.append(f"금지된 속성 접근: .{node.attr} (line {node.lineno})")
+            issues.append(f"Attribute access is not allowed: .{node.attr} (line {node.lineno})")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "__" in node.value and "{" in node.value:
             # "{0.__class__…}".format(x) walks attributes from inside a string, where the checks above cannot look
-            issues.append(f"던더 이름이 든 서식 문자열 금지 (line {node.lineno})")
+            issues.append(f"Format strings with dunder names are not allowed (line {node.lineno})")
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             pass
     if not has_run:
-        issues.append("최상위에 def run(input): 함수를 정의해야 합니다")
+        issues.append("Define a top-level def run(input): function")
     return sorted(set(issues))
 
 
@@ -296,7 +296,7 @@ def _sandbox_cmd(script: Path) -> tuple[list[str], str]:
 async def run_python_agent(code: str, input_: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
     issues = check_code(code)
     if issues:
-        return {"ok": False, "error": "코드 정책 위반: " + "; ".join(issues), "issues": issues, "duration_ms": 0}
+        return {"ok": False, "error": "Code policy violation: " + "; ".join(issues), "issues": issues, "duration_ms": 0}
     t0 = time.time()
     with tempfile.TemporaryDirectory(prefix="agent-sbx-") as tmp:
         script = Path(tmp) / "harness.py"
@@ -310,13 +310,13 @@ async def run_python_agent(code: str, input_: dict[str, Any], timeout: float = 1
         except TimeoutError:
             proc.kill()
             await proc.wait()
-            return {"ok": False, "error": f"시간 초과 ({timeout:.0f}초)", "duration_ms": int((time.time() - t0) * 1000),
+            return {"ok": False, "error": f"Timed out ({timeout:.0f} s)", "duration_ms": int((time.time() - t0) * 1000),
                     "sandbox": mode}
     ms = int((time.time() - t0) * 1000)
     text = out.decode("utf-8", "replace")[-MAX_OUTPUT:]
     if "@@RESULT@@" not in text:
         tail = err.decode("utf-8", "replace")[-600:]
-        reason = "CPU 시간 초과" if proc.returncode in (-24, 152) else f"프로세스 종료 (code {proc.returncode})"
+        reason = "CPU time limit exceeded" if proc.returncode in (-24, 152) else f"Process exited (code {proc.returncode})"
         return {"ok": False, "error": f"{reason}: {tail.strip()}", "duration_ms": ms, "sandbox": mode}
     payload = json.loads(text.rsplit("@@RESULT@@", 1)[1])
     payload["duration_ms"] = ms
@@ -326,10 +326,10 @@ async def run_python_agent(code: str, input_: dict[str, Any], timeout: float = 1
     return payload
 
 
-PYTHON_TEMPLATE = '''"""내 에이전트 — run(input) 이 마켓 호출 1회에 해당합니다.
+PYTHON_TEMPLATE = '''"""My agent — each run(input) call is one market call.
 
-허용 모듈: json, math, re, datetime, statistics, collections, itertools, random, hashlib, ... (표준 라이브러리 일부)
-네트워크·파일 접근은 차단됩니다. 실행 시간 최대 10초.
+Allowed modules: json, math, re, datetime, statistics, collections, itertools, random, hashlib, ... (part of the standard library)
+Network and file access are blocked. Maximum run time: 10 seconds.
 """
 import re
 from collections import Counter
@@ -337,7 +337,7 @@ from collections import Counter
 
 def run(input):
     text = input.get("text", "")
-    words = re.findall(r"[0-9A-Za-z가-힣]+", text)
+    words = re.findall(r"[0-9A-Za-z\\uac00-\\ud7a3]+", text)  # letters, digits and Hangul syllables
     top = Counter(w.lower() for w in words).most_common(5)
     return {
         "chars": len(text),

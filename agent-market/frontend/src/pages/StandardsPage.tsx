@@ -45,7 +45,7 @@ function Toc({ toc, active, onNavigate }: { toc: TocItem[]; active: string | nul
 }
 
 export default function StandardsPage() {
-  useDocumentTitle("MandatePay 표준");
+  useDocumentTitle("MandatePay standard");
   const spec = useAsync(() => api.mandatepaySpec(), []);
   const location = useLocation();
   const [tocOpen, setTocOpen] = useState(false);
@@ -68,39 +68,40 @@ export default function StandardsPage() {
     <div className="container page standards-page">
       <header className="page-head">
         <div>
-          <p className="eyebrow">결제 표준 · Payment extension</p>
+          <p className="eyebrow">Payment standard · Protocol extension</p>
           <h1>MandatePay</h1>
           <p className="page-sub">
-            MCP(프로토콜)와 OpenAI 호환 API 에 공통으로 쓰는 호출 단위 결제 확장입니다. x402 v2 호환 PaymentRequired 와 HSP Cart / Payment Mandate
-            를 그대로 싣고, 지갑 서명 전에 지출 정책 가드를 거치도록 규정합니다.
+            A per-call payment extension shared by A2A (agent-to-agent delegation), MCP (protocol) and the OpenAI-compatible API. It carries an x402
+            v2-compatible PaymentRequired and the HSP Cart / Payment Mandate as they are, and requires every payment to pass Spend Guard before the wallet
+            signs. On A2A it travels in the payment status keys of the A2A x402 extension.
           </p>
           {spec.data && (
             <div className="spec-badges">
               <code className="mp-identifier">{spec.data.identifier}</code>
               <Badge tone="accent">v{spec.data.version}</Badge>
-              {draft && <Badge tone="warning">초안 작성 중</Badge>}
+              {draft && <Badge tone="warning">Draft in progress</Badge>}
             </div>
           )}
         </div>
         <div className="page-head-actions">
-          {spec.data && <CopyButton text={spec.data.markdown} label="Markdown 복사" />}
+          {spec.data && <CopyButton text={spec.data.markdown} label="Copy Markdown" />}
           <LinkButton to="/integrations" variant="secondary" size="sm">
-            MCP · API 연동
+            A2A · MCP · API integrations
           </LinkButton>
         </div>
       </header>
 
       {spec.loading && !spec.data ? (
-        <PageLoader label="명세를 불러오는 중…" />
+        <PageLoader label="Loading the specification…" />
       ) : spec.error || !doc ? (
-        <Alert tone="danger" title="명세를 불러오지 못했습니다">
+        <Alert tone="danger" title="Couldn't load the specification">
           {spec.error}
         </Alert>
       ) : (
         <div className={cx("spec-layout", toc.length === 0 && "no-toc")}>
           {toc.length > 0 && (
-            <nav className="spec-toc" aria-label="목차">
-              <p className="spec-toc-title">목차</p>
+            <nav className="spec-toc" aria-label="Contents">
+              <p className="spec-toc-title">Contents</p>
               <Toc toc={toc} active={active} />
             </nav>
           )}
@@ -108,19 +109,19 @@ export default function StandardsPage() {
             {toc.length > 0 && (
               <div className="spec-toc-mobile">
                 <Button size="sm" variant="secondary" aria-expanded={tocOpen} onClick={() => setTocOpen((v) => !v)}>
-                  {tocOpen ? "▾ 목차 닫기" : "▸ 목차 열기"}
+                  {tocOpen ? "▾ Hide contents" : "▸ Show contents"}
                 </Button>
                 {tocOpen && (
-                  <nav aria-label="목차 (모바일)">
+                  <nav aria-label="Contents (mobile)">
                     <Toc toc={toc} active={active} onNavigate={() => setTocOpen(false)} />
                   </nav>
                 )}
               </div>
             )}
             {draft && (
-              <Alert tone="info" title="명세 문서를 준비하고 있습니다">
-                전체 명세(docs/standards/MandatePay-v0.1.md)가 아직 게시되지 않았습니다. 요약은 <Link to="/integrations#mandatepay">연동 페이지</Link> 를
-                참고하세요.
+              <Alert tone="info" title="The specification is being prepared">
+                The full specification (docs/standards/MandatePay-v0.1.md) hasn't been published yet. See the{" "}
+                <Link to="/integrations#mandatepay">Integrations page</Link> for a summary.
               </Alert>
             )}
             <MarkdownDoc html={doc.html} />

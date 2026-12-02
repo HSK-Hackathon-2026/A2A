@@ -50,6 +50,9 @@ export interface SkillItem {
   title: string | null;
   args: Record<string, unknown> | null;
   price: ToolCallEvent["price"] | null;
+  /** "a2a" (delegated to an AgentPort agent) or "mcp" (older conversations) */
+  protocol: string;
+  agentUrl: string | null;
   payments: PaymentEvent[];
   approval: (ApprovalRequiredEvent & { receivedAt: number }) | null;
   result: ToolResultEvent | null;
@@ -80,6 +83,7 @@ export type EntryKind =
   | "request"
   | "stream"
   | "status"
+  | "a2a"
   | "mcp"
   | "llm"
   | "skill"
@@ -130,28 +134,28 @@ export const EMPTY_STATE: ChatState = {
 
 // ------------------------------------------------------------------ labels
 const MP_STATUS: Record<string, { label: string; tone: Tone }> = {
-  running: { label: "진행 중", tone: "info" },
-  succeeded: { label: "성공", tone: "success" },
-  spend_policy_blocked: { label: "가드 차단", tone: "danger" },
-  approval_required: { label: "승인 대기", tone: "warning" },
-  approval_timeout: { label: "승인 시간 초과", tone: "danger" },
-  approval_rejected: { label: "승인 거절", tone: "danger" },
-  price_exceeded: { label: "가격 상한 초과", tone: "danger" },
-  execution_failed: { label: "실행 실패·환불", tone: "danger" },
-  payment_invalid: { label: "결제 검증 실패", tone: "danger" },
-  payment_pending: { label: "결제 처리 중", tone: "warning" },
-  payment_expired: { label: "결제 만료", tone: "danger" },
-  settlement_failed: { label: "정산 실패", tone: "danger" },
-  input_mismatch: { label: "입력 불일치", tone: "danger" },
-  failed: { label: "결제 실패", tone: "danger" },
-  error: { label: "오류", tone: "danger" },
-  interrupted: { label: "중단됨", tone: "neutral" },
+  running: { label: "In progress", tone: "info" },
+  succeeded: { label: "Succeeded", tone: "success" },
+  spend_policy_blocked: { label: "Blocked by guard", tone: "danger" },
+  approval_required: { label: "Awaiting approval", tone: "warning" },
+  approval_timeout: { label: "Approval timed out", tone: "danger" },
+  approval_rejected: { label: "Approval rejected", tone: "danger" },
+  price_exceeded: { label: "Price cap exceeded", tone: "danger" },
+  execution_failed: { label: "Failed · refunded", tone: "danger" },
+  payment_invalid: { label: "Payment verification failed", tone: "danger" },
+  payment_pending: { label: "Payment pending", tone: "warning" },
+  payment_expired: { label: "Payment expired", tone: "danger" },
+  settlement_failed: { label: "Settlement failed", tone: "danger" },
+  input_mismatch: { label: "Input mismatch", tone: "danger" },
+  failed: { label: "Payment failed", tone: "danger" },
+  error: { label: "Error", tone: "danger" },
+  interrupted: { label: "Interrupted", tone: "neutral" },
   // legacy (HTTP x402 era)
-  blocked: { label: "가드 차단", tone: "danger" },
-  approval_pending: { label: "승인 대기", tone: "warning" },
-  agent_failed: { label: "실행 실패·환불", tone: "danger" },
-  payment_failed: { label: "결제 실패", tone: "danger" },
-  free: { label: "무료", tone: "neutral" },
+  blocked: { label: "Blocked by guard", tone: "danger" },
+  approval_pending: { label: "Awaiting approval", tone: "warning" },
+  agent_failed: { label: "Failed · refunded", tone: "danger" },
+  payment_failed: { label: "Payment failed", tone: "danger" },
+  free: { label: "Free", tone: "neutral" },
 };
 
 export function mpStatusInfo(status: string | null | undefined): { label: string; tone: Tone } {
@@ -160,10 +164,10 @@ export function mpStatusInfo(status: string | null | undefined): { label: string
 
 export const STEP_NAMES: Record<string, string> = {
   mandate: "payment-required",
-  guard: "지출 정책 가드",
-  sign: "지갑 서명",
-  hsp: "HSP 정산",
-  result: "재호출·결과",
+  guard: "Spend Guard",
+  sign: "Wallet signature",
+  hsp: "HSP settlement",
+  result: "payment-submitted · result",
 };
 
 function toneOfPayment(status: string): EntryTone {
@@ -268,6 +272,8 @@ function upsertSkill(d: Draft, runKey: string, callId: string, init: Partial<Ski
     title: null,
     args: null,
     price: null,
+    protocol: "mcp",
+    agentUrl: null,
     payments: [],
     approval: null,
     result: null,
@@ -335,8 +341,8 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
         kind: "stream",
         direction: "in",
         method: "SSE",
-        title: "chat.completion.chunk 스트림 시작",
-        detail: `run ${ev.run_id} · ${ev.protocol ?? "MCP + MandatePay"} · LLM ${ev.llm_api ?? "openai-chat-completions"}`,
+        title: "chat.completion.chunk stream started",
+        detail: `run ${ev.run_id} · ${ev.protocol ?? "A2A + x402 (MandatePay)"} · LLM ${ev.llm_api ?? "openai-chat-completions"}`,
         tone: "info",
         payload: ev,
         at,
@@ -346,6 +352,24 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
     case "status":
       d.status = ev.text;
       addEntry(d, runKey, { kind: "status", title: ev.text, at });
+      break;
+    case "a2a":
+      addEntry(d, runKey, {
+        kind: "a2a",
+        callId: ev.call_id ?? null,
+        direction: ev.direction,
+        method: ev.method,
+        title: stripArrow(ev.summary || ev.method),
+        tone: /payment-required/.test(ev.summary)
+          ? "warn"
+          : /completed|payment-completed|Agent Card/.test(ev.summary)
+            ? "ok"
+            : /error|failed|rejected|canceled/.test(ev.summary)
+              ? "danger"
+              : null,
+        payload: ev.payload,
+        at,
+      });
       break;
     case "mcp":
       addEntry(d, runKey, {
@@ -366,7 +390,7 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
         direction: "out",
         method: "chat.completions",
         title: `OpenAI chat.completions · step ${ev.step}`,
-        detail: `${ev.model} · ${ev.elapsed}s · ${names.length ? `tool_calls → ${names.join(", ")}` : "최종 답변 생성"}`,
+        detail: `${ev.model} · ${ev.elapsed}s · ${names.length ? `tool_calls → ${names.join(", ")}` : "final answer"}`,
         payload: { api: ev.api ?? "openai-chat-completions", model: ev.model, step: ev.step, elapsed_sec: ev.elapsed, tool_calls: ev.tool_calls },
         at,
       });
@@ -386,13 +410,15 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
         title: ev.title ?? s.title,
         args: ev.arguments ?? s.args,
         price: ev.price ?? s.price,
+        protocol: ev.protocol ?? s.protocol,
+        agentUrl: ev.agent_url ?? s.agentUrl,
         at: s.at ?? at,
       }));
-      d.status = "스킬 구매 중…";
+      d.status = ev.protocol === "a2a" ? "Delegating over A2A…" : "Calling a paid agent…";
       addEntry(d, runKey, {
         kind: "skill",
         callId,
-        title: `스킬 선택 · ${ev.title ?? ev.tool}`,
+        title: `${ev.protocol === "a2a" ? "Delegate to" : "Selected agent"} · ${ev.title ?? ev.tool}`,
         detail: `${ev.tool}(${argsPreview(ev.arguments, 40)})`,
         payload: { tool: ev.tool, agent_id: ev.agent_id, arguments: ev.arguments, price: ev.price },
         at,
@@ -428,8 +454,8 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
       addEntry(d, runKey, {
         kind: "approval",
         callId,
-        title: `사람 승인 요청 · $${ev.amount_usd ?? "?"}`,
-        detail: `${ev.summary ?? ""}${ev.wait_sec ? ` · ${ev.wait_sec}초 대기` : ""}`.trim() || null,
+        title: `Human approval requested · $${ev.amount_usd ?? "?"}`,
+        detail: `${ev.summary ?? ""}${ev.wait_sec ? ` · waits up to ${ev.wait_sec}s` : ""}`.trim() || null,
         tone: "warn",
         payload: ev,
         at,
@@ -448,6 +474,8 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
         tool: s.tool || ev.tool,
         agentId: s.agentId ?? ev.agent_id ?? null,
         title: s.title ?? ev.title ?? null,
+        protocol: ev.protocol ?? (ev.a2a ? "a2a" : s.protocol),
+        agentUrl: s.agentUrl ?? ev.agent_url ?? null,
         payments: s.payments.length ? s.payments : (ev.steps ?? []),
       }));
       const amount = ev.receipt?.amountUsd;
@@ -461,10 +489,10 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
         kind: "result",
         callId,
         direction: "in",
-        method: "tools/call",
+        method: ev.a2a || ev.protocol === "a2a" ? "message/send" : "tools/call",
         title: `${ev.title ?? ev.tool} · ${mpStatusInfo(ev.status).label}${amount ? ` · $${amount}` : ""}`,
         detail: ev.receipt?.txHash
-          ? `HSP 영수증 · tx ${shortHash(ev.receipt.txHash)} · ${ev.receipt.status ?? ""}`
+          ? `HSP receipt · tx ${shortHash(ev.receipt.txHash)} · ${ev.receipt.status ?? ""}`
           : (ev.decision?.summary ?? ev.error ?? null),
         tone: toneOfStatus(ev.status),
         payload: {
@@ -476,10 +504,11 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
           refund: ev.refund,
           invocation_id: ev.invocation_id,
           duration_ms: ev.duration_ms,
+          a2a: ev.a2a,
         },
         at,
       });
-      if (d.status === "스킬 구매 중…") d.status = "결과를 검토하는 중…";
+      if (d.status === "Calling a paid agent…" || d.status === "Delegating over A2A…") d.status = "Reviewing the results…";
       break;
     }
     case "call": {
@@ -513,7 +542,7 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
       else d.items.push(item);
       addEntry(d, runKey, {
         kind: "spend",
-        title: `지출 요약 · 합계 $${ev.total ?? "0"}`,
+        title: `Spend summary · total $${ev.total ?? "0"}`,
         detail: (ev.items ?? []).map((it) => `${it.agent ?? it.agent_id} $${it.amount ?? "0"}`).join(", ") || null,
         tone: "ok",
         payload: ev,
@@ -525,10 +554,10 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
       if (ev.budget) d.budget = ev.budget;
       addEntry(d, runKey, {
         kind: "spend",
-        title: "세션 예산 갱신",
+        title: "Conversation budget updated",
         detail: ev.budget
-          ? `사용 $${ev.budget.spent_usd} / 한도 $${ev.budget.limit_usd} · 남은 $${ev.budget.remaining_usd}`
-          : "예산 정보 없음",
+          ? `spent $${ev.budget.spent_usd} / limit $${ev.budget.limit_usd} · $${ev.budget.remaining_usd} left`
+          : "No budget info",
         payload: ev,
         at,
       });
@@ -576,7 +605,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         request: action.request,
       });
       d.items.push({ kind: "user", key: `${action.runKey}:u`, runKey: action.runKey, text: action.prompt, at: action.at });
-      d.status = "요청을 보내는 중…";
+      d.status = "Sending the request…";
       if (action.request) {
         addEntry(d, action.runKey, {
           kind: "request",
@@ -609,7 +638,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       patchRun(d, action.runKey, { status: "done", summary, usage });
       upsertAssistant(d, action.runKey, (a) => ({
         ...a,
-        content: a.content || "(응답 없음)",
+        content: a.content || "(no response)",
         streaming: false,
         summary,
         usage: usage ?? a.usage,
@@ -623,8 +652,8 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         method: "SSE",
         title: "finish_reason: stop · mandatepay.summary",
         detail: summary
-          ? `결제 ${summary.receipts.length}건 · 합계 $${summary.totalUsd}${usage ? ` · 토큰 ${usage.prompt_tokens}+${usage.completion_tokens}` : ""}`
-          : "요약 없음",
+          ? `${summary.receipts.length} ${summary.receipts.length === 1 ? "payment" : "payments"} · total $${summary.totalUsd}${usage ? ` · tokens ${usage.prompt_tokens}+${usage.completion_tokens}` : ""}`
+          : "No summary",
         tone: "ok",
         payload: { usage, mandatepay: { summary } },
         at: action.at,

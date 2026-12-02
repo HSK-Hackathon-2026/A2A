@@ -1,4 +1,4 @@
-// Types mirroring the Agent Market backend (agent_market/app.py, market.py, calls.py, chat.py, pricing.py)
+// Types mirroring the AgentPort · Delego backend (agent_market/app.py, market.py, calls.py, chat.py, a2a*.py, delego.py)
 // and its embedded spend-policy guard (agent_market/guard).
 
 // ------------------------------------------------------------------ auth
@@ -341,6 +341,100 @@ export interface SystemInfo {
   };
   stats: MarketStats;
   public_url: string;
+  /** Two services on one origin: AgentPort (/) and Delego (/delego). */
+  services?: {
+    agentport: {
+      name: string;
+      path: string;
+      tagline: string;
+      a2a: { card: string; registry: string; gateway: string };
+      mcp: string;
+      openai: string;
+    };
+    delego: { name: string; path: string; tagline: string; model: string; a2a: { card: string; endpoint: string } };
+  };
+}
+
+// ------------------------------------------------------------------ A2A (AgentPort registry · Delego)
+export interface A2aExtension {
+  uri: string;
+  required?: boolean;
+  description?: string;
+  params?: Record<string, unknown>;
+}
+
+export interface A2aAgentCard {
+  protocolVersion: string;
+  name: string;
+  description: string;
+  url: string;
+  preferredTransport?: string;
+  version?: string;
+  capabilities: { streaming?: boolean; pushNotifications?: boolean; extensions?: A2aExtension[] };
+  skills: { id: string; name: string; description: string; tags?: string[]; examples?: string[] }[];
+  securitySchemes?: Record<string, unknown>;
+  security?: Record<string, string[]>[];
+}
+
+export interface A2aRegistryEntry {
+  id: string;
+  name: string;
+  category: string;
+  icon: string;
+  url: string;
+  card_url: string;
+  card: A2aAgentCard;
+}
+
+export interface A2aRegistry {
+  registry: string;
+  protocolVersion: string;
+  agents: A2aRegistryEntry[];
+}
+
+/** One task Delego delegated to an AgentPort agent (from its conversations). */
+export interface DelegoHistoryItem {
+  id: string;
+  at: string;
+  session_id: string;
+  session_title: string | null;
+  /** the conversation was opened by an external agent over A2A */
+  via_a2a: boolean;
+  agent_id: string | null;
+  agent: string | null;
+  protocol: "a2a" | "mcp" | string;
+  status: string | null;
+  error: string | null;
+  amount_usd: string | null;
+  tx_hash: string | null;
+  flow_id: string | null;
+  verify_url: string | null;
+  refunded: boolean;
+  decision_id: string | null;
+  decision: string | null;
+  approval_id: string | null;
+  task_id: string | null;
+  arguments: string | null;
+}
+
+/** A request an external agent sent to Delego over A2A. */
+export interface DelegoInbound {
+  task_id: string;
+  context_id: string;
+  session_id: string;
+  state: string;
+  text: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DelegoHistory {
+  items: DelegoHistoryItem[];
+  inbound: DelegoInbound[];
+  stats: { delegations: number; succeeded: number; blocked: number; paid_usd: string; agents: number; inbound: number };
+  card_url: string;
+  endpoint: string;
+  registry: string;
 }
 
 // ------------------------------------------------------------------ payment flow (x402 / HSP)
@@ -510,16 +604,16 @@ export interface SpendPolicy {
   block_duplicate_cart: boolean;
   require_merchant_signature: boolean;
   allowed_purposes: string[];
-  /** 범위 — which skills / categories the agent may buy (agent rules beat category rules) */
+  /** Scope — which agents / categories Delego may buy (agent rules beat category rules) */
   skill_rules?: SkillRule[];
   default_skill_action?: PolicyAction;
-  /** 방식 — payment channels; a missing channel is allowed */
+  /** Method — payment channels; a missing channel is allowed */
   channel_rules?: Partial<Record<PolicyChannel, PolicyAction>>;
   time_window?: TimeWindow | null;
 }
 
 export type PolicyAction = "allow" | "approval" | "block";
-export type PolicyChannel = "chat" | "mcp" | "openai" | "web" | "api";
+export type PolicyChannel = "chat" | "a2a" | "mcp" | "openai" | "web" | "api";
 
 export interface SkillRule {
   match: "agent" | "category";
@@ -630,6 +724,17 @@ export interface Wallet {
   balances?: Balance[];
 }
 
+/** Test-USDC top-up. Simulated chain: a mint (no amount echoed). HashKey testnet: an ERC-20 transfer from the
+ *  gateway relayer, capped per request; `skipped` when the relayer cannot pay (no gas / no test USDC). */
+export interface FaucetResult {
+  tx_hash: string | null;
+  amount?: string;
+  capped?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  explorer_url?: string;
+}
+
 export interface PaymentHistoryEntry {
   status: string;
   at: string;
@@ -697,7 +802,7 @@ export interface GuardDecision {
   result: "allow" | "deny" | "approval_required" | string;
   /** "chat" | "mcp" | "openai" | "web" | "api" | "system" */
   channel: string;
-  /** e.g. "대화형 에이전트", "MCP (외부 에이전트)" */
+  /** e.g. "Delego chat", "MCP (external agent)" */
   channel_label: string;
   session_id: string | null;
   session_title: string | null;
@@ -1198,7 +1303,7 @@ interface EventBase {
   seq?: number;
 }
 
-/** First chunk of an `agent-market/auto` stream (synthesised by the OpenAI binding). */
+/** First chunk of a `delego/auto` stream (synthesised by the OpenAI binding). */
 export interface RunStartEvent extends EventBase {
   type: "run";
   run_id: string;
@@ -1212,7 +1317,17 @@ export interface StatusEvent extends EventBase {
   text: string;
 }
 
-/** JSON-RPC level MCP message summary (protocol inspector). */
+/** A2A JSON-RPC message summary (Delego ↔ AgentPort agents; protocol inspector). */
+export interface A2aMessageEvent extends EventBase {
+  type: "a2a";
+  call_id?: string | null;
+  direction: "in" | "out";
+  method: string;
+  summary: string;
+  payload?: unknown;
+}
+
+/** JSON-RPC level MCP message summary (conversations recorded before Delego moved to A2A). */
 export interface McpMessageEvent extends EventBase {
   type: "mcp";
   call_id?: string | null;
@@ -1241,6 +1356,9 @@ export interface ToolCallEvent extends EventBase {
   title?: string | null;
   arguments?: Record<string, unknown>;
   price?: { from?: string | null; to?: string | null; list?: MpPriceRow[] | null } | null;
+  /** "a2a" — delegated to an AgentPort agent over A2A */
+  protocol?: string;
+  agent_url?: string | null;
   /** legacy */
   args?: Record<string, unknown>;
   mode?: string;
@@ -1265,7 +1383,7 @@ export interface ApprovalRequiredEvent extends EventBase {
   wait_sec?: number;
 }
 
-/** Final record of one paid MCP call (persisted). Legacy rows only carry `summary`. */
+/** Final record of one delegated (paid) task — A2A, or MCP in older conversations. Legacy rows only carry `summary`. */
 export interface ToolResultEvent extends EventBase {
   type: "tool_result";
   call_id?: string;
@@ -1285,6 +1403,9 @@ export interface ToolResultEvent extends EventBase {
   approval_id?: string | null;
   invocation_id?: string | null;
   duration_ms?: number | null;
+  protocol?: string;
+  agent_url?: string | null;
+  a2a?: { taskId?: string | null; contextId?: string | null; state?: string | null; paymentStatus?: string | null } | null;
   /** legacy */
   summary?: string;
   data?: unknown;
@@ -1345,6 +1466,7 @@ export interface KeepaliveEvent extends EventBase {
 export type ChatEvent =
   | RunStartEvent
   | StatusEvent
+  | A2aMessageEvent
   | McpMessageEvent
   | LlmEvent
   | ToolCallEvent

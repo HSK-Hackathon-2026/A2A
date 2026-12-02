@@ -1,12 +1,13 @@
-// 내 지갑·내역: custodied wallet (address, balances, 24 h spend, faucet), a summary of the embedded spend guard
-// and the paid call history. Policy, approvals and the decision log live in 지출 가드 (/chat/guard).
+// AgentPort account wallet & history: the account's custodied wallet (address, balances, 24 h spend, faucet), the payment
+// protection it is under (Delego's spend guard — one policy for every channel) and the paid call history of every
+// channel (web console, A2A, MCP, OpenAI API, HTTP API). Policy, approvals and the decision log live in Delego.
 import { useState } from "react";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
 import { api, errorMessage } from "../api";
 import { GuardModeBadge } from "../components/guard/GuardBadges";
 import { PolicySummary } from "../components/guard/GuardParts";
 import { DecisionSplit } from "../components/guard/GuardStats";
-import { GUARD_PATH, guardLink } from "../components/guard/links";
+import { guardLink } from "../components/guard/links";
 import { Hash, TxHash } from "../components/Hash";
 import { Money } from "../components/Money";
 import { InvocationStatusBadge } from "../components/StatusBadge";
@@ -14,6 +15,7 @@ import { Alert, Badge, Button, Card, EmptyState, KV, LinkButton, PageLoader } fr
 import { useAuth } from "../lib/auth";
 import { formatAmount, formatCount, formatDateTime, formatMs, formatUsd, timeAgo, usdcBalance } from "../lib/format";
 import { useAsync, useDocumentTitle, usePolling } from "../lib/hooks";
+import { DELEGO } from "../lib/service";
 import { useToast } from "../lib/toast";
 import type { SpendPolicy, Wallet } from "../types";
 
@@ -29,59 +31,68 @@ function GuardSummaryCard({ fallback }: { fallback: Wallet }) {
       className="g-wallet-guard"
       title={
         <>
-          <span aria-hidden="true">🛡</span> 지출 가드
+          <span aria-hidden="true">🛡</span> Payment protection · Spend policy
         </>
       }
-      subtitle="대화형 에이전트에 내장 · 지갑 서명 직전에 정책을 검사합니다"
+      subtitle="Delego's Spend Guard checks payments from every channel right before the wallet signs"
       actions={
-        <LinkButton to={GUARD_PATH} size="sm" variant="secondary">
-          가드 열기 →
+        <LinkButton to={DELEGO.policy} size="sm" variant="secondary">
+          Manage in Delego →
         </LinkButton>
       }
     >
       <div className="g-inline">
         {wallet.frozen ? (
           <Badge tone="danger" dot>
-            동결 — 모든 서명 차단
+            Frozen — all signing blocked
           </Badge>
         ) : policy?.enabled === false ? (
           <Badge tone="danger" dot>
-            정책 비활성
+            Policy disabled
           </Badge>
         ) : (
           <Badge tone="success" dot>
-            작동 중
+            Active
           </Badge>
         )}
         <GuardModeBadge mode={ov?.mode} embedded={ov?.embedded} />
       </div>
       {pending > 0 && (
-        <Alert tone="warning" title={`사람 승인을 기다리는 결제 ${pending}건`}>
-          <Link to={guardLink({ tab: "approvals" })}>승인 탭에서 처리하기 →</Link>
+        <Alert tone="warning" title={`${pending} ${pending === 1 ? "payment" : "payments"} awaiting human approval`}>
+          <Link to={DELEGO.wallet}>Approve or reject in the Delego wallet →</Link>
         </Alert>
       )}
       <PolicySummary policy={policy} />
       {stats && stats.decisions > 0 && (
         <>
           <p className="subhead">
-            가드 결정 {formatCount(stats.decisions)}건 · 차단액 {formatUsd(stats.blocked_usd)}
+            {formatCount(stats.decisions)} guard {stats.decisions === 1 ? "decision" : "decisions"} · {formatUsd(stats.blocked_usd)} blocked
           </p>
           <DecisionSplit compact allowed={stats.allowed ?? 0} approvals={stats.approvals ?? 0} blocked={stats.blocked ?? 0} />
         </>
       )}
-      {guard.error && !ov && <p className="muted small">가드 통계를 불러오지 못했습니다 — {guard.error}</p>}
-      <nav className="g-quicklinks" aria-label="지출 가드 바로가기">
-        <Link to={guardLink({ tab: "decisions" })}>결정 로그</Link>
-        <Link to={guardLink({ tab: "approvals" })}>승인</Link>
-        <Link to={guardLink({ tab: "policy" })}>정책 편집</Link>
-        <Link to={guardLink({ tab: "budgets" })}>세션 예산</Link>
+      {guard.error && !ov && <p className="muted small">Could not load guard stats — {guard.error}</p>}
+      <nav className="g-quicklinks" aria-label="Payment protection shortcuts">
+        <Link to={DELEGO.policy}>Spend policy</Link>
+        <Link to={DELEGO.wallet}>Approvals & freeze</Link>
+        <Link to={guardLink({ tab: "decisions" })}>Decision log</Link>
+        <Link to={DELEGO.history}>Delego delegation history</Link>
       </nav>
     </Card>
   );
 }
 
+const CLIENT_LABEL: Record<string, string> = {
+  web: "Web console",
+  a2a: "A2A",
+  mcp: "MCP",
+  openai: "OpenAI API",
+  api: "HTTP API",
+};
+
 function WalletView() {
-  useDocumentTitle("지갑·내역");
+  useDocumentTitle("Account wallet & history");
+  const [client, setClient] = useState<string>("");
   const { refreshWallet } = useAuth();
   const toast = useToast();
   const wallet = useAsync(() => api.wallet(), []);
@@ -97,8 +108,17 @@ function WalletView() {
   const faucet = async () => {
     setFauceting(true);
     try {
-      await api.faucet();
-      toast.success("테스트 USDC 10 을 충전했습니다");
+      const res = await api.faucet();
+      if (res.skipped) {
+        // HashKey testnet mode: the gateway relayer pays the top-up and could not (no gas or no test USDC)
+        toast.error(`Top-up failed. On-chain top-ups are sent from the gateway relayer's test USDC — ${res.reason ?? "relayer balance too low"}`);
+        return;
+      }
+      toast.success(
+        res.amount
+          ? `Sent ${res.amount} test USDC on chain${res.capped ? " (per-request limit)" : ""}`
+          : "Topped up 10 test USDC",
+      );
       await wallet.reload();
       void refreshWallet();
     } catch (e) {
@@ -108,11 +128,11 @@ function WalletView() {
     }
   };
 
-  if (wallet.loading && !wallet.data) return <PageLoader label="지갑 불러오는 중…" />;
+  if (wallet.loading && !wallet.data) return <PageLoader label="Loading wallet…" />;
   if (wallet.error && !wallet.data)
     return (
       <div className="container page">
-        <Alert tone="danger" title="지갑을 불러오지 못했습니다">
+        <Alert tone="danger" title="Could not load the wallet">
           {wallet.error}
         </Alert>
       </div>
@@ -122,20 +142,24 @@ function WalletView() {
   const w = wallet.data.wallet;
   const p = w.policy;
   const usdc = usdcBalance(w.balances);
+  const all = invocations.data ?? [];
+  const clients = Array.from(new Set(all.map((i) => i.client ?? "api")));
+  const shown = client ? all.filter((i) => (i.client ?? "api") === client) : all;
 
   return (
     <div className="container page wallet-page">
       <header className="page-head">
         <div>
-          <h1>내 지갑·내역</h1>
+          <h1>Account wallet & history</h1>
           <p className="page-sub">
-            에이전트는 키를 갖지 않습니다. 지갑 키는 마켓에 내장된 <Link to={GUARD_PATH}>지출 가드</Link>가 보관하고, 정책을 통과한 결제에만 EIP-712
-            서명을 합니다. 정책·사람 승인·결정 기록은 지출 가드에서 관리합니다.
+            This account's wallet and the calls it paid for on every channel (web console, A2A, MCP, OpenAI API, Delego). Agents hold no
+            keys: the wallet key is kept by the Spend Guard built into Delego, which signs (EIP-712) only payments that pass the policy.
+            Manage the policy and human approvals in <Link to={DELEGO.policy}>Delego</Link>.
           </p>
         </div>
         <div className="page-head-actions">
           <Button variant="secondary" onClick={reloadAll} icon="↻">
-            새로고침
+            Refresh
           </Button>
         </div>
       </header>
@@ -143,33 +167,33 @@ function WalletView() {
       <div className="wallet-top">
         <Card
           className="wallet-card"
-          title="사용자 에이전트 지갑"
+          title="Account wallet"
           subtitle={w.label}
           actions={
             <Button onClick={faucet} loading={fauceting} icon="💧">
-              테스트 USDC +10
+              Top up test USDC
             </Button>
           }
         >
           <div className="wallet-balance">
-            <span className="wallet-balance-label">잔액</span>
+            <span className="wallet-balance-label">Balance</span>
             <span className="wallet-balance-value">{usdc !== null ? formatAmount(usdc, 6) : "—"}</span>
             <span className="wallet-balance-coin">USDC</span>
             {w.frozen ? (
               <Badge tone="danger" dot>
-                동결
+                Frozen
               </Badge>
             ) : (
               <Badge tone="success" dot>
-                정상
+                Active
               </Badge>
             )}
           </div>
           <dl className="kv-grid">
-            <KV label="지갑 주소">
-              <Hash value={w.address} label="지갑 주소" head={8} tail={6} />
+            <KV label="Wallet address">
+              <Hash value={w.address} label="Wallet address" head={8} tail={6} />
             </KV>
-            <KV label="24시간 지출">
+            <KV label="Spent in 24 h">
               <Money value={w.spent_24h_usd} strong /> <span className="muted">/ {formatUsd(p?.daily_limit_usd)}</span>
             </KV>
             {(w.balances ?? []).map((b) => (
@@ -183,17 +207,40 @@ function WalletView() {
         <GuardSummaryCard fallback={w} />
       </div>
 
-      <Card title="내 호출 내역" subtitle="웹 콘솔·대화형 에이전트·MCP 에서 결제한 호출">
+      <Card
+        title="Call history"
+        subtitle="Calls paid from the web console, A2A (including Delego delegations), MCP and the OpenAI API"
+        actions={
+          clients.length > 1 ? (
+            <div className="chips" role="group" aria-label="Channel filter">
+              <button type="button" className={!client ? "chip chip-sm active" : "chip chip-sm"} aria-pressed={!client} onClick={() => setClient("")}>
+                All {all.length}
+              </button>
+              {clients.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  className={client === c ? "chip chip-sm active" : "chip chip-sm"}
+                  aria-pressed={client === c}
+                  onClick={() => setClient(client === c ? "" : c)}
+                >
+                  {CLIENT_LABEL[c] ?? c} {all.filter((i) => (i.client ?? "api") === c).length}
+                </button>
+              ))}
+            </div>
+          ) : undefined
+        }
+      >
         {invocations.loading && !invocations.data ? (
           <PageLoader />
-        ) : !invocations.data || invocations.data.length === 0 ? (
+        ) : shown.length === 0 ? (
           <EmptyState
             compact
             icon="⚡"
-            title="아직 호출한 스킬이 없습니다"
+            title="You haven't called any agents yet"
             action={
-              <Link to="/" className="ext-link">
-                마켓에서 스킬 찾기 →
+              <Link to="/market" className="ext-link">
+                Find agents in the market →
               </Link>
             }
           />
@@ -202,22 +249,22 @@ function WalletView() {
             <table className="table">
               <thead>
                 <tr>
-                  <th scope="col">시각</th>
-                  <th scope="col">에이전트</th>
-                  <th scope="col">상태</th>
+                  <th scope="col">Time</th>
+                  <th scope="col">Agent</th>
+                  <th scope="col">Status</th>
                   <th scope="col" className="num">
-                    금액
+                    Amount
                   </th>
-                  <th scope="col">경로</th>
+                  <th scope="col">Channel</th>
                   <th scope="col" className="num">
-                    실행
+                    Run time
                   </th>
-                  <th scope="col">트랜잭션</th>
-                  <th scope="col">환불</th>
+                  <th scope="col">Transaction</th>
+                  <th scope="col">Refund</th>
                 </tr>
               </thead>
               <tbody>
-                {invocations.data.map((inv) => (
+                {shown.map((inv) => (
                   <tr key={inv.id}>
                     <td title={formatDateTime(inv.created_at)}>{timeAgo(inv.created_at)}</td>
                     <td>
@@ -232,7 +279,7 @@ function WalletView() {
                       <Money value={inv.amount} />
                     </td>
                     <td>
-                      <Badge>{inv.client ?? "api"}</Badge>
+                      <Badge tone={inv.client === "a2a" ? "info" : "neutral"}>{CLIENT_LABEL[inv.client ?? "api"] ?? inv.client}</Badge>
                     </td>
                     <td className="num">{formatMs(inv.duration_ms)}</td>
                     <td>
@@ -242,9 +289,9 @@ function WalletView() {
                       {inv.refund ? (
                         <span className="refund-cell">
                           <Badge tone={inv.refund.status === "executed" ? "warning" : "danger"}>
-                            {inv.refund.status === "executed" ? "환불됨" : `환불 ${inv.refund.status ?? "실패"}`}
+                            {inv.refund.status === "executed" ? "Refunded" : `Refund ${inv.refund.status ?? "failed"}`}
                           </Badge>
-                          {inv.refund.tx_hash && <TxHash hash={inv.refund.tx_hash} label="환불 트랜잭션" />}
+                          {inv.refund.tx_hash && <TxHash hash={inv.refund.tx_hash} label="Refund transaction" />}
                         </span>
                       ) : (
                         <span className="muted">—</span>

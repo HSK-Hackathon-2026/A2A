@@ -87,71 +87,6 @@
   gap: 10px;
 }
 
-.flow-demo {
-  background: rgba(255, 255, 255, 0.86);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.9);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-lg);
-  padding: 20px 20px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.flow-demo-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 750;
-  font-size: 14px;
-}
-
-.flow-demo-head .badge {
-  margin-left: auto;
-}
-
-.flow-demo-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--success);
-  box-shadow: 0 0 0 4px rgba(18, 160, 92, 0.15);
-  animation: node-pulse 1.6s ease-out infinite;
-}
-
-.flow-demo-log {
-  list-style: none;
-  margin: 0;
-  padding: 12px 14px;
-  border-radius: 14px;
-  background: var(--code-bg);
-  color: var(--code-text);
-  font-family: var(--mono);
-  font-size: 12px;
-  line-height: 1.8;
-  min-height: 150px;
-}
-
-.flow-demo-log li {
-  display: flex;
-  gap: 8px;
-  animation: fade-in 0.3s ease-out;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.flow-demo-log li.is-active {
-  color: #c4b5fd;
-}
-
-.flow-demo-check {
-  color: #4ade80;
-  flex-shrink: 0;
-}
-
 /* ---------------------------------------------------------------- home: kpi, catalog, how */
 .kpi-strip {
   display: grid;
@@ -364,8 +299,8 @@
     font-size: 15px;
   }
 
-  .flow-demo {
-    padding: 16px 14px;
+  .pfs {
+    padding: 12px 12px 10px;
   }
 }
 
@@ -1925,4 +1860,9 @@
   .token-form-wrap .field:nth-child(2) {
     flex: 1 1 100%;
   }
+}
+
+/* ---------------------------------------------------------------- market page (/market) */
+.market-page .catalog {
+  margin-top: 0;
 }

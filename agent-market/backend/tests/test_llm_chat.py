@@ -24,7 +24,7 @@ def test_gemma4_agent_buys_skills(stack):
     assert sys_info["llm"]["model"].startswith("gemma4")
     s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.50"}).json()
     run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages",
-                 json={"text": "'오늘 결제는 에이전트가 처리합니다' 를 일본어로 번역해줘"}).json()
+                 json={"text": "Translate 'Agents handle today's payments' into Japanese"}).json()
     end = time.time() + 300
     r = {}
     while time.time() < end:
@@ -51,7 +51,8 @@ def test_gemma4_reads_the_built_in_guard_without_paying(stack):
     c = login(stack["market"].url)
     s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.40"}).json()
     run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages",
-                 json={"text": "내 결제 건당 한도와 이번 대화의 남은 예산을 지출 가드에서 확인해서 알려줘"}).json()
+                 json={"text": "Check the Spend Guard and tell me my per-transaction limit and how much of this "
+                               "conversation's budget is left"}).json()
     end, r = time.time() + 300, {}
     while time.time() < end:
         r = c.get(f"/api/v1/chat/runs/{run['run_id']}").json()
@@ -63,5 +64,5 @@ def test_gemma4_reads_the_built_in_guard_without_paying(stack):
     assert "spend_guard_status" in used, used
     assert not any(e["type"] == "tool_call" for e in events)                         # no paid skill bought
     answer = next(e for e in events if e["type"] == "assistant")["content"]
-    assert "1.00" in answer or "1달러" in answer or "$1" in answer, answer
+    assert "1.00" in answer or "$1" in answer or "1 dollar" in answer.lower(), answer
     assert "0.40" in answer or "0.4" in answer, answer

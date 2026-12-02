@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Agent Market — design tokens, reset, layout shell (header / footer)
+   AgentPort · Delego — design tokens, reset, layout shell (header / footer)
    ========================================================================== */
 
 :root {
@@ -385,7 +385,6 @@ textarea {
 
 .header-inner {
   height: 100%;
-  max-width: 1360px;
   margin: 0 auto;
   padding: 0 20px;
   display: flex;
@@ -432,6 +431,7 @@ textarea {
   gap: 2px;
   flex: 1;
   min-width: 0;
+  overflow: hidden; /* never run under the right-hand cluster */
 }
 
 .nav-link {
@@ -537,10 +537,13 @@ textarea {
   font-size: 16px;
 }
 
-@media (max-width: 1300px) {
+@media (max-width: 1600px) {
   .user-name {
     display: none;
   }
+}
+
+@media (max-width: 1360px) {
 
   .nav-link {
     padding: 7px 8px;
@@ -548,13 +551,14 @@ textarea {
   }
 }
 
-@media (max-width: 1060px) {
+@media (max-width: 1180px) {
   .nav-toggle {
     display: inline-grid;
     place-items: center;
   }
 
   .main-nav {
+    overflow: visible;
     display: none;
     position: absolute;
     top: var(--header-h);
@@ -639,4 +643,61 @@ textarea {
 
 .footer-links a {
   color: var(--text-2);
+}
+
+/* ---------------------------------------------------------------- error boundary */
+.crash {
+  display: grid;
+  place-items: center;
+  padding: 56px 16px;
+}
+
+.crash-app {
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.crash-card {
+  width: 100%;
+  max-width: 520px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 28px 24px;
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  text-align: center;
+}
+
+.crash-icon {
+  font-size: 30px;
+}
+
+.crash-card h1 {
+  font-size: 20px;
+}
+
+.crash-card p {
+  color: var(--text-2);
+}
+
+.crash-detail {
+  max-width: 100%;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+  color: var(--danger-ink);
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.crash-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
 }

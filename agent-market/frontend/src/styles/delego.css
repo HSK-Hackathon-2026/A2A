@@ -1,0 +1,1378 @@
+/* ==========================================================================
+   Two services on one origin — AgentPort (indigo) and Delego (teal).
+   Tokens switch on <html data-service="…"> so portals (modals, toasts) follow.
+   ========================================================================== */
+
+html[data-service="delego"] {
+  --accent: #0d9488;
+  --accent-600: #0f766e;
+  --accent-700: #115e59;
+  --accent-soft: #e3f6f3;
+  --accent-soft-2: #c6ece6;
+  --accent-2: #0ea5e9;
+  --accent-grad: linear-gradient(135deg, #0d9488 0%, #0ea5e9 100%);
+  --ring: 0 0 0 3px rgba(13, 148, 136, 0.24);
+  --shadow-lg: 0 18px 50px rgba(8, 80, 76, 0.16);
+}
+
+html[data-service="delego"] .grad-text {
+  background: linear-gradient(90deg, #0f766e 0%, #0d9488 40%, #0ea5e9 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+html[data-service="delego"] .brand-mark {
+  filter: drop-shadow(0 4px 10px rgba(13, 148, 136, 0.28));
+}
+
+/* ---------------------------------------------------------------- service toggle (top right of both services) */
+.svc-toggle {
+  position: relative;
+  isolation: isolate;
+  flex-shrink: 0;
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  margin-left: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 2px rgba(18, 21, 40, 0.06);
+}
+
+.svc-toggle-thumb {
+  position: absolute;
+  z-index: -1;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: 0 1px 2px rgba(18, 21, 40, 0.08), 0 2px 8px rgba(18, 21, 40, 0.08);
+  transition: transform 0.25s cubic-bezier(0.3, 0.8, 0.3, 1);
+}
+
+.svc-toggle.on-delego .svc-toggle-thumb {
+  transform: translateX(100%);
+}
+
+.svc-toggle-opt {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 13px 0 9px;
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 750;
+  white-space: nowrap;
+}
+
+.svc-toggle-opt:hover {
+  color: var(--text);
+  text-decoration: none;
+}
+
+.svc-toggle-opt.active {
+  color: var(--text);
+}
+
+.svc-toggle-opt .brand-mark {
+  filter: none;
+}
+
+.svc-toggle-opt:not(.active) .brand-mark {
+  opacity: 0.55;
+  filter: grayscale(0.6);
+}
+
+@media (max-width: 1360px) {
+  .svc-toggle-opt {
+    padding: 0 9px;
+  }
+
+  .svc-toggle-label {
+    display: none;
+  }
+}
+
+/* ---------------------------------------------------------------- AgentPort hero */
+.hero h1.ap-title {
+  font-size: clamp(34px, 5vw, 60px);
+  letter-spacing: -0.04em;
+}
+
+/* ---------------------------------------------------------------- Delego home: the centred ask area */
+.dg-home {
+  display: flex;
+  flex-direction: column;
+}
+
+.dg-ask {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: calc(100vh - 64px);
+  min-height: calc(100dvh - 64px);
+  margin-top: calc(-1 * var(--header-h));
+  padding: calc(48px + var(--header-h)) 24px 40px;
+  background: radial-gradient(760px 380px at 50% 0%, rgba(13, 148, 136, 0.09), transparent 70%);
+}
+
+.dg-ask-inner {
+  width: 100%;
+  max-width: 720px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  text-align: center;
+}
+
+.dg-ask-inner > .dg-mark {
+  filter: drop-shadow(0 8px 18px rgba(13, 148, 136, 0.28));
+}
+
+/* Delego's catchphrase: Think, Delegate, and Execute */
+.dg-ask h1.dg-title {
+  margin-top: 4px;
+  font-size: clamp(30px, 4vw, 44px);
+  font-weight: 720;
+  line-height: 1.12;
+  letter-spacing: -0.035em;
+}
+
+.dg-ask-sub {
+  max-width: 600px;
+  color: var(--text-2);
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+.dg-ask-sub strong {
+  color: var(--text);
+}
+
+.dg-ask-alert {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--warning-soft);
+  color: var(--warning-ink);
+  border: 1px solid rgba(224, 138, 0, 0.25);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.dg-ask-alert.is-danger {
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+  border-color: rgba(226, 65, 79, 0.25);
+}
+
+.dg-ask-box {
+  width: 100%;
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 12px 10px 18px;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 26px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 12px 32px rgba(8, 80, 76, 0.08);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.dg-ask-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--ring), 0 12px 32px rgba(8, 80, 76, 0.1);
+}
+
+.dg-ask-box textarea {
+  width: 100%;
+  min-height: 52px;
+  max-height: 240px;
+  padding: 4px 6px 4px 0;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  font: inherit;
+  font-size: 16.5px;
+  line-height: 1.5;
+}
+
+.dg-ask-box textarea::placeholder {
+  color: #9aa1b4;
+}
+
+.dg-ask-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.dg-ask-tools,
+.dg-ask-send {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dg-ask-send {
+  margin-left: auto;
+}
+
+.dg-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.dg-pill:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  text-decoration: none;
+}
+
+.dg-pill-select {
+  padding-right: 9px;
+  cursor: pointer;
+}
+
+.dg-pill-select select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.dg-pill-select:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+.dg-model {
+  padding: 0 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.dg-send {
+  display: inline-grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent-grad);
+  color: #fff;
+  cursor: pointer;
+  box-shadow: 0 6px 16px rgba(13, 148, 136, 0.3);
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+
+.dg-send:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 20px rgba(13, 148, 136, 0.36);
+}
+
+.dg-send:disabled {
+  background: var(--surface-3);
+  color: var(--muted);
+  box-shadow: none;
+  cursor: not-allowed;
+}
+
+.dg-ask-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+.dg-ask-chip {
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dg-ask-chip:hover {
+  color: var(--accent-700);
+  border-color: var(--accent-soft-2);
+}
+
+.dg-ask-chip.tone-approval {
+  color: var(--warning-ink);
+  border-color: rgba(224, 138, 0, 0.3);
+  background: #fffaf0;
+}
+
+.dg-ask-chip.tone-block {
+  color: var(--danger-ink);
+  border-color: rgba(226, 65, 79, 0.28);
+  background: #fff7f8;
+}
+
+.dg-ask-cards {
+  width: 100%;
+  margin-top: 6px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.dg-ask-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.dg-ask-card:hover {
+  background: var(--surface);
+  border-color: var(--accent-soft-2);
+  box-shadow: var(--shadow-sm);
+  text-decoration: none;
+}
+
+.dg-ask-card-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 14.5px;
+  font-weight: 750;
+}
+
+.dg-ask-card-desc {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.dg-new {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-700);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.dg-ask-note {
+  max-width: 560px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.dg-narrow {
+  max-width: 1040px;
+}
+
+.dg-signin {
+  margin-top: 22px;
+}
+
+.dg-how {
+  margin-top: 18px;
+}
+
+.dg-how-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.dg-how-list li {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 12px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.dg-how-list li > span:last-child {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dg-how-phase {
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent-700);
+}
+
+.dg-how-num {
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  font-size: 12px;
+  font-weight: 800;
+  color: #fff;
+  background: var(--accent-grad);
+}
+
+.dg-status {
+  margin-top: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dg-kpis {
+  margin-top: 0;
+}
+
+.dg-grid {
+  margin-top: 22px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.dg-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.dg-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dg-list li:last-child {
+  border-bottom: 0;
+}
+
+.dg-list-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  color: var(--text);
+}
+
+.dg-list-main strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dg-list-main:hover {
+  text-decoration: none;
+}
+
+.dg-list-main:hover strong {
+  color: var(--accent);
+}
+
+.dg-list-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.dg-section {
+  margin-top: 34px;
+}
+
+.dg-section:last-child {
+  margin-bottom: 48px;
+}
+
+.dg-agents {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 10px;
+}
+
+.dg-agent {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.dg-agent:hover {
+  text-decoration: none;
+  border-color: var(--accent-soft-2);
+  box-shadow: var(--shadow-sm);
+}
+
+.dg-agent-icon {
+  font-size: 22px;
+  width: 38px;
+  height: 38px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  flex-shrink: 0;
+}
+
+.dg-agent-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.dg-agent-text strong,
+.dg-agent-text span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dg-connect-card .card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ---------------------------------------------------------------- Delego wallet / history / connect */
+.dg-wallet-page,
+.dg-history-page,
+.dg-connect-page {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.dg-wallet-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 16px;
+}
+
+.dg-inline-badge {
+  margin-left: 6px;
+}
+
+.dg-args {
+  display: block;
+  max-width: 260px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dg-args-cell {
+  max-width: 420px;
+}
+
+.dg-connect-page .page-head h1 {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dg-flow {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  counter-reset: dgflow;
+}
+
+.dg-flow li {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.dg-flow li:not(:last-child)::after {
+  content: "→";
+  position: absolute;
+  right: -10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--accent);
+  font-weight: 800;
+  z-index: 1;
+}
+
+.dg-connect-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 16px;
+}
+
+.dg-bullets {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ---------------------------------------------------------------- small additions to shared pages */
+.a2a-url {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  word-break: break-all;
+}
+
+.msg-avatar-delego {
+  background: transparent;
+  box-shadow: none;
+}
+
+.sidebar-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+@media (max-width: 1060px) {
+  .dg-grid,
+  .dg-wallet-top,
+  .dg-connect-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .dg-how-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .dg-flow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .dg-flow li::after {
+    display: none;
+  }
+}
+
+@media (max-width: 560px) {
+  .dg-how-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .dg-ask {
+    min-height: 0;
+    padding: 32px 16px 28px;
+  }
+
+  .dg-ask-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .dg-model {
+    display: none;
+  }
+}
+
+/* ---------------------------------------------------------------- AgentPort integrations: A2A steps */
+.a2a-steps {
+  list-style: none;
+  margin: 0 0 14px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.a2a-steps li {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.a2a-step-num {
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  font-size: 12px;
+  font-weight: 800;
+  color: #fff;
+  background: var(--accent-grad);
+}
+
+.a2a-step-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13.5px;
+  color: var(--text-2);
+}
+
+.a2a-step-text code {
+  align-self: flex-start;
+  font-weight: 700;
+  color: var(--accent-700);
+}
+
+.a2a-example {
+  margin-top: 16px;
+}
+
+/* Delego home: KPI row has four tiles */
+.dg-kpis {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.dg-connect-card .kv-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.dg-connect-card code {
+  word-break: break-all;
+}
+
+@media (max-width: 760px) {
+  .dg-kpis,
+  .dg-connect-card .kv-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* ==========================================================================
+   Delego app shell — AI-assistant layout: a left sidebar (icon rail in the conversation app, drawer on phones)
+   and a quiet main column under a 62px top bar that holds the service toggle (and, on phones, the menu).
+   ========================================================================== */
+html[data-service="delego"] {
+  --dg-side-w: 264px;
+  --dg-rail-w: 68px;
+  --dg-side-bg: #f4f7f6;
+}
+
+html[data-service="delego"] body {
+  background: #fbfcfc;
+}
+
+.dg-shell {
+  display: flex;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.dg-shell-app {
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.dg-main-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.dg-shell-app .dg-main-col {
+  min-height: 0;
+}
+
+.dg-main {
+  flex: 1;
+  padding-bottom: 40px;
+}
+
+/* ---------------------------------------------------------------- sidebar */
+.dg-side {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  flex-shrink: 0;
+  align-self: flex-start;
+  width: var(--dg-side-w);
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 14px 12px 12px;
+  background: var(--dg-side-bg);
+  border-right: 1px solid var(--border);
+  transition: width 0.2s ease;
+}
+
+.dg-side.is-rail {
+  width: var(--dg-rail-w);
+  align-items: center;
+  padding: 14px 10px 12px;
+}
+
+.dg-side.is-rail .dg-side-label,
+.dg-side.is-rail .dg-side-name,
+.dg-side.is-rail .dg-side-env {
+  display: none;
+}
+
+.dg-side-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 2px 2px 12px 4px;
+}
+
+.dg-side.is-rail .dg-side-top {
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 0 10px;
+}
+
+.dg-side-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  margin-right: auto;
+  color: var(--text);
+  font-size: 19px;
+  font-weight: 850;
+  letter-spacing: -0.03em;
+}
+
+.dg-side.is-rail .dg-side-brand {
+  margin-right: 0;
+}
+
+.dg-side-brand:hover {
+  text-decoration: none;
+}
+
+.dg-side-env {
+  font-size: 9.5px;
+}
+
+.dg-side-icon {
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.dg-side-icon:hover {
+  background: rgba(15, 118, 110, 0.08);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.dg-side-close {
+  display: none;
+}
+
+.dg-side-new {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.dg-side-new:hover {
+  border-color: var(--accent-soft-2);
+  color: var(--accent-700);
+  text-decoration: none;
+}
+
+.dg-side-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.dg-side-link {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  color: var(--text-2);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.dg-side-link:hover {
+  background: rgba(15, 118, 110, 0.07);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.dg-side-link.active {
+  background: var(--surface);
+  color: var(--accent-700);
+  box-shadow: var(--shadow-xs);
+}
+
+.dg-side.is-rail .dg-side-new,
+.dg-side.is-rail .dg-side-link,
+.dg-side.is-rail .dg-side-signin,
+.dg-side.is-rail .dg-side-wallet {
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+}
+
+.dg-side-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 19px;
+  height: 19px;
+  margin-left: auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--warning);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.dg-side.is-rail .dg-side-badge {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  font-size: 9.5px;
+}
+
+.dg-side-scroll {
+  flex: 1;
+  min-height: 0;
+  margin: 14px -6px 0;
+  padding: 0 6px 8px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.dg-side-heading {
+  margin: 0 0 6px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+.dg-side-promo {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.dg-side-promo-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.dg-side-promo p {
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.dg-side-promo-btn {
+  display: block;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--surface-3);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.dg-side-promo-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent-700);
+  text-decoration: none;
+}
+
+.dg-side-empty {
+  margin: 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.dg-side-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.dg-side-conv {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 9px;
+  color: var(--text-2);
+}
+
+.dg-side-conv:hover {
+  background: rgba(15, 118, 110, 0.07);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.dg-side-conv-title {
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dg-side-conv-meta {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.dg-side-foot {
+  width: 100%;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dg-side.is-rail .dg-side-foot {
+  align-items: center;
+}
+
+.dg-side-wallet {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.dg-side-wallet:hover {
+  background: rgba(15, 118, 110, 0.07);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.dg-side-wallet-amt {
+  color: var(--text);
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.dg-side-user {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px 2px 2px 8px;
+}
+
+.dg-side.is-rail .dg-side-user {
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+}
+
+.dg-side-user-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-right: auto;
+  font-size: 13.5px;
+}
+
+.dg-side-user-text strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dg-side-signin {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.dg-side-signin:hover {
+  background: rgba(15, 118, 110, 0.07);
+  text-decoration: none;
+}
+
+/* the chat page's own conversation list sits beside the rail */
+.dg-shell-app .chat-sidebar {
+  background: var(--surface);
+}
+
+/* ---------------------------------------------------------------- footer and phone bar */
+.dg-footer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 18px 24px 26px;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.dg-footer nav {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 14px;
+}
+
+.dg-footer a {
+  color: var(--muted);
+}
+
+.dg-footer a:hover {
+  color: var(--text);
+}
+
+.dg-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  height: var(--header-h);
+  padding: 0 20px;
+  /* on desktop it only floats the toggle: transparent, and clicks pass through the empty part */
+  pointer-events: none;
+}
+
+.dg-topbar > * {
+  pointer-events: auto;
+}
+
+.dg-topbar-phone {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .dg-shell {
+    display: block;
+  }
+
+  .dg-shell-app .dg-main-col {
+    height: 100%;
+  }
+
+  .dg-side {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 60;
+    width: min(300px, 86vw);
+    transform: translateX(-104%);
+    transition: transform 0.22s ease;
+    box-shadow: var(--shadow-lg);
+  }
+
+  .dg-side.is-open {
+    transform: none;
+  }
+
+  .dg-side-close {
+    display: inline-grid;
+  }
+
+  .dg-side-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: rgba(16, 18, 40, 0.35);
+  }
+
+  .dg-topbar {
+    justify-content: flex-start;
+    padding: 0 12px 0 10px;
+    pointer-events: auto;
+    background: rgba(251, 252, 252, 0.92);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .dg-topbar-phone {
+    display: inline-grid;
+  }
+
+  .dg-topbar-brand.dg-topbar-phone {
+    display: inline-flex;
+  }
+
+  .dg-topbar-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-right: auto;
+    color: var(--text);
+    font-size: 17px;
+    font-weight: 850;
+    letter-spacing: -0.03em;
+  }
+
+  .dg-topbar-brand:hover {
+    text-decoration: none;
+  }
+}
+
+/* icons and marks never shrink inside flex rows */
+.dg-shell svg {
+  flex-shrink: 0;
+}
+
+.dg-pill-select select {
+  height: 30px;
+  line-height: 30px;
+}
+
+/* beside the sidebar the six steps read better as two rows of three */
+.dg-narrow .dg-how-list {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 560px) {
+  .dg-narrow .dg-how-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.dg-pill {
+  flex-shrink: 0;
+}
+
+@media (max-width: 560px) {
+  .dg-pill-long {
+    display: none;
+  }
+
+  .dg-ask-bar {
+    flex-wrap: nowrap;
+  }
+}
+
+/* phones and tablets: the top bar is solid there, so the home starts below it */
+@media (max-width: 900px) {
+  .dg-ask {
+    margin-top: 0;
+    padding-top: 48px;
+  }
+}
+
+@media (max-width: 560px) {
+  .dg-ask {
+    padding-top: 32px;
+  }
+}
