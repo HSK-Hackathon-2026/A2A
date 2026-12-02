@@ -331,8 +331,8 @@ def test_a_run_that_dies_after_a_purchase_tells_the_owner_how_to_finish_it(agent
     assert agent.main() == 1
     err = capsys.readouterr().err
     assert "Could not reach the model" in err and "inv_1" in err
-    assert "scripts/a2a-buy.py redeem --market http://m --user demo --invocation inv_1" in err
-    assert "scripts/a2a-buy.py review --market http://m --user demo --invocation inv_1" in err and "--key-file key.json" in err
+    assert "scripts/a2a-buy.py redeem --market http://m --user buyer --invocation inv_1" in err
+    assert "scripts/a2a-buy.py review --market http://m --user buyer --invocation inv_1" in err and "--key-file key.json" in err
     log = [json.loads(line) for line in next(tmp_path.glob("*.jsonl")).read_text(encoding="utf-8").splitlines()]
     assert [e["tool"] for e in log if "tool" in e] == ["buy"]
 
@@ -340,9 +340,14 @@ def test_a_run_that_dies_after_a_purchase_tells_the_owner_how_to_finish_it(agent
 def test_an_answer_cut_off_at_the_length_limit_is_called_that_and_not_shown_as_the_report(agent):
     half = "I bought sign-explainer because it"
     for raw in ({"choices": [{"finish_reason": "length"}]}, {"done_reason": "length"}):  # OpenAI-style, Ollama's own
-        model = Model([("sellers", {})], SimpleNamespace(content=half, tool_calls=[], raw=raw))
+        cut = SimpleNamespace(content=half, tool_calls=[], raw=raw)
+        model = Model([("sellers", {})], cut, cut)  # cut, and cut again when asked once more
         final = asyncio.run(agent.run_agent("…", buyer(agent, Shell()), model))
-        assert "cut off" in final and half not in final
+        assert "cut off" in final and half not in final and model.asked == 3
+    # a turn that ran into the limit is asked once more; a whole answer then is the report
+    model = Model(SimpleNamespace(content=half, tool_calls=[], raw={}, truncated=True),
+                  SimpleNamespace(content="A whole answer.", tool_calls=[], raw={}))
+    assert asyncio.run(agent.run_agent("…", buyer(agent, Shell()), model)) == "A whole answer." and model.asked == 2
     for raw in ({"choices": [{"finish_reason": "stop"}]}, {"done_reason": "stop"}, {}):
         model = Model(SimpleNamespace(content="A whole answer.", tool_calls=[], raw=raw))
         assert asyncio.run(agent.run_agent("…", buyer(agent, Shell()), model)) == "A whole answer."
@@ -395,3 +400,58 @@ def test_the_seller_list_shows_a_price_for_sellers_that_charge_by_size_too(scrip
     sellers = script.tool_sellers("http://m")["sellers"]
     assert [s["price_usd"] for s in sellers] == ["0.01", "from $0.003 per 100 characters"]
     assert sellers[0]["tier"] == "SILVER" and sellers[1]["tier"] is None
+
+
+def test_a_mistyped_id_of_this_runs_purchase_is_read_and_a_refused_call_is_not_repeated(agent):
+    inv = "inv_1a2351e09b6df83d6a72e"  # the length of a real invocation id
+    shell = Shell(buy=(0, BOUGHT.replace('"inv_1"', f'"{inv}"')))
+    b = buyer(agent, shell)
+    b.call("buy", {"agent_id": "sign-explainer", "input": {"typed_data": {}}})
+    assert list(b.bought) == [inv]
+    typo = inv[:16] + inv[17:]  # what gemma4 wrote: one character dropped
+    other = b.call("review", {"invocation_id": "inv_someone_elses_purchase", "score": 5, "reason": "Good."})
+    assert other["outcome"] == "refused" and f"not reviewed yet: {inv}" in other["why"][0]
+    got = b.call("review", {"invocation_id": typo, "score": 4, "reason": "Clear and correct."})
+    assert got["outcome"] == "recorded_on_chain" and inv in b.reviewed and inv in shell.ran[-1]
+    model = Model([("review", {"invocation_id": "inv_x", "score": 5, "reason": "Good."})],
+                  [("review", {"invocation_id": "inv_x", "score": 5, "reason": "Good."})], "Done.")
+    runs = len(shell.ran)
+    asyncio.run(agent.run_agent("…", buyer(agent, shell), model))
+    assert len(shell.ran) == runs and "do not repeat it" in model.seen[-1]["content"]
+
+
+def test_a_purchase_that_may_be_paid_blocks_every_further_purchase_of_the_run(agent):
+    """--max-buys above 1: a purchase whose payment is not final (or that failed after its order was opened) is
+    collected with redeem, never bought again, and nothing else is bought meanwhile."""
+    shell = Shell(buy=[(2, NOT_FINAL), (0, BOUGHT.replace("inv_1", "inv_2"))], redeem=(0, REDEEMED))
+    b = buyer(agent, shell, max_buys=3)
+    assert b.call("buy", {"agent_id": "sign-explainer", "input": {"typed_data": {}}})["outcome"] == "not_final"
+    again = b.call("buy", {"agent_id": "sign-explainer", "input": {"typed_data": {}}})
+    other = b.call("buy", {"agent_id": "permit-audit", "input": {}})
+    assert again["outcome"] == other["outcome"] == "refused" and "call redeem with invocation_id inv_1" in again["why"][0]
+    assert [c[2] for c in shell.ran] == ["buy"] and b.buys == 1
+    assert b.call("redeem", {"invocation_id": "inv_1"})["outcome"] == "bought"
+    assert b.call("buy", {"agent_id": "permit-audit", "input": {}})["outcome"] == "bought"  # collected: the next may run
+    assert [c[2] for c in shell.ran] == ["buy", "redeem", "buy"]
+
+
+@pytest.mark.parametrize("answer", [
+    (1, said(command="buy", outcome="error", invocation_id="inv_1", reasons=["ReadTimeout"])),  # an order existed
+    (3, "Traceback …\n"),  # no report at all (and an exit code that is not a refusal)
+])
+def test_a_purchase_that_failed_after_it_may_have_been_paid_is_not_bought_again(agent, answer):
+    shell = Shell(buy=answer)
+    b = buyer(agent, shell, max_buys=3)
+    first = b.call("buy", {"agent_id": "sign-explainer", "input": {}})
+    assert first["outcome"] == "error"
+    assert b.call("buy", {"agent_id": "sign-explainer", "input": {}})["outcome"] == "refused"
+    assert [c[2] for c in shell.ran] == ["buy"]
+    assert "sign-explainer" in "\n".join(agent.unfinished(b)) or "inv_1" in "\n".join(agent.unfinished(b))
+
+
+def test_an_empty_or_marker_only_answer_is_asked_for_once_more(agent):
+    shell = Shell()
+    model = Model([BUY], [REVIEW], "<tool_call|><|tool_response>", "thought\n<channel|>I bought it and reviewed it.")
+    final = asyncio.run(agent.run_agent("…", buyer(agent, shell), model))
+    assert final == "I bought it and reviewed it." and model.asked == 4
+    assert "Your last message was empty" in model.seen[-1]["content"]

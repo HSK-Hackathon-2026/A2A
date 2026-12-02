@@ -697,8 +697,20 @@ class Guard:
 
         async def approve(step: str, facts: dict[str, Any]) -> bool:
             if step != "sign":
-                return True  # the payload to submit was checked against the signature by pay_order (check_final)
+                # pay_order compared the payload to submit with what was signed (check_final). A payload it could
+                # not read is only "ask a person" there, and nobody is at this step: it is not submitted
+                if facts.get("final_verified") is not True:
+                    notes.append(Check(code="FINAL_UNVERIFIED", name="Final payload check", ok=False, detail=(
+                        "The payment HSP would submit could not be confirmed to match what the wallet signed")))
+                    return False
+                return True
             notes.clear()
+            # checks that only ask for a person (an unreadable payload, a Permit2 signature that does not bind the
+            # recipient, a long validity). The person's approval, when the policy asked for one, came before this
+            # point and did not see them, so the wallet does not sign: the same answer as the buyer CLI's auto mode
+            notes.extend(Check(code="PRESIGN_REVIEW", name="Pre-signature checks", ok=False, detail=(
+                f"A check that needs a person's decision did not pass, so nothing was signed: {warning}"))
+                for warning in facts.get("warnings") or [])
             reasons = (["No node for the payment chain is configured, so the chain cannot be asked before signing"]
                        if view is None else await chain_reasons(view, facts))
             notes.extend(Check(code="CHAIN_CHECK", name="Payment chain check", ok=False, detail=r) for r in reasons)

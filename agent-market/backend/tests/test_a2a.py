@@ -39,6 +39,10 @@ def _open_orders(stack, user_id: str) -> int:
     return stack["app"].state.mcp_rail.open_orders(user_id)
 
 
+def credit_of(entry: dict) -> dict:
+    return {e["uri"]: e for e in entry["card"]["capabilities"]["extensions"]}[a2a.CREDIT_EXTENSION]["params"]
+
+
 def test_registry_and_agent_cards(stack):
     base = stack["market"].url
     rail = stack["rail"]
@@ -64,8 +68,12 @@ def test_registry_and_agent_cards(stack):
     assert pricing["pricing"]["settlement"]["rail"] == "hsp-mcp" and pricing["pricing"]["settlement"]["network"] == "sepolia"
     # the seller's credit, so a buyer agent can choose from the registry
     credit = exts[a2a.CREDIT_EXTENSION]["params"]
-    assert credit == by_id["translator-lite"]["credit"] and credit["tier"] and "reviews" in credit and "average" in credit
-    assert "priceCeilingUsd" in credit
+    assert credit["tier"] and "reviews" in credit and "average" in credit and "priceCeilingUsd" in credit
+    # the registry entry carries the market's short form, the same as GET /api/v1/agents (snake_case)
+    listed = {a["id"]: a["credit"] for a in httpx.get(f"{base}/api/v1/agents").json()}
+    assert by_id["translator-lite"]["credit"] == listed["translator-lite"] and by_id["word-stats"]["credit"] == listed["word-stats"]
+    assert set(listed["word-stats"]) == {"tier", "exempt", "max_price_usd", "average", "counted", "seeded"}
+    assert by_id["word-stats"]["credit"]["counted"] == credit_of(by_id["word-stats"])["reviews"]
     uploaded = {e["uri"]: e for e in by_id["word-stats"]["card"]["capabilities"]["extensions"]}[a2a.CREDIT_EXTENSION]
     assert uploaded["params"]["tier"] in ("RESTRICTED", "NEW", "BRONZE", "SILVER", "GOLD", "PLATFORM")
     assert httpx.get(f"{base}/a2a/agents/nope/.well-known/agent-card.json").status_code == 404

@@ -260,7 +260,7 @@ export const api = {
    *  over_credit_cap, too_many_open_orders, hsp_unreachable, …). */
   hspOrder: async (agentId: string, input: Record<string, unknown>, payer?: string | null): Promise<HspOrder> => {
     try {
-      return await post<HspOrder>(`/api/v1/agents/${enc(agentId)}/hsp-order`, { input, payer: payer || null });
+      return await post<HspOrder>(`/api/v1/agents/${enc(agentId)}/hsp-order`, { input, payer: payer || null, client: "web" });
     } catch (e) {
       if (e instanceof ApiError && e.status === 402 && isRecord(e.detail) && e.detail.error === "payment_required") {
         return e.detail as unknown as HspOrder;

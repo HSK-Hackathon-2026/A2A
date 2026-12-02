@@ -123,7 +123,7 @@ export default function StandardsPage() {
             )}
             {draft && (
               <Alert tone="info" title="The specification is being prepared">
-                The full specification (docs/standards/MandatePay-v0.1.md) hasn't been published yet. See the{" "}
+                The full specification (docs/standards/MandatePay-v0.2.md) hasn't been published yet. See the{" "}
                 <Link to="/integrations#mandatepay">Integrations page</Link> for a summary.
               </Alert>
             )}

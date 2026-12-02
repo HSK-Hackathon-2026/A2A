@@ -23,8 +23,9 @@ from .migrate_en import NEW_CONVERSATION_OLD
 
 log = logging.getLogger("agent_market.chat")
 
-# replayed by the chat UI after a reload: cards (tool_call → tool_result with steps), inspector (a2a, mcp, llm), totals
-PERSISTED = {"assistant", "tool_call", "tool_result", "a2a", "mcp", "llm", "spend", "error"}
+# replayed by the chat UI after a reload: cards (tool_call → tool_result with steps), the review Delego wrote for a
+# purchase, inspector (a2a, mcp, llm), totals
+PERSISTED = {"assistant", "tool_call", "tool_result", "review", "a2a", "mcp", "llm", "spend", "error"}
 
 
 class ChatService:

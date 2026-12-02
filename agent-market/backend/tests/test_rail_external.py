@@ -88,6 +88,21 @@ def test_a_failed_run_is_queued_for_the_operator_not_refunded(stack):
     assert inv["status"] == "failed" and inv["refund"]["reason"] == "agent_failed"
     queue = {r["invocation_id"]: r for r in STATE["admin"].get("/api/v1/admin/rail").json()}
     assert queue[flow["invocation_id"]]["call_status"] == "failed" and queue[flow["invocation_id"]]["refund"]["status"] == "manual"
+    # the operator sends the refund by hand from the receiving address, then says so: once, and the call leaves the queue
+    admin, inv_id, tx = STATE["admin"], flow["invocation_id"], "0x" + "ab" * 32
+    assert STATE["demo"].post(f"/api/v1/admin/rail/{inv_id}/refunded", json={"tx_hash": tx}).status_code in (401, 403)
+    assert admin.post(f"/api/v1/admin/rail/{inv_id}/refunded", json={"tx_hash": "0x12"}).status_code == 400
+    done = admin.post(f"/api/v1/admin/rail/{inv_id}/refunded", json={"tx_hash": tx})
+    assert done.status_code == 200, done.text
+    refund = done.json()["refund"]
+    assert refund["status"] == "executed" and refund["manual"] is True and refund["tx_hash"] == tx
+    assert refund["explorer_url"] == f"https://sepolia.etherscan.io/tx/{tx}" and refund["reason"] == "agent_failed"
+    inv = STATE["market"].invocation(inv_id)
+    assert inv["status"] == "refunded" and inv["refund"]["manual"] is True
+    assert inv_id not in [r["invocation_id"] for r in admin.get("/api/v1/admin/rail").json()]
+    again = admin.post(f"/api/v1/admin/rail/{inv_id}/refunded", json={})
+    assert again.status_code == 409 and again.json()["error"] == "already_refunded"
+    assert admin.post("/api/v1/admin/rail/inv_nope/refunded").status_code == 404
 
 
 def test_a_funded_sale_with_a_bad_review_is_refunded_by_hand(stack):

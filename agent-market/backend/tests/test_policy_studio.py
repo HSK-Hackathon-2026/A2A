@@ -161,3 +161,69 @@ def test_time_window_blocks_outside_hours(stack):
         assert _call(c, "translator-lite", {"text": "time window off", "target_lang": "ko"})["status"] == "succeeded"
     finally:
         _reset(c)
+
+
+def test_seller_rules_are_drafted_described_and_previewed(stack):
+    c = login(stack["market"].url)
+    _reset(c)
+    d = c.post("/api/v1/me/policy/draft", json={"text": (
+        "Only buy from BRONZE sellers or better, skip sellers rated below 3.5 after 5 reviews, new sellers at most "
+        "$0.05 and require 2 on-chain reviews")}).json()
+    p = d["policy"]
+    assert d["source"] == "rules", d["notes"]
+    assert p["min_seller_tier"] == "BRONZE" and float(p["min_seller_score"]) == 3.5 and p["min_seller_reviews"] == 5
+    assert float(p["new_seller_max_usd"]) == 0.05 and p["min_onchain_reviews"] == 2
+    assert {"Minimum seller tier", "Minimum seller rating", "New-seller limit", "On-chain reviews needed"} <= {
+        x["label"] for x in d["changes"]}
+    line = next(x for x in d["describe"] if x.startswith("Seller rules: "))
+    assert "BRONZE or higher" in line and "3.5" in line and "$0.05" in line and "on-chain" in line
+    assert any(x.startswith("Payment networks: ") for x in d["describe"])
+    off = c.post("/api/v1/me/policy/draft", json={"text": "Remove the seller rules", "base": p}).json()["policy"]
+    assert off["min_seller_tier"] is None and off["min_seller_score"] is None and off["min_onchain_reviews"] == 0
+
+    sim = c.post("/api/v1/me/policy/simulate", json={"policy": p}).json()
+    assert sim["context"]["network"] == "sepolia"
+    rows = {r["agent_id"]: r for r in sim["rows"]}
+    # three representative sellers show what each rule does
+    assert rows["example:market-run"]["cells"]["chat"]["result"] == "allow"
+    new = rows["example:new"]["cells"]["chat"]
+    assert new["result"] == "deny" and "SELLER_TIER" in new["codes"]
+    silver = rows["example:silver"]["cells"]["chat"]
+    assert not any(code.startswith("SELLER_") for code in silver["codes"]) and silver["result"] == "approval_required"
+    assert rows["example:silver"]["category"] == "Seller rules (examples)"
+    # catalogue agents are judged with their own seller's credit: market-run ones pass, a NEW uploaded one does not
+    assert rows["web-search"]["cells"]["chat"]["result"] == "allow"
+    assert "SELLER_TIER" in rows["word-stats"]["cells"]["chat"]["codes"]
+    # an agent scope that blocks by default does not hide what the seller rules do in the example rows
+    scoped = c.post("/api/v1/me/policy/simulate", json={"policy": {**p, "default_skill_action": "block", "skill_rules": [
+        {"match": "category", "value": "Translation", "action": "allow"}]}}).json()
+    ex = {r["agent_id"]: r for r in scoped["rows"] if r["agent_id"].startswith("example:")}
+    assert ex["example:market-run"]["cells"]["chat"]["result"] == "allow" and ex["example:new"]["skill_action"] == "allow"
+    assert ex["example:new"]["cells"]["chat"]["codes"] == new["codes"]
+    assert ex["example:silver"]["cells"]["chat"]["result"] == "approval_required"
+    assert next(r for r in scoped["rows"] if r["agent_id"] == "web-search")["cells"]["chat"]["result"] == "deny"
+    plain = c.post("/api/v1/me/policy/simulate", json={"policy": {}}).json()
+    assert not any(r["agent_id"].startswith("example:") for r in plain["rows"])  # no seller rule, no examples
+    assert "SELLER_TIER" not in plain["rows"][0]["cells"]["chat"]["codes"]
+
+
+def test_allowed_recipients_are_validated_and_keep_the_market_reachable(stack):
+    c = login(stack["market"].url)
+    _reset(c)
+    pay_to, other = stack["rail"].pay_to, "0x" + "AB" * 20
+    try:
+        bad = c.put("/api/v1/me/policy", json={"allowed_recipients": ["0x12"]})
+        assert bad.status_code == 400 and "not an address" in bad.json()["detail"]
+        ok = c.put("/api/v1/me/policy", json={"allowed_recipients": [other, other.lower()]})
+        assert ok.status_code == 200 and ok.json()["policy"]["allowed_recipients"] == [other.lower()]
+        # without the market's merchant, a list without its receiving address would refuse every paid call
+        shut = c.put("/api/v1/me/policy", json={"allowed_recipients": [other], "allowed_merchants": []})
+        assert shut.status_code == 400 and "receiving address" in shut.json()["detail"]
+        upper = "0x" + pay_to[2:].upper()
+        kept = c.put("/api/v1/me/policy", json={"allowed_recipients": [upper], "allowed_merchants": []})
+        assert kept.status_code == 200 and kept.json()["policy"]["allowed_recipients"] == [pay_to.lower()]
+        assert _call(c, "translator-lite", {"text": "recipients", "target_lang": "ko"})["status"] == "succeeded"
+        studio = c.get("/api/v1/me/policy/studio").json()
+        assert any(pay_to.lower() in x for x in studio["describe"] if x.startswith("Allowed recipient addresses"))
+    finally:
+        _reset(c)

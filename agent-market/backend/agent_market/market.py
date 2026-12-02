@@ -597,6 +597,32 @@ class Market:
             self.db.update("ledger", "invocation_id", invocation_id, {"status": "unsettled"})
             return 200, {"invocation_id": invocation_id, "status": "unsettled"}
 
+    async def mark_refund_sent(self, invocation_id: str, *, tx_hash: str | None, by: str) -> tuple[int, dict[str, Any]]:
+        """The operator sent a paid call's refund by hand (the market holds no key for the receiving address, or
+        the guard could not send it): the call counts as refunded and leaves the operator's queue. Once only; the
+        transaction hash, when given, is shown with the call."""
+        if tx_hash is not None and not re.fullmatch(r"0x[0-9a-fA-F]{64}", tx_hash):
+            return 400, {"error": "bad_tx_hash", "message": "tx_hash must be 0x and 64 hex characters"}
+        async with self._settle_lock:
+            inv = self.invocation(invocation_id)
+            order = self.rail.paid_order(invocation_id) if inv and self.rail else None
+            if not inv or not order:
+                return 404, {"error": "not_found", "message": "No paid HSP order for this call"}
+            refund = inv.get("refund") if isinstance(inv.get("refund"), dict) else {}
+            if inv["status"] == "refunded" or refund.get("status") == "executed":
+                return 409, {"error": "already_refunded", "message": "This call is already refunded", "refund": refund}
+            if inv["status"] not in ("failed", "unredeemed", "refund_failed") or refund.get("status") not in (None, "manual"):
+                return 409, {"error": "not_a_manual_refund", "message": "This call has no refund waiting to be sent by "
+                             "hand (only a failed or uncollected paid call whose refund is manual)", "refund": refund}
+            done = {**refund, "status": "executed", "manual": True, "amount": refund.get("amount") or order["amount"],
+                    "tx_hash": tx_hash, "explorer_url": self.rail.cfg.tx_url(tx_hash) if tx_hash else None,
+                    "sent_by": by, "sent_at": iso_now()}
+            self.db.update("invocations", "id", invocation_id, {"status": "refunded", "refund": dumps(done)})
+            entry = self.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (invocation_id,))
+            if entry and entry["status"] in ("unsettled", "rail"):  # a sale that was never paid out earns nothing
+                self.db.update("ledger", "invocation_id", invocation_id, {"status": "refunded"})
+            return 200, {"invocation_id": invocation_id, "status": "refunded", "refund": done}
+
     def _finish_refund(self, inv: dict[str, Any], entry: dict[str, Any], d: dict[str, Any]) -> dict[str, Any]:
         """The buyer has the money back: void the seller's entry and mark the call. Safe to run again."""
         refund = {"status": "executed", "tx_hash": d.get("tx_hash"), "amount": d.get("amount") or entry["gross"],

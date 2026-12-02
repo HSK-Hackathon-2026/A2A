@@ -60,8 +60,10 @@ from .store import SCHEMA
 log = logging.getLogger("agent_market")
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples" / "agents"
-SPEC_PATH = ROOT.parent / "docs" / "standards" / "MandatePay-v0.1.md"
+SPEC_PATH = ROOT.parent / "docs" / "standards" / "MandatePay-v0.2.md"
 EXAMPLE_HTTP_SECRET = "demo-endpoint-secret"
+# channel labels an HSP order may carry for call history (display only)
+ORDER_CLIENTS = ("api", "web", "cli")
 
 # the default spend policy of an account wallet: this market's team name (and through the guard's directory its
 # receiving address) and the rail's network (an empty network list means the rail's)
@@ -155,6 +157,12 @@ class ChatMsgIn(BaseModel):
 class HspOrderIn(BaseModel):
     input: dict[str, Any] = {}
     payer: str | None = None  # the wallet that will pay the HSP order (default: the account's custodial wallet)
+    # where the order was placed from ("web" for the AgentPort web console): shown in call history, nothing else
+    client: str | None = None
+
+
+class RefundSentIn(BaseModel):
+    tx_hash: str | None = None  # the refund transaction the operator sent, when known
 
 
 class ReviewIn(BaseModel):
@@ -336,10 +344,10 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     mcp_app = mcp_server.streamable_http_app(streamable_http_path="/mcp")
     agentport_a2a = AgentPortA2A(db=db, market=market, backend=backend, public_url=public)
     # Delego: LLM over the OpenAI-compatible API, delegation to AgentPort agents over A2A (the registry at /a2a/agents)
-    agent_runtime = UserAgent(llm, rt, public, auth=auth)
+    agent_runtime = UserAgent(llm, rt, public, auth=auth, market=market)
     chat = ChatService(db, rt, agent_runtime)
     delego = DelegoService(db=db, chat=chat, auth=auth, ensure_wallet=ensure_user_wallet, public_url=public,
-                           rail=rail)
+                           rail=rail, reputation=reputation)
 
     # demo agents a user published (one Python upload, one external HTTP API); also the reference for migrate_en
     seed_agents: dict[str, dict[str, Any]] = {
@@ -477,6 +485,8 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     app.state.rt = rt
     app.state.calls = calls
     app.state.backend = backend  # MandatePay bindings (MCP / OpenAI / A2A)
+    app.state.agent = agent_runtime  # Delego's agent loop (tests swap its model)
+    app.state.chat = chat
     app.state.guard = guard
     app.state.auth = auth
     app.add_middleware(McpDispatch, mcp_app=mcp_app)
@@ -596,10 +606,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         for a in out:  # the seller's tier next to every listing: one lookup per provider
             pid = (a.get("provider") or {}).get("id")
             if pid and pid not in credits:
-                c = reputation.credit_view(pid)
-                credits[pid] = {"tier": c["tier"], "exempt": c["exempt"], "max_price_usd": c.get("max_price_usd"),
-                                "average": c.get("average"), "counted": c.get("counted", 0),
-                                "seeded": c.get("seeded", False)}
+                credits[pid] = reputation.credit_brief(pid)
             a["credit"] = credits.get(pid)
         return out
 
@@ -807,7 +814,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
 
     @app.get("/api/v1/standards/mandatepay")
     async def mandatepay_spec() -> dict:
-        text = SPEC_PATH.read_text(encoding="utf-8") if SPEC_PATH.exists() else "# MandatePay v0.1\n\n(spec file not found)"
+        text = SPEC_PATH.read_text(encoding="utf-8") if SPEC_PATH.exists() else "# MandatePay v0.2\n\n(spec file not found)"
         return {"identifier": "org.hsp2026/mandatepay", "version": "0.1", "markdown": text}
 
     # ------------------------------------------------------------ provider / ledger
@@ -855,7 +862,10 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         """Open an HSP order for one call (the same order ``invoke`` answers 402 with). The buyer pays it from its
         own wallet, then redeems the result."""
         user = await ensure_user_wallet(user)
-        status, out = await mcp_rail.create(user, agent_id, body.input, body.payer, client="api")
+        # the channel label is for call history only: anything but a short known word is "api"
+        client = (body.client or "api").strip().lower()
+        status, out = await mcp_rail.create(user, agent_id, body.input, body.payer,
+                                            client=client if client in ORDER_CLIENTS else "api")
         return JSONResponse(out, status_code=status)
 
     @app.post("/api/v1/invocations/{invocation_id}/redeem")
@@ -909,6 +919,12 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     @app.get("/api/v1/admin/reviews/held")
     async def held_reviews(user: dict = Depends(admin_view)) -> list:
         return reputation.list(status="held")
+
+    @app.get("/api/v1/admin/reviews/onchain")
+    async def onchain_reviews(status: str | None = None, limit: int = 200, user: dict = Depends(admin_view)) -> list:
+        """Review records and where each stands on-chain, for the operator (``status``: a state, several
+        comma-separated, or "all"; default: every record that is not ``recorded`` or ``market_only``)."""
+        return reputation.onchain_records(status, limit)
 
     @app.post("/api/v1/admin/reviews/{review_id}/attest")
     async def attest_review(review_id: str, retry: bool = False, user: dict = Depends(admin)) -> dict:
@@ -969,6 +985,14 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     async def rail_funded(invocation_id: str, user: dict = Depends(admin)) -> JSONResponse:
         """The operator moved a rail sale's money into the treasury: the seller's entry joins normal settlement."""
         status, out = await market.fund_rail_earning(invocation_id)
+        return JSONResponse(out, status_code=status)
+
+    @app.post("/api/v1/admin/rail/{invocation_id}/refunded")
+    async def rail_refunded(invocation_id: str, body: RefundSentIn | None = None,
+                            user: dict = Depends(admin)) -> JSONResponse:
+        """The operator sent a paid call's refund by hand: the call is refunded and leaves the rail queue (once)."""
+        status, out = await market.mark_refund_sent(invocation_id, tx_hash=(body.tx_hash if body else None) or None,
+                                                    by=user["username"])
         return JSONResponse(out, status_code=status)
 
     # ------------------------------------------------------------ chat (gemma4 user agent)

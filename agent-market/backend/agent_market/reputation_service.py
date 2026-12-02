@@ -170,6 +170,14 @@ class Reputation:
                 "hold_hours": c.terms.hold_hours, "counted": c.counted, "distinct_payers": c.distinct_payers,
                 "average": c.average, "excluded": c.excluded}
 
+    def credit_brief(self, provider_id: str) -> dict[str, Any]:
+        """The short form every listing carries (``GET /api/v1/agents``, the A2A registry, Delego's chat events):
+        tier, exempt, price ceiling, average, counted reviews and whether the tier rests on seeded history."""
+        c = self.credit_view(provider_id)
+        return {"tier": c["tier"], "exempt": c["exempt"], "max_price_usd": c.get("max_price_usd"),
+                "average": None if c.get("average") is None else str(c["average"]), "counted": c.get("counted", 0),
+                "seeded": c.get("seeded", False)}
+
     def price_check(self, provider_id: str, amount_usd: str) -> Check | None:
         c = self.credit(provider_id)
         return None if c is None else check_price(amount_usd, c)
@@ -187,6 +195,11 @@ class Reputation:
         if self.attester is None:
             return None
         a = self.db.one("SELECT * FROM review_attestations WHERE review_id = ?", (review_id,))
+        if (not a or a["status"] == "unsigned") and self._custodial_review(review_id):
+            # paid from a wallet whose key the market holds: no voucher is ever given for it (``ticket`` answers
+            # custody_wallet), so it counts for the tier as the market's own record and is never put on-chain
+            return {"status": "market_only", "network": self.attester.network,
+                    **({"payment_tx": a["payment_tx"], "payment_chain_id": a["payment_chain_id"]} if a else {})}
         if not a:
             return {"status": "none", "network": self.attester.network}
         base = self.attester.explorer
@@ -197,6 +210,39 @@ class Reputation:
                 "tx_url": f"{base}/tx/{a['tx_hash']}" if base and a["tx_hash"] else None,
                 "revoke_tx": a["revoke_tx"], "payment_tx": a["payment_tx"], "payment_chain_id": a["payment_chain_id"],
                 **({"error": a["error"], "attempts": a["attempts"], "looks": a["looks"]} if detail else {})}
+
+    def custodial(self, address: str | None) -> bool:
+        """The market holds this wallet's key: an account's own wallet, or any wallet the guard keeps."""
+        if not address:
+            return False
+        if self.db.one("SELECT 1 AS x FROM users WHERE lower(wallet_address) = ?", (address.lower(),)):
+            return True
+        return bool(self.custody is not None and self.custody(address))
+
+    def _custodial_review(self, review_id: str) -> bool:
+        r = self.db.one("SELECT payer FROM reviews WHERE id = ?", (review_id,))
+        return bool(r) and self.custodial(r["payer"])
+
+    def onchain_records(self, status: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        """The operator's list of review records with their on-chain state (newest first). ``status``: one state or
+        several, comma-separated, or "all"; by default every review whose record is not settled (anything but
+        ``recorded`` and ``market_only``), dropped ones in revoke states included. Seeded demo history has nothing
+        to put on-chain and is left out. Empty when reviews are not written to a chain here."""
+        if self.attester is None:
+            return []
+        wanted = {x.strip() for x in (status or "").split(",") if x.strip()}
+        rows = self.db.query("SELECT r.*, a.name AS agent_name FROM reviews r LEFT JOIN agents a ON a.id = r.agent_id "
+                             "WHERE r.source != 'seed' ORDER BY r.created_at DESC LIMIT ?", (max(1, min(limit, 1000)) * 5,))
+        out = []
+        for r in rows:
+            v = {**self.view(r), "agent_name": r.get("agent_name") or r["agent_id"], "payer": r["payer"],
+                 "amount": r["amount"], "onchain": self.onchain_view(r["id"], detail=True)}
+            state = (v["onchain"] or {}).get("status")
+            if ("all" in wanted) or (state in wanted if wanted else state not in ("recorded", "market_only")):
+                out.append(v)
+            if len(out) >= limit:
+                break
+        return out
 
     def brief(self, invocation_ids: list[str]) -> dict[str, dict[str, Any]]:
         """The review of each of these calls (any status), keyed by invocation id: what a purchase list shows."""
@@ -303,8 +349,7 @@ class Reputation:
             if a["status"] not in ("unsigned", "failed", "skipped"):  # waiting: signed, about to be carried
                 return 409, {"error": "already_out", "status": a["status"],
                              "message": "This review has already been sent to the chain or recorded on it"}
-            if (self.db.one("SELECT 1 AS x FROM users WHERE lower(wallet_address) = ?", (r["payer"].lower(),))
-                    or (self.custody is not None and self.custody(r["payer"]))):
+            if self.custodial(r["payer"]):
                 # the market keeps this wallet's key, so it could sign as the buyer too: one party, not two
                 return 409, {"error": "custody_wallet", "message": "Reviews of payments made from a wallet whose key the market "
                              "holds are not put on-chain. The market could make that wallet's signature on its own"}

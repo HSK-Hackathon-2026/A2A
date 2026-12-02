@@ -108,6 +108,7 @@ PRESIGN_NAMES: dict[str, str] = {
     "TYPED_DATA_TYPE": "Signature type and structure", "TYPED_DATA_VALIDITY": "Signature validity",
     "TYPED_DATA_VALUE": "Signed amount", "PAYLOAD_MATCH": "Payload consistency",
     "FINAL_MATCH": "Final payload consistency", "ATTRIBUTION": "Team attribution",
+    "PRESIGN_REVIEW": "Pre-signature checks", "FINAL_UNVERIFIED": "Final payload check",
 }
 RULE_NAMES: dict[str, str] = {**PRESIGN_NAMES, **{r["code"]: r["name"] for r in RULES}}
 

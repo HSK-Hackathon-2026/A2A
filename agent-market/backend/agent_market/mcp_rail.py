@@ -255,7 +255,7 @@ class McpRail:
                      "agent": {"id": agent_id, "name": a["name"]}, "quote": q,
                      "pay_with": (f'scripts/hsp-mcp-pay.py --flow {flow_id} --merchant "{self.merchant}" '
                                   f"--pay-to {self.pay_to} --amount {amount} --network {self.token.network} "
-                                  f"--coin {self.token.coin}")}
+                                  f"--coin {self.token.coin} --payer {payer}")}
 
     def order(self, invocation_id: str) -> dict[str, Any] | None:
         return self.db.one("SELECT * FROM mcp_orders WHERE invocation_id = ?", (invocation_id,))

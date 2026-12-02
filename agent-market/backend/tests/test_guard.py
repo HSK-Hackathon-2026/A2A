@@ -895,7 +895,39 @@ def test_runs_that_died_are_finished_by_reconcile(world):
     run(go())
 
 
+def test_a_check_that_needs_a_person_is_not_signed_over(world):
+    """Checks of severity "approval" ask for a person. Nobody is asked at signing time, so the wallet does not sign
+    (the buyer CLI's automatic mode answers the same way)."""
+    g = world.emb.guard
+
+    async def go():
+        world.fake.tamper["valid_before_extra"] = 1800  # valid for 90 min: over the limit, under the hard block
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay("0.05")
+        d = e.value.decision
+        assert {"TYPED_DATA_VALIDITY", "PRESIGN_REVIEW"} <= codes(d) and d["mandate_hash"] is None
+        assert d["summary"].startswith("Blocked before signing")
+        assert spend_status(g, d["decision_id"]) == "released" and await world.spent() == "0.00"
+    run(go())
+    assert world.fake.signatures == [] and world.fake.submitted == []
+
+
+def test_a_final_payload_that_cannot_be_read_is_not_submitted(world):
+    g = world.emb.guard
+
+    async def go():
+        world.fake.tamper["final_unreadable"] = True  # finalize_payment returns something that is not a payload
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay("0.05")
+        d = e.value.decision
+        assert "FINAL_UNVERIFIED" in codes(d) and d["summary"].startswith("Blocked after signing")
+        assert spend_status(g, d["decision_id"]) == "reserved"  # the signature left the wallet: counted until dead
+    run(go())
+    assert len(world.fake.signatures) == 1 and world.fake.submitted == []
+
+
 def test_every_emitted_check_code_has_a_name():
     from agent_market.guard.rules import RULE_NAMES
     assert {"PAYLOAD_MATCH", "FINAL_MATCH", "ATTRIBUTION", "ORDER_STATUS", "CHAIN_CHECK", "SIGNATURE_OUTSTANDING",
-            "PAYMENT_UNRESOLVED", "SIGNATURE_VALIDITY", "TOOLS_PINNED"} <= set(RULE_NAMES)
+            "PAYMENT_UNRESOLVED", "SIGNATURE_VALIDITY", "TOOLS_PINNED", "PRESIGN_REVIEW",
+            "FINAL_UNVERIFIED"} <= set(RULE_NAMES)

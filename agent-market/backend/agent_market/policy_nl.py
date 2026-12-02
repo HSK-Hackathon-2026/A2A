@@ -38,8 +38,10 @@ log = logging.getLogger("agent_market.policy_nl")
 
 WEEKDAYS = WEEKDAYS_KO  # English day names (the constant keeps its historical name)
 ACTIONS = ("allow", "approval", "block")
+# the seller rules: whom a payment may go to, by the seller's credit at the market and on chain
+SELLER_KEYS = ("min_seller_tier", "min_seller_score", "min_seller_reviews", "new_seller_max_usd", "min_onchain_reviews")
 SCALAR_KEYS = ("enabled", "max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd", "require_approval_over_usd",
-               "default_skill_action", "velocity_max_tx", "velocity_window_sec")
+               "default_skill_action", "velocity_max_tx", "velocity_window_sec", *SELLER_KEYS)
 PATCH_KEYS = set(SCALAR_KEYS) | {"allowed_tokens", "skill_rules_set", "skill_rules_remove", "skill_rules_clear",
                                  "channel_rules", "time_window"}
 KNOWN_TOKENS = ("USDC", "USDT")
@@ -52,6 +54,7 @@ EXAMPLES = [
     "Pay only with USDC and ask me for anything over $0.10",
     "Only allow images and translation, block everything else",
     "Require my approval for A2A requests",
+    "Only buy from BRONZE sellers or better, skip sellers rated below 3.5, and new sellers at most $0.05",
 ]
 
 
@@ -77,7 +80,8 @@ def catalog(db: Any) -> dict[str, Any]:
             except Exception:  # noqa: BLE001 - catalogue rows are already validated; keep the page alive
                 samples = [{"label": r["label"], "amount": r["total"]} for r in price_list(pricing, a["fee_rate"])][:1]
         agents.append({"id": a["id"], "name": a["name"], "category": a["category"] or "Other",
-                       "provider": a.get("provider_name"), "icon": a.get("icon"), "samples": samples})
+                       "provider": a.get("provider_name"), "provider_id": a.get("provider_id"), "icon": a.get("icon"),
+                       "base_price": pricing.get("price"), "samples": samples})
     cats: dict[str, dict[str, Any]] = {}
     for a in agents:
         c = cats.setdefault(a["category"], {"name": a["category"], "agents": []})
@@ -228,9 +232,30 @@ def describe(policy: SpendPolicy | dict[str, Any], cat: dict[str, Any] | None = 
     out.append("Payment channels: " + (" · ".join(ch) if ch else "all channels allowed"))
     out.append("Allowed hours: " + window_text(p.time_window.model_dump() if p.time_window else None))
     out.append("Payment tokens: " + ", ".join(p.allowed_tokens))
+    out.append("Payment networks: " + (", ".join(p.allowed_networks) if p.allowed_networks
+                                       else "the market's payment network (HSP rail)"))
+    if p.allowed_recipients:
+        out.append("Allowed recipient addresses: " + ", ".join(p.allowed_recipients))
+    out.append("Seller rules: " + seller_text(p))
     if not p.enabled:
         out.insert(0, "Policy off: every payment is blocked")
     return out
+
+
+def seller_text(p: SpendPolicy) -> str:
+    """The seller rules in one line ("none" when no rule is set)."""
+    parts = []
+    if p.min_seller_tier:
+        parts.append("never RESTRICTED sellers" if p.min_seller_tier == "RESTRICTED"
+                     else f"tier {p.min_seller_tier} or higher")
+    if p.min_seller_score:
+        parts.append(f"average at least {p.min_seller_score} once a seller has {p.min_seller_reviews} review(s)")
+    if p.new_seller_max_usd:
+        parts.append(f"sellers nobody has reviewed yet: up to ${p.new_seller_max_usd} per payment")
+    if p.min_onchain_reviews:
+        parts.append(f"on-chain review record checked: fewer than {p.min_onchain_reviews} on-chain review(s) counts "
+                     "as a new seller")
+    return " · ".join(parts) + " (sellers run by the market always pass)" if parts else "none (any listed seller)"
 
 
 def changes(before: SpendPolicy, after: SpendPolicy, cat: dict[str, Any] | None = None) -> list[dict[str, str]]:
@@ -264,6 +289,15 @@ def changes(before: SpendPolicy, after: SpendPolicy, cat: dict[str, Any] | None 
     add("allowed_tokens", "Payment tokens", ", ".join(before.allowed_tokens), ", ".join(after.allowed_tokens))
     add("velocity", "Payment rate", f"{before.velocity_max_tx} per {before.velocity_window_sec}s",
         f"{after.velocity_max_tx} per {after.velocity_window_sec}s")
+    add("min_seller_tier", "Minimum seller tier", before.min_seller_tier or "None", after.min_seller_tier or "None")
+    add("min_seller_score", "Minimum seller rating",
+        f"{before.min_seller_score} (from {before.min_seller_reviews} reviews)" if before.min_seller_score else "None",
+        f"{after.min_seller_score} (from {after.min_seller_reviews} reviews)" if after.min_seller_score else "None")
+    add("new_seller_max_usd", "New-seller limit", _money(before.new_seller_max_usd), _money(after.new_seller_max_usd))
+    add("min_onchain_reviews", "On-chain reviews needed", str(before.min_onchain_reviews or "None"),
+        str(after.min_onchain_reviews or "None"))
+    add("allowed_recipients", "Allowed recipient addresses", ", ".join(before.allowed_recipients) or "None",
+        ", ".join(after.allowed_recipients) or "None")
     return out
 
 
@@ -306,6 +340,16 @@ _PER_TX = re.compile(r"\bper[- ](?:transaction|payment|purchase|call|tx)\b|\beac
                      r"\ba (?:payment|transaction|purchase|call)\b|\bat a time\b|\bsingle (?:payment|transaction)\b", re.I)
 _DAILY = re.compile(r"\b(?:a|per|each) day\b|\bdaily\b|\bper 24 ?h(?:ours)?\b|\b24 hours\b|\btoday\b|\bevery day\b", re.I)
 _MONTHLY = re.compile(r"\b(?:a|per|each) month\b|\bmonthly\b|\b30 days\b", re.I)
+_SELLER = re.compile(r"\bsellers?\b|\bvendors?\b|\btiers?\b|\brated\b|\bratings?\b|\breviews?\b|\bon-?chain\b|"
+                     r"\bstars?\b", re.I)
+_SELLER_OFF = re.compile(r"\b(?:no|remove|drop|clear|turn off|disable|without)\b.{0,20}\bseller rules?\b|"
+                         r"\bany seller\b", re.I)
+_NEW_SELLER = re.compile(r"\bnew sellers?\b|\bsellers? (?:with )?no reviews\b|\bunreviewed\b|"
+                         r"\bnobody has reviewed\b|\bwithout (?:any )?reviews\b", re.I)
+_TIER_WORD = re.compile(r"\b(restricted|new|bronze|silver|gold)\b", re.I)
+_SCORE = re.compile(r"(?:average|rating|rated|score)\D{0,25}?(\d(?:\.\d+)?)(?!\d)|(\d(?:\.\d+)?)\s*(?:\+\s*)?stars?\b", re.I)
+_REVIEW_COUNT = re.compile(r"(?:after|once|from|with at least|at least|minimum of)\s+(\d+)\s+(?!on-?chain)reviews?\b", re.I)
+_ONCHAIN = re.compile(r"(\d+)\s+on-?chain reviews?|on-?chain\D{0,25}?(\d+)\s+reviews?", re.I)
 _HOUR = r"(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?"
 _RANGE = re.compile(rf"{_HOUR}\s*(?:to|-|–|until|till|and)\s*{_HOUR}", re.I)
 _TIME_CONTEXT = re.compile(r"\b(?:am|pm|a\.m\.|p\.m\.|o'?clock|hours?|between|from|until|till|night|morning|evening)\b"
@@ -427,6 +471,42 @@ def _limits(clause: str) -> tuple[dict[str, str], list[str]]:
     return out, left
 
 
+def seller_parse(clause: str) -> dict[str, Any]:
+    """Seller rules in one clause ("only BRONZE sellers or better", "skip sellers rated below 3.5 after 5 reviews",
+    "new sellers at most $0.05", "require 2 on-chain reviews", "no seller rules"). Empty when none is named."""
+    if _SELLER_OFF.search(clause):
+        return {"min_seller_tier": None, "min_seller_score": None, "new_seller_max_usd": None, "min_onchain_reviews": 0}
+    patch: dict[str, Any] = {}
+    amts = _amounts(clause)
+    new = _NEW_SELLER.search(clause)
+    if new and amts:
+        patch["new_seller_max_usd"] = amts[0]
+    tiers = [m.group(1).upper() for m in _TIER_WORD.finditer(clause)
+             if not (m.group(1).lower() == "new" and new and m.start() == new.start())]
+    if tiers and re.search(r"\btiers?\b|\bor (?:better|higher|above)\b|\bat least\b|\bminimum\b|\bonly\b|"
+                           r"\bbelow\b|\bunder\b|\bnever\b|\bblock\b|\bskip\b|\bsellers?\b", clause, re.I):
+        tier = tiers[0]
+        if re.search(r"\b(?:below|under|lower than|less than)\b", clause, re.I) and tier != "RESTRICTED":
+            # "skip sellers below SILVER" keeps SILVER; "never RESTRICTED sellers" keeps everything else
+            patch["min_seller_tier"] = tier
+        elif tier == "RESTRICTED":
+            patch["min_seller_tier"] = "RESTRICTED"
+        else:
+            patch["min_seller_tier"] = tier
+    m = _SCORE.search(clause)
+    if m:
+        v = to_decimal(m.group(1) or m.group(2))
+        if 0 < v <= 5:
+            patch["min_seller_score"] = fmt_amount(v)
+    n = _REVIEW_COUNT.search(clause)
+    if n and "min_seller_score" in patch:
+        patch["min_seller_reviews"] = int(n.group(1))
+    o = _ONCHAIN.search(clause)
+    if o:
+        patch["min_onchain_reviews"] = int(o.group(1) or o.group(2))
+    return patch
+
+
 def rule_parse(text: str, cat: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """Deterministic English parser for the common policy sentences (used without the model)."""
     patch: dict[str, Any] = {}
@@ -439,6 +519,12 @@ def rule_parse(text: str, cat: dict[str, Any]) -> tuple[dict[str, Any], list[str
         amts = _amounts(clause)
         act = _action(clause)
         low = clause.lower()
+        # ---- seller rules (credit tier, rating, new sellers, on-chain record)
+        if _SELLER.search(clause) or _SELLER_OFF.search(clause):
+            sp = seller_parse(clause)
+            if sp:
+                patch.update(sp)
+                continue
         # ---- tokens
         toks = [t for t in KNOWN_TOKENS if re.search(rf"\b{t}\b", clause, re.I)]
         if toks and (_ONLY.search(clause) or len(toks) == 2):
@@ -564,7 +650,8 @@ def _llm_system(base: SpendPolicy, cat: dict[str, Any]) -> str:
     chans = ", ".join(f"{k}={v}" for k, v in CHANNELS.items())
     current = json.dumps({k: v for k, v in base.model_dump().items() if k in (
         "enabled", "max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd", "require_approval_over_usd", "allowed_tokens",
-        "default_skill_action", "skill_rules", "channel_rules", "time_window", "velocity_max_tx", "velocity_window_sec")},
+        "default_skill_action", "skill_rules", "channel_rules", "time_window", "velocity_max_tx", "velocity_window_sec",
+        *SELLER_KEYS)},
         ensure_ascii=False)
     return f"""You edit the spend policy of an AI agent's wallet. Turn the user's description into a policy patch (JSON).
 Change only what the description mentions; leave every other field out of the patch. Never invent values.
@@ -583,11 +670,17 @@ Patch keys (all optional):
 - time_window: {{"start_hour":0-23, "end_hour":1-24, "weekdays":[0=Mon … 6=Sun], "outside":"block"|"approval"}}; null removes it
 - velocity_max_tx, velocity_window_sec: payment rate limit (e.g. 5 payments per 60 seconds)
 - enabled: false blocks every payment
+- min_seller_tier: lowest seller credit tier paid: "NEW" | "BRONZE" | "SILVER" | "GOLD" ("RESTRICTED" = only restricted sellers are refused); null removes it
+- min_seller_score: lowest average review score (0-5, e.g. "3.5") once a seller has min_seller_reviews reviews; null removes it
+- min_seller_reviews: reviews needed before min_seller_score applies (integer, default 3)
+- new_seller_max_usd: the most one payment to a seller nobody has reviewed yet may be (USD string); null removes it
+- min_onchain_reviews: on-chain reviews a seller needs before it stops counting as new (integer, 0 = no on-chain check)
 
 Categories: {cats}
 Agents: {agents}
 Payment channels: {chans}
 Rules: "only use X" means allow X and default_skill_action "block". "translation" means the translator and translator-lite agents.
+Sellers run by the market itself always pass the seller rules.
 Amounts are in USD. If the user writes another currency, leave amounts out and add a question.
 Current policy: {current}"""
 
@@ -639,33 +732,82 @@ async def draft(text: str, base: SpendPolicy, cat: dict[str, Any], llm: LlmClien
 
 
 # ====================================================================== simulation
+# representative sellers the preview shows next to the catalogue once a seller rule is set: what each rule does to a
+# seller run by the market, to a NEW seller nobody has reviewed, and to an established SILVER seller
+SELLER_EXAMPLES = (
+    {"id": "example:market-run", "name": "Market-run seller", "label": "Run by the market, $0.05", "amount": "0.05",
+     "facts": {"seller_exempt": True}},
+    {"id": "example:new", "name": "NEW seller", "label": "No reviews yet, $0.05", "amount": "0.05",
+     "facts": {"seller_exempt": False, "seller_tier": "NEW", "seller_reviews": 0, "seller_onchain_reviews": 0,
+               "seller_onchain_claimed": 0}},
+    {"id": "example:silver", "name": "SILVER seller", "label": "12 reviews, average 4.6, $0.50", "amount": "0.50",
+     "facts": {"seller_exempt": False, "seller_tier": "SILVER", "seller_reviews": 12, "seller_score": "4.6",
+               "seller_onchain_reviews": 12, "seller_onchain_average": "4.6", "seller_onchain_claimed": 12}},
+)
+
+
+def _seller_facts(credit: dict[str, Any] | None) -> dict[str, Any]:
+    """A catalogue seller's credit as PaymentIntent facts. Its on-chain record is not read for a preview: the
+    market's own count stands in for it (the guard asks the chain at payment time)."""
+    if not credit:
+        return {}
+    if credit.get("exempt"):
+        return {"seller_exempt": True}
+    n = int(credit.get("counted") or 0)
+    avg = None if credit.get("average") is None else str(credit["average"])
+    return {"seller_exempt": False, "seller_tier": credit.get("tier"), "seller_reviews": n, "seller_score": avg,
+            "seller_onchain_reviews": n, "seller_onchain_average": avg, "seller_onchain_claimed": n}
+
+
+SELLER_EXAMPLES_CATEGORY = "Seller rules (examples)"
+
+
 def simulate(policy: SpendPolicy, ctx: GuardContext, cat: dict[str, Any], *, merchant: str, pay_to: str,
-             payer: str, channels: list[str] | None = None, token: str = "USDC",
-             network: str = "hashkey-testnet") -> dict[str, Any]:
-    """Run the real policy engine on representative purchases (catalogue prices × payment channels)."""
+             payer: str, channels: list[str] | None = None, token: str = "USDC", network: str | None = None,
+             credit: Any = None) -> dict[str, Any]:
+    """Run the real policy engine on representative purchases (catalogue prices × payment channels). ``network``:
+    the rail's payment network (default: the context's). ``credit(provider_id)``: the seller's credit, so the
+    seller rules judge each catalogue agent as at payment time; with a seller rule set, three representative
+    sellers (market-run, NEW, SILVER) are added under "Seller rules (examples)"."""
     chans = [c for c in (channels or list(CHANNELS)) if c in CHANNELS]
+    network = network or ctx.default_network or "sepolia"
     when = ctx.now
     rows, totals = [], {"allow": 0, "approval_required": 0, "deny": 0}
+    items = []
     for a in cat["agents"]:
+        facts = _seller_facts(credit(a["provider_id"]) if credit and a.get("provider_id") else None)
+        listed = str(a["base_price"]) if a.get("base_price") is not None else None
         for smp in a["samples"]:
-            cells: dict[str, Any] = {}
-            for ch in chans:
-                intent = PaymentIntent(kind="payment", payer=payer, merchant_name=merchant, pay_to=pay_to,
-                                       amount_usd=smp["amount"], token=token, network=network,
-                                       cart_expiry=when + timedelta(minutes=30), authorized_at=when,
-                                       merchant_signature="valid", totals_consistent=True, agent_id=a["id"],
-                                       agent_name=a["name"], category=a["category"], channel=ch)
-                d = evaluate(policy, intent, ctx)
-                totals[d.result] += 1
-                cells[ch] = {"result": d.result, "reasons": [v.detail for v in d.violations][:4],
-                             "codes": [v.code for v in d.violations]}
-            action, rule = skill_action(policy, a["id"], a["category"])
-            rows.append({"agent_id": a["id"], "agent_name": a["name"], "category": a["category"], "icon": a.get("icon"),
-                         "label": smp["label"], "amount": smp["amount"], "skill_action": action,
-                         "rule": rule.model_dump() if rule else None, "cells": cells})
+            items.append((a, smp["label"], smp["amount"], {**facts, "listed_price_usd": listed}))
+    examples = any(getattr(policy, k) for k in ("min_seller_tier", "min_seller_score", "new_seller_max_usd",
+                                                    "min_onchain_reviews"))
+    # the example sellers show what the seller rules do: the agent scope (which skills are allowed) does not apply to
+    # these made-up agents, so they are judged with it set aside
+    seller_only = policy.model_copy(update={"skill_rules": [], "default_skill_action": "allow"})
+    if examples:
+        for e in SELLER_EXAMPLES:
+            items.append(({"id": e["id"], "name": e["name"], "category": SELLER_EXAMPLES_CATEGORY, "icon": None},
+                          e["label"], e["amount"], e["facts"]))
+    for a, label, amount, facts in items:
+        pol = seller_only if a["category"] == SELLER_EXAMPLES_CATEGORY and a["id"].startswith("example:") else policy
+        cells: dict[str, Any] = {}
+        for ch in chans:
+            intent = PaymentIntent(kind="payment", payer=payer, merchant_name=merchant, pay_to=pay_to,
+                                   amount_usd=amount, token=token, network=network,
+                                   cart_expiry=when + timedelta(minutes=30), authorized_at=when,
+                                   merchant_signature="valid", totals_consistent=True, agent_id=a["id"],
+                                   agent_name=a["name"], category=a["category"], channel=ch, **facts)
+            d = evaluate(pol, intent, ctx)
+            totals[d.result] += 1
+            cells[ch] = {"result": d.result, "reasons": [v.detail for v in d.violations][:4],
+                         "codes": [v.code for v in d.violations]}
+        action, rule = skill_action(pol, a["id"], a["category"])
+        rows.append({"agent_id": a["id"], "agent_name": a["name"], "category": a["category"], "icon": a.get("icon"),
+                     "label": label, "amount": amount, "skill_action": action,
+                     "rule": rule.model_dump() if rule else None, "cells": cells})
     local = when.astimezone(timezone(timedelta(hours=policy.time_window.tz_offset_hours if policy.time_window else 9)))
     return {"channels": [{"id": c, "label": CHANNELS[c]} for c in chans], "rows": rows, "totals": totals,
             "context": {"spent_24h_usd": ctx.spent_24h_usd, "spent_30d_usd": ctx.spent_30d_usd,
                         "wallet_frozen": ctx.wallet_frozen, "evaluated_at": local.isoformat(),
-                        "weekday": WEEKDAYS[local.weekday()]},
+                        "weekday": WEEKDAYS[local.weekday()], "network": network},
             "describe": describe(policy, cat)}

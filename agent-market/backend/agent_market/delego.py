@@ -43,13 +43,16 @@ DEFAULT_BUDGET = "1.00"
 
 class DelegoService:
     def __init__(self, *, db: Database, chat: ChatService, auth: Auth, ensure_wallet: Any, public_url: str,
-                 rail: Any = None):
+                 rail: Any = None, reputation: Any = None):
         self.db = db
         self.chat = chat
         self.auth = auth
         self.ensure_wallet = ensure_wallet
         self.public = public_url.rstrip("/")
         self.rail = rail  # hspkit.rail.RailConfig: what the card says about where and in what Delego pays
+        # reputation_service.Reputation: the current state of each purchase's review (a held review may have been
+        # accepted since, a person may have reviewed a purchase Delego did not)
+        self.reputation = reputation
 
     # ------------------------------------------------------------------ card
     def card(self) -> dict[str, Any]:
@@ -142,8 +145,10 @@ class DelegoService:
         delegations = [{"agentId": c.get("agent_id"), "agent": c.get("title"), "status": c.get("status"),
                         "amountUsd": (c.get("receipt") or {}).get("amountUsd"), "txHash": (c.get("receipt") or {}).get("txHash"),
                         "verifyUrl": (c.get("receipt") or {}).get("verifyUrl"),
-                        "a2aTaskId": (c.get("a2a") or {}).get("taskId"),
-                        "decision": (c.get("decision") or {}).get("summary")} for c in calls]
+                        "a2aTaskId": (c.get("a2a") or {}).get("taskId"), "invocationId": c.get("invocation_id"),
+                        "decision": (c.get("decision") or {}).get("summary"),
+                        "review": _review_view(c.get("review")), "reviewSkipped": c.get("review_skipped")}
+                       for c in calls]
         artifact = {"artifactId": f"{tid}-answer", "name": "Delego answer",
                     "parts": [a2a.text_part(res.get("answer") or ""),
                               a2a.data_part({"totalUsd": res.get("total_usd") or "0", "receipts": res.get("receipts") or [],
@@ -230,19 +235,38 @@ class DelegoService:
 
     # ------------------------------------------------------------------ history (Delego UI)
     def history(self, user_id: str, limit: int = 100) -> dict[str, Any]:
+        limit = max(1, min(limit, 300))
         rows = self.db.query(
             "SELECT m.id, m.session_id, m.data, m.created_at, s.title FROM chat_messages m "
             "JOIN chat_sessions s ON s.id = m.session_id "
             "WHERE s.user_id = ? AND m.role = 'event' AND m.content = 'tool_result' ORDER BY m.id DESC LIMIT ?",
-            (user_id, max(1, min(limit, 300))))
+            (user_id, limit * 3))  # free tool results (seller_info, spend_guard_status) are rows too; they are skipped
+        # the reviews Delego wrote in these conversations, by the call they belong to
+        written: dict[str, dict[str, Any]] = {}
+        for r in self.db.query("SELECT m.data FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id "
+                               "WHERE s.user_id = ? AND m.role = 'event' AND m.content = 'review' ORDER BY m.id",
+                               (user_id,)):
+            ev = loads(r["data"], {}) or {}
+            if ev.get("call_id") and ev.get("status") in ("recorded", "held"):
+                written[ev["call_id"]] = ev
         inbound_rows = self.db.query("SELECT * FROM a2a_tasks WHERE service = 'delego' AND user_id = ? "
                                      "ORDER BY created_at DESC LIMIT 50", (user_id,))
         via_a2a = {r["session_id"] for r in inbound_rows}
         items = []
+        events = []
         for r in rows:
             ev = loads(r["data"], {}) or {}
+            if ev.get("free") or ev.get("paid") is False:
+                continue
+            events.append((r, ev))
+            if len(events) >= limit:
+                break
+        stored = self.reputation.brief([i for _r, e in events if (i := e.get("invocation_id"))]) \
+            if self.reputation is not None else {}
+        for r, ev in events:
             rc = ev.get("receipt") or {}
             d = ev.get("decision") or {}
+            inv = ev.get("invocation_id")
             items.append({
                 "id": ev.get("call_id") or str(r["id"]), "at": ev.get("at") or r["created_at"],
                 "session_id": r["session_id"], "session_title": r["title"], "via_a2a": r["session_id"] in via_a2a,
@@ -254,6 +278,9 @@ class DelegoService:
                 "refunded": (ev.get("refund") or {}).get("status") == "executed",   # "unconfirmed" carries a tx too
                 "decision_id": d.get("decisionId"), "decision": d.get("summary"), "approval_id": ev.get("approval_id"),
                 "task_id": (ev.get("a2a") or {}).get("taskId"), "arguments": _brief(ev.get("arguments")),
+                "invocation_id": inv, "chain_id": rc.get("chainId"),
+                # the market's record of the review (current status), else what Delego wrote in the conversation
+                "review": stored.get(inv) if inv in stored else _review_view(written.get(ev.get("call_id") or "")),
             })
         paid = [i for i in items if i["amount_usd"] and i["status"] in ("succeeded", "execution_failed")]
         total = sum((to_decimal(i["amount_usd"]) for i in paid), start=Decimal(0))
@@ -301,6 +328,14 @@ class DelegoService:
             return self.history(user["id"], limit)
 
         return r
+
+
+def _review_view(r: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A review event or call-record review as the short form purchase lists show (``ReviewBrief``)."""
+    if not r:
+        return None
+    return {"id": r.get("review_id") or r.get("id"), "score": r.get("score"), "reason": r.get("reason"),
+            "status": r.get("status"), "source": r.get("source") or "agent", "onchain": r.get("onchain")}
 
 
 def _brief(args: Any, limit: int = 160) -> str | None:

@@ -1,5 +1,7 @@
 # MandatePay v0.1 — Payment extension for A2A, MCP and the OpenAI-compatible API
 
+> **Superseded by [MandatePay v0.2](MandatePay-v0.2.md) (2026-12-02).** This version describes the earlier local-gateway wire format (Cart Mandate JWT, `signed-mandate`, `extra.hsp.gateway`) and is kept for reference only.
+
 | Field | Value |
 |---|---|
 | Status | Draft v0.1 |

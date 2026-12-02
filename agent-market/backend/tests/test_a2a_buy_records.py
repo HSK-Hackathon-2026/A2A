@@ -305,3 +305,27 @@ def test_json_review_tells_recorded_held_and_rejected_apart(cli):
     report = json.loads(out)
     assert rc == 1 and report["outcome"] == "refused" and "review" not in report
     assert report["reasons"] == ["The review was not accepted (HTTP 403)", "[REVIEW_DUPLICATE] This payment already has a review"]
+
+
+TIERED = {**AGENT, "pricing": {"model": "tiered", "tiers": []}, "price_summary": "$0.01–$0.05 per call",
+          "credit": {"tier": "NEW", "counted": 0, "average": None}}
+CHAIN_RULES = {"review_rpc": "https://testnet.hsk.xyz", "review_resolver": "0x60f3df95E20386e0Bb17D65B95f43CEd3Ef83217",
+               "min_onchain_reviews": 1, "new_seller_max_usd": "0.02"}
+
+
+@pytest.mark.parametrize("amount, rc, outcome, asked", [
+    ("0.011", 0, "bought", ["agent", "order", "redeem"]),     # within the new-seller limit once the price is known
+    ("0.033", 1, "refused", ["agent", "order"]),              # over it: refused after the order, nothing paid
+])
+def test_a_seller_with_a_price_list_is_judged_on_the_price_the_order_asks(cli, buy, monkeypatch, amount, rc, outcome, asked):
+    async def record(self, resolver, seller):  # the review contract holds nothing for this new seller
+        return (0, None)
+
+    monkeypatch.setattr("hspkit.auto_pay.ChainView.review_record", record)
+    market = Market(agent=(200, TIERED), order=(402, {**ORDER, "amount_usd": amount}))
+    got, out, err = cli(*BUY, "--json", market=market, **CHAIN_RULES)
+    report = json.loads(out)
+    assert (got, report["outcome"], cli.market.asked) == (rc, outcome, asked), report
+    assert "price $0.01–$0.05 per call" in err and "On-chain review record: reviews 0" in err
+    if outcome == "refused":
+        assert any("paid at most $0.02" in r for r in report["reasons"]) and cli.pay.cmd is None

@@ -50,6 +50,11 @@ class AgentPortA2A:
         self.public = public_url.rstrip("/")
 
     # ------------------------------------------------------------------ cards
+    def credit_brief(self, v: dict[str, Any]) -> dict[str, Any] | None:
+        rep = self.market.reputation
+        pid = (v.get("provider") or {}).get("id")
+        return rep.credit_brief(pid) if rep is not None and pid else None
+
     def credit(self, v: dict[str, Any]) -> dict[str, Any]:
         """The seller's credit as the market counts it (reviews of paid calls): what a buyer agent can judge by."""
         return self.backend.credit(v)
@@ -113,7 +118,8 @@ class AgentPortA2A:
             out.append({"id": d["id"], "name": d["name"], "category": d["category"], "icon": d["icon"],
                         "url": f"{self.public}/a2a/agents/{d['id']}",
                         "card_url": f"{self.public}/a2a/agents/{d['id']}/.well-known/agent-card.json",
-                        "credit": a2a.card_extension(card, a2a.CREDIT_EXTENSION), "card": card})
+                        # the same short form as GET /api/v1/agents (the card extension keeps its camelCase params)
+                        "credit": self.credit_brief(d), "card": card})
         return out
 
     def gateway_card(self) -> dict[str, Any]:

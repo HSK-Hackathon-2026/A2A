@@ -37,7 +37,7 @@ def test_gemma4_agent_buys_skills(stack):
     calls = [e for e in events if e["type"] == "tool_result"]
     assert calls and calls[0]["agent_id"] in ("translator", "translator-lite") and calls[0]["status"] == "succeeded", calls
     llm_steps = [e for e in events if e["type"] == "llm"]
-    assert llm_steps and llm_steps[0]["api"] == "openai-chat-completions"                  # LLM over the OpenAI API
+    assert llm_steps and llm_steps[0]["api"] == "ollama-native"                  # Ollama native API, 16k context
     answer = next(e for e in events if e["type"] == "assistant")["content"]
     assert answer and any("぀" <= ch <= "ヿ" or "一" <= ch <= "鿿" for ch in answer), answer
     spend = next(e for e in events if e["type"] == "spend")
@@ -62,7 +62,9 @@ def test_gemma4_reads_the_built_in_guard_without_paying(stack):
     events = r["events"]
     used = [tc["name"] for e in events if e["type"] == "llm" for tc in e.get("tool_calls") or []]
     assert "spend_guard_status" in used, used
-    assert not any(e["type"] == "tool_call" for e in events)                         # no paid skill bought
+    assert not any(e["type"] == "tool_call" and e.get("paid") for e in events)      # no paid skill bought
+    free = [e for e in events if e["type"] == "tool_call" and e["tool"] == "spend_guard_status"]
+    assert free and free[0]["free"] is True and free[0]["paid"] is False             # shown as a free tool
     answer = next(e for e in events if e["type"] == "assistant")["content"]
     assert "1.00" in answer or "$1" in answer or "1 dollar" in answer.lower(), answer
     assert "0.40" in answer or "0.4" in answer, answer

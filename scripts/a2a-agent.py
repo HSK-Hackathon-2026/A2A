@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import difflib
 import json
 import os
 import re
@@ -41,6 +42,10 @@ BUY = Path(__file__).with_name("a2a-buy.py")
 LOGS = ROOT / "logs" / "a2a-agent"
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
+# gemma4's chat-template tokens a local server sometimes leaves in an answer (thinking channel, stray markers)
+_CHANNEL = re.compile(r"^\s*(?:<\|channel>\s*)?thought\b.*?<channel\|>\s*", re.S)
+_MARKER = re.compile(r"<\|[a-z_]{2,20}\|?>|<[a-z_]{2,20}\|>")
+MAX_TOKENS = 1536  # the most one model turn may write: a turn that repeats itself stops here, not at a timeout
 SYSTEM = """You are a buyer agent acting for the owner of a crypto wallet. You get one task from the owner.
 You can only act through five tools: sellers, seller, buy, redeem, review.
 - Look at the sellers, read the details of the ones that could fit, and buy the one service that best answers the task.
@@ -63,8 +68,8 @@ NOT_FINAL = ("the payment may have gone through: do not buy this again; call red
              "the answer")
 HELD = "the market stored this review and its operator looks at it first; it is not a refusal: do not review again"
 CUT = ("The model's answer was cut off at its length limit (context or output tokens), so it is not shown as a report. "
-       "What was done so far is in the log file. To give the model more room on Ollama, set LLM_API=ollama or start the "
-       "server with OLLAMA_CONTEXT_LENGTH=16384.")
+       "What was done so far is in the log file. To give the model more room on Ollama, leave LLM_API unset (Ollama's "
+       "own API with LLM_NUM_CTX, default 16384) or start the server with OLLAMA_CONTEXT_LENGTH=16384.")
 
 
 def _clean(text: str) -> str:
@@ -153,6 +158,14 @@ def _object(value: Any) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def _near(given: str, known: list[str]) -> str | None:
+    """The one id in ``known`` that ``given`` is a copy of with a character or two dropped, doubled or swapped (a
+    local model copying a long id), else None. Only ids of this run's own purchases are ever in ``known``."""
+    near = [k for k in known if k != given and abs(len(k) - len(given)) <= 2
+            and difflib.SequenceMatcher(None, given, k).ratio() >= 0.92]
+    return near[0] if len(near) == 1 else None
+
+
 def _whole(value: Any) -> Any:
     """A score a local model sent as "4" or 4.0, as the whole number it stands for. Anything else comes back as it
     is, and is then refused."""
@@ -173,6 +186,9 @@ class Buyer:
         self.pending: dict[str, dict[str, Any]] = {}  # paid or possibly paid, answer not collected yet: redeem fetches it
         self.reviewed: set[str] = set()
         self.buys = 0
+        # a purchase of this run ended with no report and no invocation id: it may have been paid, and there is
+        # nothing to collect it by, so this run buys nothing more
+        self.unsure: str | None = None
 
     def _buy_cli(self, command: str, extra: list[str]) -> tuple[int, str, str]:
         """Run a2a-buy.py with --json: its exit code, its stdout (the last line is the report) and its stderr."""
@@ -198,6 +214,15 @@ class Buyer:
             if name == "seller":
                 return tool_seller(a.market, str(args.get("agent_id") or ""))
             if name == "buy":
+                if self.pending:  # paid or possibly paid: buying anything more could pay twice
+                    inv, was = next(iter(self.pending.items()))
+                    return {"outcome": "refused", "why": [
+                        f"the purchase {inv} ({was.get('agent_id')}) of this run may already be paid and its answer is "
+                        f"not collected: do not buy again; call redeem with invocation_id {inv}"]}
+                if self.unsure:
+                    return {"outcome": "refused", "why": [
+                        f"an earlier purchase of this run ({self.unsure}) ended without a report and may have been paid: "
+                        "this run buys nothing more; tell the owner"]}
                 if self.buys >= a.max_buys:
                     return {"outcome": "refused", "why": [f"this run may buy {a.max_buys} time(s) and has"]}
                 given = _object(args.get("input"))
@@ -208,11 +233,16 @@ class Buyer:
                                                          "--payer", a.payer]))
                 if out["outcome"] == "bought" and out["invocation_id"]:
                     self.bought[out["invocation_id"]] = out
-                elif out["outcome"] == "not_final" and out["invocation_id"]:
-                    self.pending[out["invocation_id"]] = out
+                elif out["outcome"] in ("not_final", "error") and out["invocation_id"]:
+                    # an order was opened and the outcome is not known to be "not paid": collected with redeem only
+                    self.pending[out["invocation_id"]] = {**out, "agent_id": args["agent_id"], "input": given}
+                elif out["outcome"] == "error":
+                    self.unsure = str(args["agent_id"])
                 return out
             if name == "redeem":
                 inv = str(args.get("invocation_id") or "")
+                if a.command == "run" and inv not in self.pending:
+                    inv = _near(inv, list(self.pending)) or inv
                 if not _ID.fullmatch(inv):
                     return {"outcome": "refused", "why": ["redeem needs invocation_id (the one buy returned)"]}
                 if a.command == "run" and inv not in self.pending:  # the run loop collects only what it paid for itself
@@ -225,8 +255,12 @@ class Buyer:
                 return out
             if name == "review":
                 inv, score, reason = str(args.get("invocation_id") or ""), _whole(args.get("score")), args.get("reason")
+                if a.command == "run" and inv not in self.bought:
+                    inv = _near(inv, list(self.bought)) or inv
                 if a.command == "run" and inv not in self.bought:  # the run loop reviews only what it bought itself
-                    return {"outcome": "refused", "why": ["only a purchase made in this run can be reviewed"]}
+                    left = [i for i in self.bought if i not in self.reviewed]
+                    return {"outcome": "refused", "why": ["only a purchase made in this run can be reviewed"
+                                                          + (f" (not reviewed yet: {', '.join(left)})" if left else "")]}
                 if inv in self.reviewed:
                     return {"outcome": "refused", "why": ["this purchase is already reviewed"]}
                 if not (isinstance(score, int) and not isinstance(score, bool) and 1 <= score <= 5 and isinstance(reason, str) and reason.strip()):
@@ -260,8 +294,11 @@ def tool_specs() -> list[dict]:
 
 
 def _cut(res: Any) -> bool:
-    """Did the model stop because it ran out of room (context or output limit), not because it was done? An
-    OpenAI-style answer says so in choices[0].finish_reason, Ollama's own API in done_reason."""
+    """Did the model stop because it ran out of room (context or output limit), not because it was done? The client
+    says so in ``truncated``; an older result only in its raw answer (choices[0].finish_reason on the OpenAI API,
+    done_reason on Ollama's own)."""
+    if getattr(res, "truncated", False):
+        return True
     raw = getattr(res, "raw", None)
     if not isinstance(raw, dict):
         return False
@@ -276,11 +313,16 @@ async def _ask(llm: Any, messages: list[dict[str, Any]], tools: list[dict], retr
     from hspkit.llm import LlmUnavailable
     for left in range(retries, -1, -1):
         try:
-            return await llm.chat(messages, tools=tools, temperature=0.2)
+            res = await llm.chat(messages, tools=tools, temperature=0.2, max_tokens=MAX_TOKENS)
         except LlmUnavailable:
             if not left:
                 raise
             await asyncio.sleep(pause)
+            continue
+        if _cut(res) and not res.tool_calls and left:
+            # it wrote until the limit without calling a tool (a model repeating itself): asked once more
+            res = await llm.chat(messages, tools=tools, temperature=0.5, max_tokens=MAX_TOKENS)
+        return res
 
 
 async def run_agent(task: str, buyer: Buyer, llm: Any, *, max_steps: int = 14, log: Any = None, retries: int = 2,
@@ -289,7 +331,8 @@ async def run_agent(task: str, buyer: Buyer, llm: Any, *, max_steps: int = 14, l
     many more times a model call is made after the model could not be reached, ``pause`` seconds apart."""
     messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": task}]
     tools = tool_specs()
-    reminded = False
+    reminded = nudged = False
+    refused: set[str] = set()  # exact calls (name + arguments) that were refused: not run again
     for _ in range(max_steps):
         res = await _ask(llm, messages, tools, retries, pause)
         messages.append(res.raw.get("message") or {"role": "assistant", "content": res.content})
@@ -298,6 +341,12 @@ async def run_agent(task: str, buyer: Buyer, llm: Any, *, max_steps: int = 14, l
         if not res.tool_calls:
             if _cut(res):
                 return CUT
+            said = _MARKER.sub("", _CHANNEL.sub("", res.content or "", count=1)).strip()
+            if not said and not nudged:  # once: an empty answer (its text went to the thinking channel)
+                nudged = True
+                messages.append({"role": "user", "content": "Your last message was empty. Give the owner your final "
+                                 "answer now, in full."})
+                continue
             left = [inv for inv in buyer.bought if inv not in buyer.reviewed]
             if left and not reminded:  # once: a local model often stops right after the answer came back
                 reminded = True
@@ -307,9 +356,17 @@ async def run_agent(task: str, buyer: Buyer, llm: Any, *, max_steps: int = 14, l
                 if log:
                     log({"reminder": reminder})
                 continue
-            return res.content
+            return said
         for c in res.tool_calls:
-            out = buyer.call(c.name, c.arguments if isinstance(c.arguments, dict) else {})
+            args = c.arguments if isinstance(c.arguments, dict) else {}
+            same = json.dumps([c.name, args], sort_keys=True, ensure_ascii=False, default=str)
+            if same in refused:
+                out: dict[str, Any] = {"outcome": "refused", "why": [
+                    "you already made exactly this call and it was refused: do not repeat it"]}
+            else:
+                out = buyer.call(c.name, args)
+                if c.name != "buy" and (out.get("outcome") == "refused" or "error" in out):
+                    refused.add(same)  # a refused purchase is not retried anyway: it used up a buy
             if log:
                 log({"tool": c.name, "result": out})
             messages.append({"role": "tool", "tool_call_id": c.id, "name": c.name, "content": json.dumps(out, ensure_ascii=False)[:8000]})
@@ -321,6 +378,9 @@ def unfinished(buyer: Buyer) -> list[str]:
     collect the answer and leave the review by hand. Printed for the owner, never shown to the model."""
     a, lines = buyer.a, []
     cli = f".venv/bin/python scripts/a2a-buy.py {{}} --market {shlex.quote(a.market)} --user {shlex.quote(a.user)}"
+    if buyer.unsure:
+        lines += [f"  a purchase of {buyer.unsure} ended without a report: it may have been paid. Check the market's "
+                  "call history (or hsp-mcp-pay.py's records) before buying it again."]
     for inv in buyer.pending:
         lines += [f"  {inv}: paid or possibly paid, answer not collected. Do not buy it again. Collect the answer:",
                   f"    {cli.format('redeem')} --invocation {inv}"]
@@ -340,7 +400,8 @@ def main() -> int:
     ap.add_argument("--args", default="{}", help="tool: that tool's arguments (JSON)")
     ap.add_argument("--task", help="run: what the wallet's owner wants done")
     ap.add_argument("--market", default=os.environ.get("MARKET_URL", "http://127.0.0.1:4100"))
-    ap.add_argument("--user", default=os.environ.get("MARKET_USER", "demo"))
+    ap.add_argument("--user", default=os.environ.get("MARKET_USER", "buyer"),
+                    help="market account (default: buyer, the account for a self-custody buyer)")
     ap.add_argument("--payer", help="address of the paying wallet")
     ap.add_argument("--policy", help="the wallet owner's policy file")
     ap.add_argument("--key-file", help="key file of the paying wallet (passed on to a2a-buy.py as is)")

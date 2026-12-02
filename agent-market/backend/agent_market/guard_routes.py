@@ -7,6 +7,7 @@ CSRF token in ``X-CSRF-Token``.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -20,13 +21,16 @@ from .auth import Auth
 from .chat import ChatService
 from .guard import RULES, EmbeddedGuard, GuardHttpError
 
+ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 # fields of hspkit.policy.SpendPolicy a user may edit for their own agent wallet
 EDITABLE = ("enabled", "max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd", "require_approval_over_usd",
             "allowed_merchants", "allowed_tokens", "max_cart_ttl_sec", "min_remaining_sec", "velocity_max_tx",
             "velocity_window_sec", "block_duplicate_cart", "require_merchant_signature",
             "skill_rules", "default_skill_action", "channel_rules", "time_window",
             # rules about the seller (its credit tier, review score and on-chain review record)
-            "min_seller_tier", "min_seller_score", "min_seller_reviews", "new_seller_max_usd", "min_onchain_reviews")
+            "min_seller_tier", "min_seller_score", "min_seller_reviews", "new_seller_max_usd", "min_onchain_reviews",
+            # receiving addresses a payment may go to besides the allowed merchants' registered ones
+            "allowed_recipients")
 NULLABLE = ("monthly_limit_usd", "require_approval_over_usd", "time_window", "min_seller_tier", "min_seller_score",
             "new_seller_max_usd")
 CHANNEL_HELP = {
@@ -63,6 +67,7 @@ class PolicyIn(BaseModel):
     min_seller_reviews: int | None = None
     new_seller_max_usd: str | None = None
     min_onchain_reviews: int | None = None
+    allowed_recipients: list[str] | None = None
 
 
 class DraftIn(BaseModel):
@@ -109,6 +114,15 @@ def policy_update(body: PolicyIn) -> dict[str, Any]:
                 if item and item not in seen:
                     seen.append(item)
             upd[k] = seen
+    if "allowed_recipients" in upd:
+        addrs: list[str] = []
+        for item in upd["allowed_recipients"] or []:
+            a = str(item).strip()
+            if not ADDRESS.fullmatch(a):
+                raise HTTPException(400, f"allowed_recipients: '{a[:60]}' is not an address (0x and 40 hex characters)")
+            if a.lower() not in addrs:
+                addrs.append(a.lower())
+        upd["allowed_recipients"] = addrs
     for k in ("max_cart_ttl_sec", "min_remaining_sec", "velocity_max_tx", "velocity_window_sec"):
         if k in upd and int(upd[k]) < 1:
             raise HTTPException(400, f"{k} must be at least 1")
@@ -143,6 +157,19 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
             return SpendPolicy(**{**base, **(partial or {})})
         except ValueError as e:
             raise HTTPException(400, f"Invalid policy value: {e}") from e
+
+    def keeps_rail(user: dict[str, Any], upd: dict[str, Any]) -> None:
+        """A recipient list must not shut the market's own receiving address out: every paid call goes there."""
+        pay_to = (rail.pay_to or "").lower()
+        w = guard.wallet_row(user["wallet_id"])
+        if not pay_to or not w:
+            return
+        pol = {**(loads(w.get("policy")) or {}), **upd}
+        if pay_to in (pol.get("allowed_recipients") or []) or rail.merchant in (pol.get("allowed_merchants") or []):
+            return
+        raise HTTPException(400, f"This would refuse every paid call: the market's receiving address {rail.pay_to} must "
+                                 f"stay allowed. Add it to allowed_recipients, or keep the merchant '{rail.merchant}' "
+                                 "in allowed_merchants")
 
     def check_targets(rules: list[dict[str, Any]] | None) -> None:
         if not rules:
@@ -241,6 +268,8 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
         if not upd:
             raise HTTPException(400, "No policy fields to change")
         check_targets(upd.get("skill_rules"))
+        if "allowed_recipients" in upd:
+            keeps_rail(user, upd)
         try:
             guard.set_policy(user["wallet_id"], upd)
         except ValueError as e:  # pydantic ValidationError (bad amount, negative limit…)
@@ -285,8 +314,10 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
         probe = PaymentIntent(kind="payment", payer=w["address"], merchant_name=merchant, pay_to=pay_to,
                               amount_usd="0.01", token=rail.token.coin, network=rail.token.network)
         ctx = guard.context_for(w, policy, probe)
+        rep = getattr(getattr(chat.agent, "market", None), "reputation", None)
         return policy_nl.simulate(policy, ctx, policy_nl.catalog(chat.db), merchant=merchant, pay_to=pay_to,
-                                  payer=w["address"], token=rail.token.coin, network=rail.token.network)
+                                  payer=w["address"], token=rail.token.coin, network=rail.token.network,
+                                  credit=rep.credit_view if rep is not None else None)
 
     @router.post("/api/v1/me/guard/policy/reset")
     async def reset_policy(user: dict = Depends(human)) -> dict:

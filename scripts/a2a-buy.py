@@ -186,7 +186,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("command", choices=["order", "redeem", "review", "buy"])
     ap.add_argument("--market", default=os.environ.get("MARKET_URL", "http://127.0.0.1:4100"))
-    ap.add_argument("--user", default=os.environ.get("MARKET_USER", "demo"))
+    ap.add_argument("--user", default=os.environ.get("MARKET_USER", "buyer"),
+                    help="market account (default: buyer, the account for a self-custody buyer)")
     ap.add_argument("--agent", help="seller agent id")
     ap.add_argument("--input", default="{}", help="agent input (JSON)")
     ap.add_argument("--payer", help="address of the paying wallet")
@@ -256,22 +257,29 @@ def run(a: argparse.Namespace, out: dict) -> int:
             out["outcome"] = "refused"
             sys.exit(f"{BAD} Seller agent not found: {a.agent}")
         info = agent.json()
+        # a fixed price, or None for a seller that prices by size (a price list): then the seller rules that
+        # depend on the price are judged on the price the order really asks, once it is known
         credit, listed = info.get("credit"), (info.get("pricing") or {}).get("price")
+        listed = str(listed) if listed not in (None, "") else None
         print(f"Seller check: {info.get('name')} · tier {(credit or {}).get('tier', 'market-run')} · "
-              f"reviews {(credit or {}).get('counted', '-')}, average {(credit or {}).get('average', '-')}")
-        why = seller_ok(rules, credit, listed) if listed else None
-        if not why and rules.review_rpc and credit and not credit.get("exempt"):
+              f"reviews {(credit or {}).get('counted', '-')}, average {(credit or {}).get('average', '-')} · "
+              f"price {listed or info.get('price_summary') or '?'}")
+        chain: tuple | None = None  # (record, claimed) when the review contract was asked
+        if rules.review_rpc and credit and not credit.get("exempt"):
             # the market's word is not taken for it: the review contract is asked about the seller's address
             seller = (info.get("provider") or {}).get("payout_address") or ""
             claimed = sum(1 for x in info.get("reviews") or [] if (x.get("onchain") or {}).get("status") == "recorded")
             record = asyncio.run(ChainView(rules.review_rpc).review_record(rules.review_resolver, seller)) if seller else None
             print("On-chain review record: " + (f"reviews {record[0]}, average {record[1]}" if record else "could not be read")
                   + f" (the market reports {claimed} recorded on chain, address {seller or 'none'})")
-            why = seller_chain_reason(rules, record, claimed, listed or "0")
+            chain = (record, claimed)
+        why = seller_ok(rules, credit, listed) if listed else None
+        if not why and chain is not None and listed:
+            why = seller_chain_reason(rules, chain[0], chain[1], listed)
         if why:
             print(f"{BAD} Not buying: {why}")
             return stop(out, 1, "refused", why)
-        r = c.post(f"/api/v1/agents/{a.agent}/hsp-order", json={"input": payload, "payer": a.payer})
+        r = c.post(f"/api/v1/agents/{a.agent}/hsp-order", json={"input": payload, "payer": a.payer, "client": "cli"})
         body = r.json()
         if r.status_code != 402:
             show(f"{BAD} Could not create the order (HTTP {r.status_code})", body)
@@ -279,6 +287,8 @@ def run(a: argparse.Namespace, out: dict) -> int:
         out.update(invocation_id=body["invocation_id"], flow_id=body["flow_id"], amount_usd=body["amount_usd"],
                    chain_id=body.get("chain_id"))
         why = seller_ok(rules, credit, body["amount_usd"])  # the price the market really asks, fee included
+        if not why and chain is not None:
+            why = seller_chain_reason(rules, chain[0], chain[1], body["amount_usd"])
         if not why and (body["merchant_name"] not in rules.merchants or str(body["pay_to"]).lower() not in rules.payees):
             why = f"The order's team name or recipient address is not in the policy: '{body['merchant_name']}' → {body['pay_to']}"
         if why:
@@ -310,7 +320,7 @@ def run(a: argparse.Namespace, out: dict) -> int:
             payload = json.loads(a.input)
         except ValueError:
             sys.exit(f"{BAD} --input is not JSON")
-        r = c.post(f"/api/v1/agents/{a.agent}/hsp-order", json={"input": payload, "payer": a.payer})
+        r = c.post(f"/api/v1/agents/{a.agent}/hsp-order", json={"input": payload, "payer": a.payer, "client": "cli"})
         body = r.json()
         if r.status_code != 402:
             show(f"{BAD} Could not create the order (HTTP {r.status_code})", body)

@@ -54,6 +54,7 @@ def test_the_market_opens_the_order_and_serves_only_after_hsp_has_the_payment(st
     assert r.status_code == 402 and flow["rail"] == "hsp-mcp" and flow["merchant_name"] == TEAM
     assert flow["pay_to"] == stack["rail"].pay_to and flow["payer"] == STATE["payer"]
     assert flow["amount_usd"] == "1.10" and flow["chain_id"] == 11155111 and flow["flow_id"] in flow["pay_with"]
+    assert f"--payer {STATE['payer']}" in flow["pay_with"]  # the printed command pays from the wallet the order names
     before = calls()
     early = redeem(buyer, flow["invocation_id"])
     assert early.status_code == 402 and early.json()["error"] == "payment_not_confirmed" and calls() == before
@@ -83,6 +84,22 @@ def test_invoke_takes_the_payer_from_the_header_and_redeems_with_the_payment_id(
     assert res.status_code == 200 and res.json()["result"] == {"echo": 42}
     inv = STATE["market"].invocation(flow["invocation_id"])
     assert inv["client"] == "api" and inv["user_id"]  # the channel is kept, not overwritten with the rail's name
+
+
+def test_an_order_says_which_channel_it_came_from_for_history_only(stack):
+    buyer = STATE["buyer"]
+    web = buyer.post(f"/api/v1/agents/{STATE['echo']}/hsp-order",
+                     json={"input": {"x": 7}, "payer": STATE["payer"], "client": "web"}).json()
+    other = buyer.post(f"/api/v1/agents/{STATE['echo']}/hsp-order",
+                       json={"input": {"x": 8}, "payer": STATE["payer"], "client": "<script>"}).json()
+    plain = order(buyer, STATE["payer"], x=9).json()
+    clients = {r["id"]: r["client"] for r in STATE["market"].db.query(
+        "SELECT id, client FROM invocations WHERE id IN (?, ?, ?)",
+        (web["invocation_id"], other["invocation_id"], plain["invocation_id"]))}
+    assert clients == {web["invocation_id"]: "web", other["invocation_id"]: "api", plain["invocation_id"]: "api"}
+    # unpaid: closed here so they do not count against the account's open-order cap in the tests that follow
+    STATE["market"].db.execute("UPDATE invocations SET status = 'expired' WHERE id IN (?, ?, ?)",
+                               (web["invocation_id"], other["invocation_id"], plain["invocation_id"]))
 
 
 def test_a_payment_that_is_not_exactly_this_order_does_not_run_the_agent(stack):

@@ -119,7 +119,9 @@ def paid_review(score: int = 5, reason: str = "It returned the input as it was",
     if review["onchain"] is not None and external:
         outside(review)
     if signed and external and review["onchain"] is not None and review["status"] == "recorded":
-        assert review["onchain"]["status"] == "unsigned"
+        # paid from the demo account's wallet, whose key the market holds: a market-only record until outside()
+        # made it a payment from a wallet of the buyer's own
+        assert review["onchain"]["status"] == "market_only"
         sign(review["id"])
     return review
 
@@ -174,7 +176,10 @@ def test_a_payment_the_chain_has_not_seen_is_not_written(stack):
     first = STATE["first"]["id"]
     rep = STATE["rep"] = stack["app"].state.reputation
     demo = STATE["demo"]
-    assert onchain(first, retry=False)["status"] == "unsigned" and fake.attested == []  # nothing goes without the buyer
+    # paid from a wallet the market keeps the key of: a market-only record, never vouched for (not "unsigned" forever)
+    assert onchain(first, retry=False)["status"] == "market_only" and fake.attested == []
+    assert demo.get("/api/v1/me/reviews").json()[0]["onchain"]["status"] == "market_only"
+    assert demo.get(f"/api/v1/agents/{STATE['echo']}/reviews").json()["reviews"][0]["onchain"]["status"] == "market_only"
     kept = demo.post(f"/api/v1/me/reviews/{first}/ticket")  # paid from the wallet the market keeps the key of
     assert kept.status_code == 409 and kept.json()["error"] == "custody_wallet" and fake.tickets == []
     held = demo.get("/api/v1/auth/me").json()["user"]["wallet_address"]
@@ -409,6 +414,30 @@ def test_a_withdrawn_review_is_revoked_whatever_the_row_says(stack):
     assert admin.post(f"/api/v1/admin/reviews/{lost['id']}/drop").status_code == 200
     assert settle(lost["id"], {"revoked"})["status"] == "revoked" and fake.revoked.count(lost["invocation_id"]) == 1
     fake.lose = False
+
+
+def test_the_operator_lists_review_records_by_their_on_chain_state(stack):
+    admin = STATE["admin"]
+    mine = paid_review(score=4, external=False)  # paid from the demo account's custodial wallet: market record only
+    assert mine["onchain"]["status"] == "market_only"
+    assert STATE["demo"].post(f"/api/v1/me/reviews/{mine['id']}/ticket").json()["error"] == "custody_wallet"
+    listed = admin.get("/api/v1/admin/reviews/onchain")
+    assert listed.status_code == 200
+    default = listed.json()
+    states = {r["onchain"]["status"] for r in default}
+    # what needs a look: not the settled ones, but the dropped reviews in revoke states and the unsigned one
+    assert not states & {"recorded", "market_only"} and {"revoked", "revoke_stuck", "unsigned"} <= states
+    first = next(r for r in default if r["id"] == STATE["first"]["id"])
+    assert first["status"] == "dropped" and first["agent_name"] == "Attest Echo" and "attempts" in first["onchain"]
+    assert first["payer"] and first["amount"] and first["invocation_id"] == STATE["first"]["invocation_id"]
+    only = admin.get("/api/v1/admin/reviews/onchain", params={"status": "market_only"}).json()
+    assert mine["id"] in {r["id"] for r in only} and {r["onchain"]["status"] for r in only} == {"market_only"}
+    two = admin.get("/api/v1/admin/reviews/onchain", params={"status": "revoked,revoke_stuck"}).json()
+    assert two and {r["onchain"]["status"] for r in two} <= {"revoked", "revoke_stuck"}
+    every = admin.get("/api/v1/admin/reviews/onchain", params={"status": "all", "limit": 500}).json()
+    assert "recorded" in {r["onchain"]["status"] for r in every} and len(every) > len(default)
+    assert all(r["source"] != "seed" for r in every)
+    assert STATE["demo"].get("/api/v1/admin/reviews/onchain").status_code == 403  # the operator's view only
 
 
 def test_two_providers_cannot_share_a_payout_address(stack):

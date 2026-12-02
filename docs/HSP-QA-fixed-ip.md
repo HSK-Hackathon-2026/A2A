@@ -1,11 +1,15 @@
 # HSP QA fixed-IP proxy (Oracle Always Free VM + SSH SOCKS5)
 
-HSP QA (`merchant-qa.hashkeymerchant.com`) accepts only source IPs on its Cloudflare allow list. So we attach a reserved public IP to one free VM, and from each person's Mac an SSH SOCKS5 tunnel sends **only HSP calls** out through that IP. Everyday browsing and other apps keep their normal connection.
+HSP QA (the Agentic Payment MCP server `https://mcp-qa.hashkeymerchant.com/` that every payment of this repository goes through) accepts only source IPs on its Cloudflare allow list. So we attach a reserved public IP to one free VM, and from each person's Mac an SSH SOCKS5 tunnel sends **only HSP calls** out through that IP. Everyday browsing and other apps keep their normal connection.
 
 ```
 Mac (HSP client) ─ socks5h://127.0.0.1:1080 ─ SSH ─▶ hsp-qa-vm (168.110.28.95) ─▶ HSP QA
 Mac (every other app) ─────────────────────────────▶ normal connection
 ```
+
+Status on 2026-12-02: HSP QA answered through this tunnel, its eight MCP tool definitions matched the recorded ones,
+and a real test order was created and quoted (`scripts/hsp-check.py`, `--create-order`). The tunnel is needed every
+time the service or a script talks to HSP.
 
 ## Setup (created 2026-11-30)
 
@@ -54,8 +58,8 @@ curl --noproxy "" --proxy socks5h://127.0.0.1:1080 'https://api.ipify.org?format
 ```
 
 Proxy address for clients that call HSP: **`socks5h://127.0.0.1:1080`**
-- This repository's gateway (live bridge): `HSP_PROXY_URL=socks5h://127.0.0.1:1080` in `.env`. Only HSP calls go through the proxy (needs `httpx[socks]`, which `scripts/setup.sh` installs).
-- Access check: `.venv/bin/python scripts/hsp-live-check.py --proxy socks5h://127.0.0.1:1080`
+- This repository (AgentPort · Delego and the scripts): `HSP_PROXY_URL=socks5h://127.0.0.1:1080` is the default of `scripts/_env.sh` and of `.env.example`. Only HSP calls go through the proxy; the payment-chain and review-chain nodes are reached directly (needs `httpx[socks]`, which `scripts/setup.sh` installs). Without the tunnel the service still starts, and paid calls answer `hsp_unreachable`.
+- Access check: `.venv/bin/python scripts/hsp-check.py --proxy socks5h://127.0.0.1:1080` (the `egress IP` line shows the address HSP sees; `initialize` and `tools/list` show that HSP answered)
 - curl: `--proxy socks5h://127.0.0.1:1080`. The `h` makes the VM resolve DNS too.
 
 The tunnel can drop when the Mac sleeps or the network changes. When it drops, ssh exits on its own within about 90 seconds; just run the start command again. Collaborators use the auto-reconnect setup in ④ instead, which restarts the tunnel by itself.
@@ -120,7 +124,7 @@ curl --noproxy "" --proxy socks5h://127.0.0.1:1080 'https://api.ipify.org?format
 Proxy address: socks5h://127.0.0.1:1080
 - curl: add --proxy socks5h://127.0.0.1:1080
 - Python: install httpx[socks] or requests[socks] and set the address above as the proxy
-- Our gateway: HSP_PROXY_URL=socks5h://127.0.0.1:1080 in .env
+- Our repository: HSP_PROXY_URL=socks5h://127.0.0.1:1080 (already the default of scripts/_env.sh)
 Only requests that set the proxy go out through the fixed IP. Your browser and other apps keep their normal connection.
 
 4) Check that it's on → "Master running" means it's on
@@ -212,7 +216,7 @@ ssh -i ~/.ssh/hsp-qa-vm_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.s
   - The reserved IP is kept apart from the VM, so the address registered with HSP does not change.
 - Showing the fixed IP and being allowed by HSP are two different things.
   - Until the IP is allowed, HSP QA returns a Cloudflare 403 even through the proxy.
-  - Check whether it is allowed with the "HSP app layer reached" line from `hsp-live-check.py --proxy …`.
+  - Check whether it is allowed with the `initialize` line from `scripts/hsp-check.py --proxy …`: PASS means HSP answered through the proxy.
 
 ## Teardown (when QA ends)
 
@@ -226,4 +230,4 @@ ssh -i ~/.ssh/hsp-qa-vm_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.s
    - Block Storage → Boot volumes
    - Reserved public IPs
    - VCN
-7. On the Mac, delete `~/.ssh/hsp-qa-vm_ed25519`, `~/.ssh/hsp-qa-vm_ed25519.pub` and `~/.ssh/hsp-qa-vm_known_hosts`, and remove `HSP_PROXY_URL` from `.env`. Collaborators also delete their keys and the server's host entry (`rm ~/.ssh/hsp-qa-collab_ed25519 ~/.ssh/hsp-qa-collab_ed25519.pub && ssh-keygen -R 168.110.28.95`).
+7. On the Mac, delete `~/.ssh/hsp-qa-vm_ed25519`, `~/.ssh/hsp-qa-vm_ed25519.pub` and `~/.ssh/hsp-qa-vm_known_hosts`, and set `HSP_PROXY_URL=` (empty) in `.env` (the dev scripts otherwise default to the tunnel). Collaborators also delete their keys and the server's host entry (`rm ~/.ssh/hsp-qa-collab_ed25519 ~/.ssh/hsp-qa-collab_ed25519.pub && ssh-keygen -R 168.110.28.95`).

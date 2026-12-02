@@ -188,6 +188,8 @@ export const VIOLATION_LABEL: Labels = {
   TYPED_DATA_VALUE: "Signed amount differs",
   PAYLOAD_MATCH: "Payload differs from the quote",
   FINAL_MATCH: "Final payload differs",
+  PRESIGN_REVIEW: "A check needed a person, so nothing was signed",
+  FINAL_UNVERIFIED: "Final payload not verified, so nothing was submitted",
   ATTRIBUTION: "Not attributed to the team",
   SKILL_RULE: "Agent scope rule",
   SKILL_LIMIT: "Per-agent limit exceeded",
@@ -287,6 +289,8 @@ export const PRESIGN_CODES = new Set([
   "TYPED_DATA_VALUE",
   "PAYLOAD_MATCH",
   "FINAL_MATCH",
+  "PRESIGN_REVIEW",
+  "FINAL_UNVERIFIED",
   "ATTRIBUTION",
   // order checks and the payment-chain questions asked before signing
   "MERCHANT_SIGNATURE",

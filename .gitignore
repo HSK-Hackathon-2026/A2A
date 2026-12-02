@@ -22,3 +22,6 @@ logs/
 
 # data folders set aside by a migration (kept locally, never committed)
 **/data.*/
+
+# data of the removed gateway sandbox, set aside locally
+.backup-*/
