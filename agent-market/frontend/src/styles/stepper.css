@@ -290,6 +290,189 @@
   display: inline;
 }
 
+/* ---------------------------------------------------------------- the step being worked on, alone (delegation cards) */
+/* One step at a time: its number, its name, what is being done, and a row of ticks for how far along the delegation
+   is. The body is replaced (and fades in) each time the delegation moves to the next step. */
+.now-step {
+  --tone: var(--accent);
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--tone);
+  background: var(--surface-2);
+  transition: border-color 0.25s;
+}
+
+.now-step.is-done {
+  --tone: var(--success);
+}
+
+.now-step.is-blocked,
+.now-step.is-failed {
+  --tone: var(--danger);
+}
+
+.now-step.is-approval,
+.now-step.is-unconfirmed {
+  --tone: var(--warning);
+}
+
+.now-step.is-skipped,
+.now-step.is-pending {
+  --tone: var(--border-strong);
+}
+
+.now-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.now-node {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 11.5px;
+  font-weight: 800;
+  border: 2px solid var(--tone);
+  background: var(--surface);
+  color: var(--tone);
+  transition: background 0.25s, border-color 0.25s, color 0.25s;
+}
+
+.now-step.is-done .now-node,
+.now-step.is-blocked .now-node,
+.now-step.is-failed .now-node,
+.now-step.is-approval .now-node {
+  background: var(--tone);
+  color: #fff;
+}
+
+.now-step.is-active .now-node {
+  animation: node-pulse 1.4s ease-out infinite;
+}
+
+.now-count {
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.now-phase {
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-3);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 750;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.now-ticks {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.now-tick {
+  width: 16px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--border);
+  transition: background 0.25s, height 0.25s;
+}
+
+.now-tick.is-done {
+  background: var(--success);
+}
+
+.now-tick.is-active {
+  background: var(--accent);
+}
+
+.now-tick.is-blocked,
+.now-tick.is-failed {
+  background: var(--danger);
+}
+
+.now-tick.is-approval,
+.now-tick.is-unconfirmed {
+  background: var(--warning);
+}
+
+.now-tick.is-skipped {
+  background: repeating-linear-gradient(90deg, var(--border-strong) 0 3px, transparent 3px 5px);
+}
+
+.now-tick.is-now {
+  height: 8px;
+}
+
+.now-body {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  animation: now-in 0.3s ease-out both;
+}
+
+.now-title {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  font-size: 14px;
+  font-weight: 750;
+  color: var(--text);
+}
+
+.now-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.now-extra {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+@keyframes now-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .now-body {
+    animation: none;
+  }
+
+  .now-step.is-active .now-node {
+    animation: none;
+  }
+}
+
 /* ---------------------------------------------------------------- step list */
 .step-list {
   list-style: none;

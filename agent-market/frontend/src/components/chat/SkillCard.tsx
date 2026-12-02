@@ -1,5 +1,5 @@
 // "Delegation card": one task Delego delegated to an AgentPort agent over A2A (or a paid MCP tools/call in older
-// conversations) — the seller's tier, the whole pipeline of the delegation on one rail (the model's pick → seller
+// conversations) — the seller's tier, the whole pipeline of the delegation, one step at a time (the model's pick → seller
 // inspection → HSP order → pre-signature checks · spend policy → wallet signature → HSP submit → redeem → verify ·
 // review), human approval, refusal reasons (with the full guard decision one click away), the result, the HSP
 // receipt with its explorer link, and the review Delego wrote for the purchase.
@@ -16,7 +16,7 @@ import type { MpDecision, MpReceipt, MpViolation, PaymentEvent, PolicyCheck, Rec
 import { RefundView } from "../CallOutcome";
 import { AddressHash, Hash, OrderId, TxHash } from "../Hash";
 import { Money } from "../Money";
-import { PaymentStepper, type PipelineInfo } from "../PaymentStepper";
+import { PaymentStepper, type PipelineInfo, type StepProgress } from "../PaymentStepper";
 import { ViolationList } from "../PolicyChecks";
 import { ResultView } from "../ResultView";
 import { OnchainState, ReviewForm, ReviewSourceBadge, Stars } from "../Reviews";
@@ -28,6 +28,9 @@ import { Badge, Button, cx, KV } from "../ui";
 import { REVIEW_STATUS, argsPreview, creditFacts, creditView, mpStatusInfo, skillStatus, type CreditView, type SkillItem } from "./thread";
 
 export type DecideHandler = (approvalId: string, approve: boolean) => Promise<void>;
+
+/** Where, among the eight steps of a delegation (A2A_PIPELINE_STEPS), the ones are whose output this card shows. */
+const AT = { checks: 3, result: 6, review: 7 } as const;
 export type ShowDecisionHandler = (decisionId: string) => void;
 
 const ICONS: Record<string, string> = {
@@ -330,37 +333,6 @@ function ChecksLine({ guard }: { guard: PaymentEvent | undefined }) {
   );
 }
 
-/** The first two stages of the pipeline in one line above the rail: what picked this agent and out of how many,
- *  and how its seller stands (inspected, run by AgentPort, or refused by the owner's seller rules). */
-function PickLine({ info }: { info: PipelineInfo }) {
-  const { by, listed, seller } = info.pick;
-  if (!by && !listed) return null;
-  const state = info.inspect.state;
-  const tone = state === "blocked" ? "danger" : state === "done" ? "success" : undefined;
-  const label =
-    state === "blocked"
-      ? "Refused by your seller rules"
-      : state === "done"
-        ? seller === "run by AgentPort"
-          ? "Seller inspected · run by AgentPort"
-          : "Seller inspected"
-        : seller === "run by AgentPort"
-          ? "Run by AgentPort"
-          : "Seller not inspected";
-  return (
-    <p className="call-checks" aria-label="How this agent was chosen">
-      <span className="muted small">Chosen by</span>
-      <Badge tone="accent" title="The model reads each Agent Card's price, seller tier, review count and average, and takes the cheaper one when two are good enough">
-        {by ?? "Delego"}
-        {listed ? " · out of " + listed + " agents" : ""}
-      </Badge>
-      <Badge tone={tone} title={info.inspect.note}>
-        {label}
-      </Badge>
-    </p>
-  );
-}
-
 /** HSP has not confirmed the payment yet: it may have moved, so Delego never pays again. The buyer can ask the
  *  market to check with HSP and collect the result (POST /api/v1/invocations/{id}/redeem — never pays). */
 function UnconfirmedPanel({ item, invocationId }: { item: SkillItem; invocationId: string | null }) {
@@ -449,13 +421,24 @@ type ReviewShown = {
 };
 
 /** The review of this purchase: written by Delego (source "agent"), or by the person from this card. */
-function ReviewBox({ item, status, invocationId }: { item: SkillItem; status: string; invocationId: string | null }) {
+function ReviewBox({
+  item,
+  status,
+  invocationId,
+  awaited = false,
+}: {
+  item: SkillItem;
+  status: string;
+  invocationId: string | null;
+  /** the run is still going on: Delego may yet review this purchase itself */
+  awaited?: boolean;
+}) {
   const [mine, setMine] = useState<ReviewShown | null>(null);
   const [open, setOpen] = useState(false);
   const review: ReviewShown | null = mine ?? (item.review as ReviewShown | null) ?? (item.result?.review as ReviewShown | null) ?? null;
 
   if (!review) {
-    if (status !== "succeeded" || !invocationId) return null;
+    if (status !== "succeeded" || !invocationId || awaited) return null;
     return (
       <div className="call-review call-review-empty">
         {open ? (
@@ -634,15 +617,38 @@ export function SkillCard({
           : "Unpaid delegation";
   const taskId = item.result?.a2a?.taskId ?? null;
   const pipeline = viaA2a ? pipelineOf(item, name, status, running, live, credit) : undefined;
+  // A delegation met while its run is going on is followed one step at a time (the step panel), and what a step
+  // produced appears once the panel has reached that step: the checks, a refusal or an approval request, the
+  // result with its receipt, the review. A saved delegation shows everything at once.
+  const [followed] = useState(live);
+  const [progress, setProgress] = useState<StepProgress | null>(null);
+  const gated = followed && !!pipeline;
+  const reached = (step: number) => !gated || (progress !== null && progress.shown >= step);
+  const settled = !gated || (progress !== null && progress.shown >= progress.target);
+  const catchingUp = !running && !settled; // the outcome is known, the panel is still on its way to it
+  const headInfo = catchingUp ? mpStatusInfo("running") : info;
+  const stepper = (
+    <PaymentStepper
+      events={item.payments}
+      running={running}
+      finalStatus={status}
+      compact
+      variant={viaA2a ? "a2a" : "mcp"}
+      hideBoxes
+      pipeline={pipeline}
+      live={live}
+      onProgress={setProgress}
+    />
+  );
 
   return (
-    <article className={cx("call-card", "skill-card", `call-${running ? "running" : status}`, focused && "is-focused")} aria-label={`${name} ${viaA2a ? "A2A delegation" : "paid agent call"}`}>
+    <article className={cx("call-card", "skill-card", `call-${running || catchingUp ? "running" : status}`, focused && "is-focused")} aria-label={`${name} ${viaA2a ? "A2A delegation" : "paid agent call"}`}>
       <header className="call-card-head">
         <span className="call-icon" aria-hidden="true">
           {icon}
         </span>
         <div className="call-title">
-          <span className="call-kicker">{kicker}</span>
+          <span className="call-kicker">{catchingUp ? `Delegating to the agent · ${channel}` : kicker}</span>
           <span className="call-name">
             {agentId ? <Link to={`/agents/${encodeURIComponent(agentId)}`}>{name}</Link> : <span>{name}</span>}
             {credit?.tier && <TierBadge tier={credit.tier} seeded={credit.seeded} className="call-tier" />}
@@ -656,8 +662,8 @@ export function SkillCard({
         </div>
         <div className="call-head-right">
           {amount && <Money value={amount} strong />}
-          <Badge tone={info.tone} dot>
-            {info.label}
+          <Badge tone={headInfo.tone} dot>
+            {headInfo.label}
           </Badge>
         </div>
       </header>
@@ -681,12 +687,12 @@ export function SkillCard({
         </ul>
       )}
 
-      {pipeline && <PickLine info={pipeline} />}
-      <PaymentStepper events={item.payments} running={running} finalStatus={status} compact variant={viaA2a ? "a2a" : "mcp"} hideBoxes pipeline={pipeline} />
-      <ChecksLine guard={guard} />
+      {/* a paid MCP call of an older conversation keeps its five-step rail here, above what the steps produced */}
+      {!pipeline && stepper}
+      {reached(AT.checks) && <ChecksLine guard={guard} />}
 
-      {awaitingApproval && <ApprovalPanel item={item} guard={guard} onDecide={onDecide} />}
-      {!running && blockedStatus && (
+      {awaitingApproval && settled && <ApprovalPanel item={item} guard={guard} onDecide={onDecide} />}
+      {!running && settled && blockedStatus && (
         <BlockedPanel
           status={status}
           decision={decision}
@@ -697,17 +703,23 @@ export function SkillCard({
           onShowDecision={onShowDecision}
         />
       )}
-      {unconfirmed && <UnconfirmedPanel item={item} invocationId={invocationId} />}
+      {unconfirmed && settled && <UnconfirmedPanel item={item} invocationId={invocationId} />}
 
-      {result !== undefined && result !== null && (
+      {reached(AT.result) && result !== undefined && result !== null && (
         <div className="call-result">
           <ResultView result={result} compact />
         </div>
       )}
-      {errorText && <p className="call-error">{errorText}</p>}
-      {refund && <RefundView refund={refund} />}
-      {receipt?.amountUsd && <ReceiptBox receipt={receipt} txUrl={txUrl} />}
-      {!running && <ReviewBox item={item} status={status} invocationId={invocationId} />}
+      {settled && errorText && <p className="call-error">{errorText}</p>}
+      {settled && refund && <RefundView refund={refund} />}
+      {reached(AT.result) && receipt?.amountUsd && <ReceiptBox receipt={receipt} txUrl={txUrl} />}
+      {!running && reached(AT.review) && <ReviewBox item={item} status={status} invocationId={invocationId} awaited={live} />}
+
+      {/* The step panel of a delegation comes last, under whatever its steps have produced so far: each new piece
+          (the checks, an approval request or a refusal, the result, the receipt, the review) appears above it and
+          moves it down, so the step being worked on stays next to the newest thing on the card, and in view while
+          the conversation follows its end. */}
+      {pipeline && stepper}
 
       {(r || legacy || onInspect || (decisionId && onShowDecision)) && (
         <footer className="call-card-foot">

@@ -6,14 +6,14 @@
 // (A2A_PIPELINE_STEPS): the model picks the agent → the seller is inspected → the five payment steps → the result is
 // verified and reviewed. What happens around the payment comes from the chat events (PipelineInfo), not from
 // payment events.
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../api";
 import { networkName } from "../lib/chain";
 import { formatClock, formatDateTime } from "../lib/format";
 import { useToast } from "../lib/toast";
 import type { PaymentEvent, PolicyCheck, StepKey } from "../types";
-import { BLOCK_KIND_TITLE, blockKindOf } from "./guard/decision";
+import { BLOCK_KIND_TITLE, blockKindOf, splitChecks } from "./guard/decision";
 import { guardLink } from "./guard/links";
 import { AddressHash, Hash, OrderId, TxHash } from "./Hash";
 import { Money } from "./Money";
@@ -275,6 +275,196 @@ export function PaymentRail({ views, size = "md", phases }: { views: StepView[];
         ))}
       </div>
       {rail}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- the step being worked on, one at a time
+/** How long a finished step stays on screen before the next one is shown, when a delegation is followed live;
+ *  shorter while the panel is two or more steps behind what has already happened. */
+const STEP_DWELL_MS = 1100;
+const STEP_CATCH_UP_MS = 700;
+
+/** Where the step panel of a followed delegation is: the step it shows, and the step the delegation is really at. */
+export interface StepProgress {
+  shown: number;
+  target: number;
+}
+
+/** The step a delegation is at: the one in progress or waiting, else the one that stopped it, else the last one
+ *  that ran. */
+function currentIndex(views: StepView[]): number {
+  const going = views.findIndex((v) => v.state === "active" || v.state === "approval" || v.state === "unconfirmed");
+  if (going >= 0) return going;
+  const halt = views.findIndex((v) => v.state === "blocked" || v.state === "failed");
+  if (halt >= 0) return halt;
+  const next = views.findIndex((v) => v.state === "pending");
+  if (next >= 0) return next;
+  for (let i = views.length - 1; i >= 0; i--) if (views[i].state !== "skipped") return i;
+  return 0;
+}
+
+function short(v: string | null | undefined, head = 8, tail = 6): string {
+  if (!v) return "";
+  return v.length > head + tail + 1 ? v.slice(0, head) + "…" + v.slice(-tail) : v;
+}
+
+/** What is being done at one step, in a sentence with the values of this delegation (the order, the checks, the
+ *  wallet, the transaction), and one more line of detail where there is one. */
+function describeStep(view: StepView, info: PipelineInfo): { text: string; extra?: string | null } {
+  const e = view.last;
+  const s = view.state;
+  const agent = info.pick.agent;
+  switch (view.key) {
+    case "pick": {
+      const { by, listed, price, seller } = info.pick;
+      return {
+        text:
+          (by ?? "Delego") +
+          (listed ? " read the " + listed + " Agent Cards in the AgentPort A2A registry (price, seller tier, review count and average)" : " read the Agent Cards in the AgentPort A2A registry") +
+          " and picked " +
+          agent +
+          " for this task",
+        extra: [price, seller].filter(Boolean).join(" · ") || null,
+      };
+    }
+    case "inspect":
+      if (s === "pending" || s === "active") return { text: "Reading the record of " + agent + " with seller_info: its seller, description, input schema, price and reviews…" };
+      return { text: info.inspect.note };
+    case "mandate": {
+      if (info.noOrder && s === "blocked") return { text: info.noOrder };
+      if (!e) return { text: "A2A message/send to " + agent + " → waiting for the task to answer payment-required with an HSP order…" };
+      const where = [e.merchant ? "to " + e.merchant : null, e.network ? "on " + networkName(e.network) : null].filter(Boolean).join(" ");
+      return {
+        text: "The task answered input-required · payment-required: an HSP order for $" + (e.amount ?? "?") + (e.token ? " " + e.token : "") + (where ? " " + where : ""),
+        extra: [e.flow_id ? "order " + short(e.flow_id, 10, 4) : null, e.pay_to ? "pay to " + short(e.pay_to, 6, 4) : null].filter(Boolean).join(" · ") || null,
+      };
+    }
+    case "guard": {
+      if (s === "active" || s === "pending")
+        return { text: "The Spend Guard reads the order at HSP and runs the pre-signature checks (order, quote, typed data, token, nonce) and your spend policy. The wallet signs only if all of it passes…" };
+      if (s === "approval") return { text: "Over your approval threshold: the payment waits for a person, and the wallet has not signed", extra: e?.detail ?? null };
+      if (s === "blocked") return { text: (e?.title ?? "Blocked before signing") + ": the wallet key did not sign", extra: e?.detail ?? null };
+      if (s === "failed") return { text: (e?.detail ?? e?.title ?? "The payment could not be started") + ": nothing was signed" };
+      const { presign, policy } = splitChecks(e?.checks);
+      const passed = (list: PolicyCheck[]) => list.filter((c) => c.ok).length + " of " + list.length;
+      return {
+        text:
+          presign.length || policy.length
+            ? "Passed: " + [presign.length ? passed(presign) + " pre-signature checks" : null, policy.length ? passed(policy) + " spend-policy rules" : null].filter(Boolean).join(" and ") + ". The wallet may sign"
+            : (e?.detail ?? "Pre-signature checks and spend policy passed. The wallet may sign"),
+        extra: e?.detail ?? null,
+      };
+    }
+    case "sign":
+      if (s === "skipped") return { text: "Not signed: the wallet key was not used" };
+      if (s === "active" || s === "pending") return { text: "The wallet signs an EIP-3009 authorization for exactly this order: this amount, this recipient, one nonce, a deadline…" };
+      return {
+        text: "Signed by the wallet" + (e?.payer ? " " + short(e.payer, 6, 4) : "") + ": an EIP-3009 authorization for exactly this order",
+        extra: [e?.mandate_hash ? "digest " + short(e.mandate_hash, 10, 6) : null, e?.valid_until ? "valid until " + formatDateTime(e.valid_until) : null].filter(Boolean).join(" · ") || null,
+      };
+    case "hsp":
+      if (s === "active" || s === "pending") return { text: "HSP submits the signed payment and it is waited for on the payment chain…" };
+      if (s === "failed") return { text: e?.detail ?? "The HSP payment failed" };
+      if (s === "unconfirmed") return { text: (e?.detail ?? "HSP has not confirmed the payment yet") + ": the money may have moved, so it is not paid again" };
+      return {
+        text: "HSP settled the payment on chain" + (e?.hsp_status ? " (" + e.hsp_status + ")" : ""),
+        extra: e?.tx_hash ? "transaction " + short(e.tx_hash, 10, 6) : null,
+      };
+    case "result":
+      if (s === "active" || s === "pending")
+        return { text: "payment-submitted goes to the same A2A task → the market checks the payment with HSP field by field, then runs " + agent + " once…" };
+      if (s === "unconfirmed") return { text: (e?.detail ?? "The result is not collected yet") + ": it can be asked for again later and is never paid twice" };
+      if (s === "failed") return { text: (e?.title ?? "The agent failed after payment") + ": the payment is refunded" };
+      return { text: "The market confirmed the payment and " + agent + " completed the task: result and receipt received" };
+    default: {
+      const { note, check, score, reason } = info.review;
+      if (s === "pending") return { text: "Next: Delego checks the result against your request and leaves the payer's review" };
+      return {
+        text: note,
+        extra: [check ? "checked: " + check : null, reason ? "review" + (typeof score === "number" ? " " + score + "/5" : "") + ": " + reason : null].filter(Boolean).join(" · ") || null,
+      };
+    }
+  }
+}
+
+/** Which step to show: the one the delegation is at. Followed live, every step is shown on its way there (each
+ *  for a moment), so the panel reads as one line of work that keeps updating; a finished or saved delegation
+ *  shows where it ended. Steps that were skipped are passed over. */
+function useShownStep(views: StepView[], follow: boolean): StepProgress {
+  const target = currentIndex(views);
+  const latest = useRef(views);
+  useEffect(() => {
+    latest.current = views;
+  });
+  const [shown, setShown] = useState(() => (follow ? 0 : target));
+  useEffect(() => {
+    if (shown >= target) {
+      if (shown > target) setShown(target);
+      return;
+    }
+    const t = window.setTimeout(() => {
+      setShown((at) => {
+        let next = at + 1;
+        while (next < target && latest.current[next]?.state === "skipped") next += 1;
+        return Math.min(next, target);
+      });
+    }, target - shown >= 2 ? STEP_CATCH_UP_MS : STEP_DWELL_MS);
+    return () => window.clearTimeout(t);
+  }, [shown, target]);
+  return { shown: Math.min(shown, target), target };
+}
+
+/** The step being worked on, alone: its number, its name, what is being done with the values of this delegation,
+ *  and a row of ticks for how far along it is. It is replaced by the next step as the delegation moves on. */
+function NowStep({
+  views,
+  info,
+  follow,
+  onProgress,
+}: {
+  views: StepView[];
+  info: PipelineInfo;
+  follow: boolean;
+  onProgress?: (p: StepProgress) => void;
+}) {
+  const { shown: at, target } = useShownStep(views, follow);
+  const report = useRef(onProgress);
+  useEffect(() => {
+    report.current = onProgress;
+  });
+  // the card shows what a step produced (the checks, the result, the review) once the panel has reached that step
+  useEffect(() => {
+    report.current?.({ shown: at, target });
+  }, [at, target]);
+  const view = views[at];
+  const starts = A2A_PIPELINE_PHASES.map((_, i) => A2A_PIPELINE_PHASES.slice(0, i).reduce((n, ph) => n + ph.span, 0));
+  const phase = A2A_PIPELINE_PHASES.filter((_, i) => at >= starts[i]).pop();
+  const { text, extra } = describeStep(view, info);
+  return (
+    <div className={cx("now-step", `is-${view.state}`)} role="status" aria-live="polite" aria-label={`Step ${at + 1} of ${views.length}: ${view.label}`}>
+      <div className="now-head">
+        <span className="now-node" aria-hidden="true">
+          <NodeGlyph state={view.state} index={at} />
+        </span>
+        <span className="now-count">
+          Step {at + 1} of {views.length}
+        </span>
+        {phase && <span className="now-phase">{phase.label}</span>}
+        <span className="now-ticks" aria-hidden="true">
+          {views.map((v, i) => (
+            <span key={v.key} className={cx("now-tick", i < at ? `is-${v.state}` : i === at ? `is-${view.state} is-now` : "is-pending")} title={`${i + 1}. ${v.label}`} />
+          ))}
+        </span>
+      </div>
+      <div className="now-body" key={`${view.key}:${view.state}`}>
+        <p className="now-title">
+          {view.label}
+          <span className={cx("step-state", `is-${view.state}`)}>{STATE_TEXT[view.state]}</span>
+        </p>
+        <p className="now-text">{text}</p>
+        {extra && extra !== text && <p className="now-extra">{extra}</p>}
+      </div>
     </div>
   );
 }
@@ -594,6 +784,8 @@ export function PaymentStepper({
   variant = "http",
   hideBoxes = false,
   pipeline,
+  live = false,
+  onProgress,
 }: {
   events: PaymentEvent[];
   running: boolean;
@@ -606,8 +798,15 @@ export function PaymentStepper({
   hideBoxes?: boolean;
   /** An A2A delegation by Delego: show the whole pipeline (pick → inspect → the payment steps → verify · review). */
   pipeline?: PipelineInfo;
+  /** The run this delegation belongs to is going on now: the step panel walks through the steps as they happen. */
+  live?: boolean;
+  /** Told where the step panel is (the step it shows, the step the delegation is at), each time either changes. */
+  onProgress?: (p: StepProgress) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  // decided once, when the card appears: a delegation met while its run is going on is followed step by step, a
+  // saved one shows where it ended
+  const [follow] = useState(live);
   const steps = variant === "a2a" ? A2A_PAYMENT_STEPS : variant === "mcp" ? MCP_PAYMENT_STEPS : PAYMENT_STEPS;
   const info = variant === "a2a" ? pipeline : undefined;
   const views = info ? derivePipeline(events, running, finalStatus, info) : deriveSteps(events, running, finalStatus, steps);
@@ -618,7 +817,13 @@ export function PaymentStepper({
 
   return (
     <div className={cx("stepper", compact && "stepper-compact")}>
-      <PaymentRail views={views} size={compact ? "sm" : "md"} phases={info ? A2A_PIPELINE_PHASES : undefined} />
+      {info && compact ? (
+        // on a delegation card: the step being worked on, alone, replaced as the delegation moves on (the whole
+        // list is one click away)
+        <NowStep views={views} info={info} follow={follow} onProgress={onProgress} />
+      ) : (
+        <PaymentRail views={views} size={compact ? "sm" : "md"} phases={info ? A2A_PIPELINE_PHASES : undefined} />
+      )}
       {!showDetails && !hideBoxes && approvalEvent && <ApprovalBox event={approvalEvent} onDecide={running ? onDecide : undefined} />}
       {!showDetails && !hideBoxes && blockedEvent && <BlockedBox event={blockedEvent} />}
       {showDetails && (
