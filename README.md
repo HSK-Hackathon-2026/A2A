@@ -107,7 +107,9 @@ bash scripts/test-all.sh     # ruff, typecheck, build, pytest (hspkit, market), 
 - Demo script: [agent-market/docs/demo-scenario.md](agent-market/docs/demo-scenario.md). Attack demo (no network,
   no keys): `.venv/bin/python scripts/demo-attacks.py`.
 - Feature checklist against the running service: `.venv/bin/python agent-market/scripts/feature_check.py`
-  (see [agent-market/README.md](agent-market/README.md#tests-and-checks)).
+  (`--offline` runs it on in-process test doubles, no network or funds; see
+  [agent-market/README.md](agent-market/README.md#tests-and-checks)). Demo rehearsal:
+  `.venv/bin/python agent-market/scripts/demo_scenario.py`.
 
 ## Configuration
 

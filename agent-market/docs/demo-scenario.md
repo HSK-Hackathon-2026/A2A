@@ -223,7 +223,7 @@ The account `buyer` is meant for this wallet: an account pays with one wallet on
 | Seller rule (min tier BRONZE) on a NEW seller | `SELLER_TIER`, not signed | same |
 | NEW seller asking $2 | `over_credit_cap` (403), no HSP order | same |
 | Delego | refusal reported, order closed with `payment-rejected` | purchase completed and reviewed |
-| Attack demo | 18 of 18 answered, 0 signatures in blocked attacks | same |
+| Attack demo | 1 honest payment + 18 attacks, all answered; 0 signatures in blocked attacks | same |
 | OpenAI API without a token | 401 | same |
 | OpenAI API with token + `X-Payer` | 402 + `PAYMENT-REQUIRED` (real HSP order) | paid by the named wallet → 200 + `PAYMENT-RESPONSE` |
 | Self-custody buyer agent | stops before signing (no balance) | paid, reviewed; on-chain review with the attester key |
@@ -232,6 +232,8 @@ The account `buyer` is meant for this wallet: an account pays with one wallet on
 
 ## Automated rehearsal
 
-`agent-market/scripts/demo_scenario.py` and `agent-market/scripts/feature_check.py` replay these steps against the
-running service. They are being rewritten for the testnet setup (an `--offline` mode on in-process test doubles, and a
-live mode that reports funded-wallet steps as `SKIP` when the wallet has no Sepolia USDC); see their `--help`.
+`agent-market/scripts/demo_scenario.py` replays the story in order against the running service and prints the page
+to open at each step; where the wallet has no Sepolia USDC it stops at the payment chain's balance check and says so,
+then carries on. `agent-market/scripts/feature_check.py` is the full checklist (live by default; items that need funds
+or the attester key are `SKIP` with the reason). Both take `--offline` to run on in-process test doubles with every
+payment completed, and `--no-llm`.

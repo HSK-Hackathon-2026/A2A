@@ -100,7 +100,9 @@ def tool_seller(market: str, agent_id: str) -> dict[str, Any]:
     return {"id": a.get("id"), "name": a.get("name"), "description": (a.get("description") or "")[:1200],
             "price_usd": _price(a), "credit": a.get("credit"),
             "input_schema": a.get("input_schema"), "sample_input": a.get("sample_input"),
-            "recent_reviews": [{"score": x.get("score"), "text": (x.get("reason") or "")[:200]} for x in (a.get("reviews") or [])[:5]]}
+            # the tier counts every agent of the seller: this agent's reviews first, then the seller's other ones
+            "recent_reviews": [{"agent_id": x.get("agent_id"), "score": x.get("score"), "text": (x.get("reason") or "")[:200]}
+                               for x in ((a.get("reviews") or []) + (a.get("seller_reviews") or []))[:5]]}
 
 
 def _report(out: str) -> dict[str, Any] | None:

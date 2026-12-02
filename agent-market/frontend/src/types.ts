@@ -157,6 +157,8 @@ export interface AgentDetail extends AgentSummary {
   credit?: Credit | null;
   /** 10 most recent recorded reviews */
   reviews?: Review[];
+  /** recent reviews of the seller's other agents: the credit tier counts the whole seller */
+  seller_reviews?: Review[];
 }
 
 export interface Category {

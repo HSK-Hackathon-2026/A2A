@@ -2024,3 +2024,7 @@
 .auto-settle-note {
   margin-top: 6px;
 }
+
+/* --- agent page: reviews of the seller's other agents (the tier counts the whole seller) */
+.seller-reviews { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+.seller-reviews-title { margin: 0 0 2px; font-size: 14px; font-weight: 600; }

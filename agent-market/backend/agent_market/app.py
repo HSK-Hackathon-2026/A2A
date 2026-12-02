@@ -402,6 +402,9 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
             await asyncio.sleep(30)
             try:
                 sync_skills(mcp_server, backend)
+                if app.state.mcp_rail.reachable is not True:
+                    # the tunnel to HSP drops when the machine sleeps: look again, so the status shown is current
+                    await app.state.mcp_rail.probe()
                 done = await market.sweep_unredeemed()
                 if done:
                     log.info("refunded %d unredeemed payments", len(done))
@@ -624,6 +627,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
                         "duration_ms": i["duration_ms"], "client": i["client"]} for i in market.invocations(agent_id=agent_id, limit=10)]
         v["credit"] = reputation.credit_view(a["provider_id"])
         v["reviews"] = reputation.list(agent_id=agent_id, limit=10)
+        v["seller_reviews"] = reputation.of_seller(a["provider_id"], but_agent=agent_id)  # what the tier also counts
         return v
 
     @app.post("/api/v1/agents/{agent_id}/quote")

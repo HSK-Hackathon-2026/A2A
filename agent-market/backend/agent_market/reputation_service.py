@@ -266,6 +266,15 @@ class Reputation:
             args.append(agent_id)
         return [self.view(r) for r in self.db.query(sql + " ORDER BY created_at DESC LIMIT ?", [*args, limit])]
 
+    def of_seller(self, provider_id: str, *, but_agent: str | None = None, limit: int = 5) -> list[dict[str, Any]]:
+        """Recent recorded reviews of a seller's other agents. The credit tier counts the whole seller, so a buyer
+        looking at one agent with no reviews of its own still sees what the tier rests on."""
+        sql, args = "SELECT * FROM reviews WHERE status = 'recorded' AND provider_id = ?", [provider_id]
+        if but_agent:
+            sql += " AND agent_id != ?"
+            args.append(but_agent)
+        return [self.view(r) for r in self.db.query(sql + " ORDER BY created_at DESC LIMIT ?", [*args, limit])]
+
     def submit(self, user: dict[str, Any], invocation_id: str, *, order: dict[str, Any] | None,
                score: Any = None, reason: Any = None, agent_output: str | None = None,
                human: bool = True, paid_by: str | None = None) -> tuple[int, dict[str, Any]]:

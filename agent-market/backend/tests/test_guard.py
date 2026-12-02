@@ -895,6 +895,40 @@ def test_runs_that_died_are_finished_by_reconcile(world):
     run(go())
 
 
+def test_a_refusal_after_approval_names_only_its_own_reason(world):
+    """An approved payment that is then refused at signing (here: an empty wallet) must not also list the approval
+    threshold or itself as a duplicate: the person approved it and nothing was signed (found on HSP QA)."""
+    async def go():
+        cg, wid = world.cg, world.agent["id"]
+        await cg.set_policy(wid, {"require_approval_over_usd": "0.03"})
+        with pytest.raises(ApprovalPending) as e:
+            await world.pay("0.05")
+        world.node.set_balance(world.agent["address"], 0)
+        with pytest.raises(PaymentBlocked) as blocked:
+            await cg.approve(e.value.decision["approval_id"], "ok")
+        d = blocked.value.decision
+        assert codes(d) == {"CHAIN_CHECK"} and world.fake.signatures == []
+        by_code = {c["code"]: c for c in d["checks"]}
+        assert by_code["APPROVAL_THRESHOLD"]["ok"] and "approved by a person" in by_code["APPROVAL_THRESHOLD"]["detail"]
+    run(go())
+
+
+def test_a_clock_a_few_seconds_behind_hsp_does_not_refuse_the_payment(world):
+    """HSP issues one-hour signatures and the default policy allows 3600 s: with our clock two seconds behind HSP's
+    the signature looks 3602 s long. That is clock difference, not a longer signature (found on HSP QA)."""
+    async def go():
+        world.fake.tamper["valid_before_extra"] = 2
+        d = await world.pay("0.05")
+        assert d["execution_status"] == "executed" and "SIGNATURE_VALIDITY" not in codes(d)
+        world.fake.tamper["valid_before_extra"] = 0
+        policy = (await world.cg.get_wallet(world.agent["id"]))["policy"]
+        await world.cg.set_policy(world.agent["id"], {**policy, "max_signature_validity_sec": 600})
+        with pytest.raises(PaymentBlocked) as e:  # a wallet whose owner allows ten minutes still refuses an hour
+            await world.pay("0.05")
+        assert "SIGNATURE_VALIDITY" in codes(e.value.decision)
+    run(go())
+
+
 def test_a_check_that_needs_a_person_is_not_signed_over(world):
     """Checks of severity "approval" ask for a person. Nobody is asked at signing time, so the wallet does not sign
     (the buyer CLI's automatic mode answers the same way)."""

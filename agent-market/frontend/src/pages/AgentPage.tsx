@@ -790,7 +790,7 @@ function CreditPanel({ agent, credit }: { agent: AgentDetail; credit: Credit }) 
   );
 }
 
-function ReviewsCard({ agentId, reviews }: { agentId: string; reviews: Review[] }) {
+function ReviewsCard({ agentId, reviews, sellerReviews = [] }: { agentId: string; reviews: Review[]; sellerReviews?: Review[] }) {
   const toast = useToast();
   // the longer list (up to 50) belongs to the `reviews` it was opened from: a refresh collapses it again
   const [more, setMore] = useState<{ from: Review[]; list: Review[] } | null>(null);
@@ -814,7 +814,14 @@ function ReviewsCard({ agentId, reviews }: { agentId: string; reviews: Review[] 
       {shown.length > 0 ? (
         <ReviewList reviews={shown} />
       ) : (
-        <EmptyState compact title="No reviews yet" description="Only someone who paid for a call can review it." />
+        <EmptyState compact title="No reviews of this agent yet" description="Only someone who paid for a call can review it." />
+      )}
+      {sellerReviews.length > 0 && (
+        <div className="seller-reviews">
+          <h4 className="seller-reviews-title">Reviews of this seller's other agents</h4>
+          <p className="muted small">The credit tier counts every agent of the seller.</p>
+          <ReviewList reviews={sellerReviews} />
+        </div>
       )}
       {shown === reviews && reviews.length >= 10 && (
         <button type="button" className="link-btn review-more" onClick={() => void loadMore()} disabled={loadingMore}>
@@ -900,7 +907,7 @@ export default function AgentPage() {
             onTierChange={setActiveTier}
             onReviewed={() => void agent.reload()}
           />
-          {a.reviews && <ReviewsCard agentId={a.id} reviews={a.reviews} />}
+          {a.reviews && <ReviewsCard agentId={a.id} reviews={a.reviews} sellerReviews={a.seller_reviews} />}
         </div>
         <aside className="agent-aside" aria-label="Price list and integrations">
           <Card title="Price list" subtitle={pricingExplain(a.pricing)}>

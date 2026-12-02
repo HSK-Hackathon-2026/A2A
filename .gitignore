@@ -25,3 +25,6 @@ logs/
 
 # data of the removed gateway sandbox, set aside locally
 .backup-*/
+
+# local reports written for the maintainer (not part of the product docs)
+reports/

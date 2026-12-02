@@ -137,20 +137,21 @@ class McpRail:
         return self.cfg.confirmation
 
     async def probe(self) -> None:
-        """Ask HSP for its tools once (at start-up, in the background): ``reachable`` and, on the QA server,
-        whether the tool definitions are still the reviewed ones. Nothing depends on the answer to start."""
+        """Ask HSP for its tools (at start-up in the background, and again from housekeeping while it is not
+        reachable): ``reachable`` and, on the QA server, whether the tool definitions are still the reviewed
+        ones. Nothing depends on the answer to start."""
+        was = self.reachable
         try:
             async with self.cfg.client() as c:
                 tools = await c.list_tools()
-        except HspMcpError as e:
+        except Exception as e:  # noqa: BLE001 - HspMcpError, or a proxy or TLS problem: "not reachable" all the same
             self.reachable = False
-            log.warning("HSP MCP server not reachable at start-up (%s): paid calls answer hsp_unreachable until it is", e)
-            return
-        except Exception as e:  # noqa: BLE001 - a proxy or TLS problem is "not reachable" as well
-            self.reachable = False
-            log.warning("HSP MCP server not reachable at start-up: %s", e)
+            if was is not False:  # said once, not on every retry
+                log.warning("HSP MCP server not reachable (%s): paid calls answer hsp_unreachable until it is", e)
             return
         self.reachable = True
+        if was is False:
+            log.info("HSP MCP server reachable again")
         if self.cfg.is_qa:
             (pinned,) = check_tools(tools, HSP_QA_TOOL_PINS)
             self.tools_pinned = pinned.ok

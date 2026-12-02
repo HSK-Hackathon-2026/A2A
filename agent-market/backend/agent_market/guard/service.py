@@ -33,7 +33,7 @@ from hspkit.canonical import fmt_amount, to_decimal, to_units
 from hspkit.chain import ChainError, GasKey, SendUnknown
 from hspkit.db import dumps, loads
 from hspkit.hsp_mcp import HspMcpError
-from hspkit.hsp_mcp_checks import HSP_QA_TOOL_PINS, Expected, check_order, check_tools
+from hspkit.hsp_mcp_checks import HSP_QA_TOOL_PINS, VALIDITY_SLACK_SEC, Expected, check_order, check_tools
 from hspkit.hsp_mcp_pay import CLOCK_MARGIN_SEC, PayResult, pay_order, track_payment
 from hspkit.hsp_status import SUCCESS_STATES, confirmed_states, status_rank
 from hspkit.mandate import checksum, new_wallet, sign_typed_data, transfer_authorization
@@ -715,7 +715,9 @@ class Guard:
                        if view is None else await chain_reasons(view, facts))
             notes.extend(Check(code="CHAIN_CHECK", name="Payment chain check", ok=False, detail=r) for r in reasons)
             valid_for = int(facts.get("valid_for_sec") or 0)
-            if valid_for > policy.max_signature_validity_sec:
+            # HSP's clock decides the deadline: a few seconds over the limit is clock difference, not a longer
+            # signature (the pre-signature check TYPED_DATA_VALIDITY allows the same slack)
+            if valid_for > policy.max_signature_validity_sec + VALIDITY_SLACK_SEC:
                 notes.append(Check(code="SIGNATURE_VALIDITY", name="Signature validity (policy)", ok=False, detail=(
                     f"The signature would stay valid for {valid_for}s; the policy allows "
                     f"{policy.max_signature_validity_sec}s")))
@@ -892,7 +894,18 @@ class Guard:
                 # the human approval satisfies every approval-severity rule (threshold, skill scope, channel, time
                 # window); a payment's own pending decision is not a duplicate of itself
                 remaining = [v for v in decision.violations if v.severity != "approval" and v.code != "DUPLICATE_CART"]
-                checks = dumps([c.model_dump() for c in decision.checks])
+
+                def settled(c: Check) -> Check:
+                    # the record must not keep listing what the approval settled as a reason for a later refusal
+                    if c.ok:
+                        return c
+                    if c.code == "DUPLICATE_CART":
+                        return c.model_copy(update={"ok": True, "detail": "This is the approved payment itself"})
+                    if c.severity == "approval":
+                        return c.model_copy(update={"ok": True, "detail": f"{c.detail} — approved by a person ({by})"})
+                    return c
+
+                checks = dumps([settled(c).model_dump() for c in decision.checks])
                 if remaining:
                     self.db.update("decisions", "id", d["id"], {
                         "result": "deny", "execution_status": "blocked", "checks": checks,

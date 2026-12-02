@@ -275,16 +275,20 @@ The tests never call the real HSP server or a public chain: `tests/conftest.py` 
 `hspkit.hsp_mcp_fake.FakeHspMcp` and `hspkit.chain_fake.FakeChainNode`, wired so that a payment the fake HSP accepts
 moves USDC and spends the authorization nonce on the fake node.
 
-Against a running service (`bash scripts/dev-all.sh`):
+Dynamic checklist and demo rehearsal:
 
 ```bash
-.venv/bin/python agent-market/scripts/feature_check.py --md checklist.md   # dynamic checklist of every feature (--json, --no-llm)
-.venv/bin/python agent-market/scripts/demo_scenario.py                     # demo rehearsal (--no-llm)
+.venv/bin/python agent-market/scripts/feature_check.py --offline --md checklist.md  # whole checklist, no network, no funds
+.venv/bin/python agent-market/scripts/feature_check.py --md checklist.md            # live: against the running service
+.venv/bin/python agent-market/scripts/demo_scenario.py [--offline]                  # the demo story, step by step, with the pages to open
 ```
 
-Both scripts are being rewritten for the integrated product: an `--offline` mode that starts its own market on the
-in-process test doubles (no network, no funds), and a default live mode that uses the real HSP QA server and the
-chains and reports checks that need a funded wallet as `SKIP` instead of failing. Check `--help` for the options of
-the version you have.
+`--offline` starts its own market in process on the same test doubles (plus a second one whose pay-to is not
+custodial, for the operator queues), so every item runs and every payment completes. The default live mode targets
+`--base` (default `http://localhost:4100`, started with `bash scripts/dev-all.sh`): it runs the read-only and
+"up to the signature" items for real (real HSP QA orders, Sepolia balances, the review contract on HashKey testnet,
+gemma4), closes the orders it opens and restores the policy fields it changes. Items that need a funded wallet or the
+attester key are reported as `SKIP` with the reason, never as `FAIL`. Both take `--no-llm`; the checklist also writes
+`--json` / `--md`, prints `PASS | FAIL | SKIP  <id>  <title> — <detail>` per item and exits with 1 only on a `FAIL`.
 
 The live, read-only check of HSP QA and both chains is `scripts/hsp-check.py` (repository root).
