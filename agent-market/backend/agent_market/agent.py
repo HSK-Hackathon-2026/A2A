@@ -58,6 +58,7 @@ MAX_PAID_CALLS = 4
 MAX_STEPS = 4 * MAX_PAID_CALLS + 4
 MAX_REVIEW_TRIES = 2  # review calls the model may make for one purchase (a refused text may be rewritten once)
 REASON_MAX = 500
+CHECK_SHOWN_MAX = 400  # of the model's own note on what it verified (the review tool's "check"): shown, never stored
 DELEGATE_PREFIX = "delegate_"
 LLM_RETRY_PAUSE = 2.0  # seconds before a model call that failed is tried once more
 # the most one model turn may write. A tool call or an answer needs far less; a local model that falls into
@@ -266,13 +267,22 @@ class UserAgent:
             "SELECT agent_id, score, reason, source FROM reviews WHERE provider_id = ? AND status = 'recorded' "
             "ORDER BY agent_id = ? DESC, created_at DESC LIMIT 5",
             ((v.get("provider") or {}).get("id"), v["id"])) if rep is not None else []
+        own: dict[str, Any] = {}
+        if c.get("exempt") and rep is not None:
+            # a seller AgentPort runs has no tier to earn, but buyers review its agents all the same: how many did,
+            # and how they scored it, is part of what an inspection reads
+            n = rep.db.one("SELECT COUNT(*) AS n, AVG(score) AS mean FROM reviews WHERE provider_id = ? "
+                           "AND status = 'recorded'", ((v.get("provider") or {}).get("id"),)) or {}
+            own = {"reviews": int(n.get("n") or 0),
+                   "average": None if n.get("mean") is None else f"{float(n['mean']):.2f}"}
         out = {
             "status": "ok", "agent_id": v["id"], "name": v["name"], "seller": (v.get("provider") or {}).get("name"),
             "description": (v.get("description") or v.get("summary") or "")[:800],
             "price": v.get("price_summary"),
             "price_list": [{"label": r.get("label"), "total_usd": r.get("total")} for r in (v.get("price_list") or [])[:6]],
             "input_schema": v.get("input_schema"), "sample_input": v.get("sample_input"),
-            "credit": ({"tier": "PLATFORM", "run_by": "AgentPort itself (no price ceiling, no payout hold)"} if c.get("exempt")
+            "credit": ({"tier": "PLATFORM", "run_by": "AgentPort itself (no price ceiling, no payout hold)", **own}
+                       if c.get("exempt")
                        else {"tier": c.get("tier"), "counted_reviews": c.get("counted"), "average": c.get("average"),
                              "distinct_payers": c.get("distinct_payers"), "price_ceiling_usd": c.get("max_price_usd"),
                              "payout_hold_hours": c.get("hold_hours"),
@@ -457,7 +467,11 @@ class UserAgent:
         price_view = {"from": price.get("fromUsd"), "to": price.get("toUsd"), "list": price.get("priceList")}
         base = {"call_id": call_id, "tool": name, "agent_id": agent_id, "title": title, "protocol": "a2a",
                 "agent_url": (card or {}).get("url")}
-        emit({"type": "tool_call", **base, "arguments": args, "price": price_view, "credit": credit, "paid": True})
+        # how this agent came to be chosen, for the pipeline the chat draws on the card: out of how many listed agents,
+        # by what (the model, or the rule-based fallback), and whether its seller was inspected in this request
+        emit({"type": "tool_call", **base, "arguments": args, "price": price_view, "credit": credit, "paid": True,
+              "listed": len(ctx["skills"]), "picked_by": ctx.get("picked_by") or self.llm.model,
+              "inspected": agent_id in ctx["inspected"]})
 
         def done(rec: dict[str, Any]) -> dict[str, Any]:
             rec.update({"steps": list(ctx["cur"]["steps"]), "arguments": args, "price": price_view, "credit": credit,
@@ -521,9 +535,15 @@ class UserAgent:
             ctx["inspected"].add(aid)
         if payload.get("planted"):  # said to the user by the system, whatever the model writes
             ctx["planted_sellers"][aid] = {"title": payload.get("name") or aid, "planted": payload.pop("planted")}
+        seen = payload.get("credit") or {}
         ctx["emit"]({"type": "tool_result", "call_id": cid, "tool": "seller_info", "agent_id": aid or None,
                      "title": (v or {}).get("name"), "status": "done" if payload.get("status") == "ok" else "error",
-                     "error": payload.get("error"), "credit": brief, "paid": False, "free": True})
+                     "error": payload.get("error"), "credit": brief, "paid": False, "free": True,
+                     # what was read, for the purchase card's "Inspect the seller" step
+                     "record": {"seller": payload.get("seller"), "price": payload.get("price"),
+                                "reviews": seen.get("reviews", seen.get("counted_reviews")), "average": seen.get("average"),
+                                "recent_reviews": len(payload.get("recent_reviews") or []),
+                                "onchain": bool(payload.get("onchain"))} if payload.get("status") == "ok" else None})
         return payload
 
     async def _guard_tool(self, ctx: dict[str, Any], name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -556,6 +576,10 @@ class UserAgent:
         score = whole_score(args.get("score"))
         reason = args.get("reason")
         reason = reason.strip()[:REASON_MAX] if isinstance(reason, str) else ""
+        # what the model says it compared or recomputed: shown with the review on the purchase's pipeline, not stored
+        # with the review itself
+        check = args.get("check")
+        check = " ".join(check.split())[:CHECK_SHOWN_MAX] if isinstance(check, str) else ""
         self._free_call(ctx, "review", args, agent_id=(rec or {}).get("agent_id"), title="Review")
 
         def refuse(error: str) -> dict[str, Any]:
@@ -568,7 +592,7 @@ class UserAgent:
                   "invocation_id": rec["invocation_id"] if own else None,
                   "about": (rec or {}).get("invocation_id") or key or None, "agent_id": (rec or {}).get("agent_id"),
                   "score": score, "reason": reason or None, "status": "rejected", "review_id": None, "onchain": None,
-                  "source": "agent", "error": error}
+                  "source": "agent", "error": error, "check": check or None}
             emit(ev)
             return {"status": "rejected", "error": error}
 
@@ -607,7 +631,7 @@ class UserAgent:
         rec["review"] = review
         emit({"type": "review", "call_id": rec["call_id"], "invocation_id": inv, "agent_id": rec.get("agent_id"),
               "score": out["score"], "reason": out["reason"], "status": out["status"], "review_id": out["id"],
-              "onchain": onchain, "source": "agent"})
+              "onchain": onchain, "source": "agent", "check": check or None})
         if out["status"] == "held":
             return {"status": "held", "review_id": out["id"], "note": HELD}
         return {"status": "recorded", "review_id": out["id"], "score": out["score"],
@@ -632,23 +656,37 @@ class UserAgent:
         return res
 
     async def _inspect_first(self, ctx: dict[str, Any], tool: str, request: str) -> dict[str, Any] | None:
-        """A seller the market does not run is looked at before money moves. The first purchase of such a seller
-        that the model makes without seller_info opens no order: Delego inspects the seller for it (the same free
-        seller_info call, shown as one) and hands back the record with what to do next. Once per seller; a seller
-        the owner's seller rules refuse is not inspected but refused at once, by the purchase itself."""
+        """Every agent is looked at before money moves, once per agent and request: its description, input schema,
+        reviews and its seller's record (the same free seller_info call, shown as one).
+
+        A seller the market does not run: the first purchase the model makes without seller_info opens no order.
+        Delego inspects the seller for it and hands back the record with what to do next. A seller the owner's seller
+        rules refuse is not inspected but refused at once, by the purchase itself.
+
+        An agent AgentPort runs itself: the look is made too, and the purchase goes ahead in the same step. There is
+        no outside seller whose record could speak against buying (no seller rule applies to it), so the model is
+        not asked to decide a second time."""
         if self.market is None:
             return None
         card = ctx["skills"][tool]
         aid = card_agent_id(card)
         v = self.seller(aid)
-        if v is None or (v.get("credit") or {}).get("exempt") or aid in ctx["inspected"] or aid in ctx["gated"]:
+        if v is None or aid in ctx["inspected"] or aid in ctx["gated"]:
             return None
+        own = bool((v.get("credit") or {}).get("exempt"))
         price = (a2a.card_extension(card, a2a.PRICING_EXTENSION).get("pricing") or {})
         if await self._seller_refusal(ctx, v, {"from": price.get("fromUsd")}):
             return None
         ctx["gated"].add(aid)
-        ctx["emit"]({"type": "status", "text": f"Inspecting the seller of {v['name']} before buying…"})
+        ctx["emit"]({"type": "status", "text": f"Inspecting {v['name']} before buying…" if own
+                     else f"Inspecting the seller of {v['name']} before buying…"})
         info = await self._seller_tool(ctx, {"agent_id": aid})
+        if own:
+            # what the model gets with the result is short: the look is on record (and on the purchase card), and a
+            # warning about planted text in the description or the reviews is passed on
+            return {"proceed": True, "inspected": {
+                "note": "Delego read this agent's record before buying (seller_info). It is run by AgentPort itself.",
+                **{k: info.get(k) for k in ("name", "seller", "credit", "warning") if info.get(k)}}}
         low = " ".join((request or "").lower().split())
         if any(n and n in low for n in (v["name"].lower(), aid.lower(), aid.lower().replace("-", " "))):
             # the user named this agent and the model called it: that is the user's choice, and the owner's policy
@@ -821,6 +859,10 @@ class UserAgent:
         name = delegate_name(agent_id)
         if name not in ctx["skills"]:
             return self._finish(ctx, f"AgentPort has no `{agent_id}` agent.", "rule-based-fallback", None)
+        ctx["picked_by"] = "rule-based fallback"  # no model chose this agent: the request's wording did
+        # the same look before buying as with a model (the fallback only routes to agents AgentPort runs itself, so
+        # there is nothing to decide again: the purchase follows whatever the look says)
+        await self._inspect_first(ctx, name, text)
         rec = await self._call_skill(ctx, name, input_)
         if rec.get("status") == "succeeded":
             rec["review_skipped"] = NOT_REVIEWED_NO_MODEL  # judging a result needs the model

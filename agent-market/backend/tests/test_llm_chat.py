@@ -34,8 +34,12 @@ def test_gemma4_agent_buys_skills(stack):
         time.sleep(1)
     events = r["events"]
     assert r["mode"].startswith("gemma4"), r.get("mode")
-    calls = [e for e in events if e["type"] == "tool_result"]
+    results = [e for e in events if e["type"] == "tool_result"]
+    calls = [e for e in results if not e.get("free")]  # the purchases (seller_info looks and reviews are free)
     assert calls and calls[0]["agent_id"] in ("translator", "translator-lite") and calls[0]["status"] == "succeeded", calls
+    # the agent it bought was looked at first (seller_info), although AgentPort runs it itself
+    looks = [e for e in results if e["tool"] == "seller_info" and e["agent_id"] == calls[0]["agent_id"]]
+    assert looks and results.index(looks[0]) < results.index(calls[0]) and looks[0]["record"]["seller"], results
     llm_steps = [e for e in events if e["type"] == "llm"]
     assert llm_steps and llm_steps[0]["api"] == "ollama-native"                  # Ollama native API, 16k context
     answer = next(e for e in events if e["type"] == "assistant")["content"]

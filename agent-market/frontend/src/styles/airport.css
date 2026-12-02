@@ -49,12 +49,15 @@
 }
 
 /* ---------------------------------------------------------------- A2A payment strip (top of the hero) */
+/* the rail has eight steps (pick → inspect → five payment steps → verify · review), so it takes the full width and
+   the line that says what the current step does sits under it */
 .pfs {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   grid-template-areas:
-    "head head"
-    "rail log";
+    "head"
+    "rail"
+    "log";
   align-items: center;
   gap: 12px 22px;
   padding: 16px 20px;
@@ -132,13 +135,14 @@
   color: #4ade80;
 }
 
-@media (max-width: 860px) {
-  .pfs {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-areas:
-      "head"
-      "rail"
-      "log";
+/* on a wide page the strip has room for the full step names */
+@media (min-width: 1180px) {
+  .pfs .pay-rail-dense .rail-label-long {
+    display: inline;
+  }
+
+  .pfs .pay-rail-dense .rail-label-short {
+    display: none;
   }
 }
 

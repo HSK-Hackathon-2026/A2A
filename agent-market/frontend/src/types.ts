@@ -1750,6 +1750,12 @@ export interface ToolCallEvent extends EventBase {
   credit?: CreditBrief | null;
   /** false for free tools (`seller_info`, `review`, `spend_guard_status`): no payment follows */
   paid?: boolean;
+  /** a purchase: out of how many agents listed in the A2A registry this one was picked */
+  listed?: number | null;
+  /** a purchase: what picked the agent (the model's name, or "rule-based fallback") */
+  picked_by?: string | null;
+  /** a purchase: whether Delego read the seller's record (`seller_info`) in this request before buying */
+  inspected?: boolean | null;
 }
 
 /** Delego reviewed a purchase of this run (plan §3.8). Persisted; the same object rides on the call record. */
@@ -1766,6 +1772,8 @@ export interface ReviewChatEvent extends EventBase {
   onchain?: ReviewOnchain | null;
   source?: "agent" | string;
   error?: string | null;
+  /** what the model says it compared or recomputed before scoring (its own note; not stored with the review) */
+  check?: string | null;
 }
 
 export type PaymentChatEvent = PaymentEvent & {
@@ -1788,7 +1796,20 @@ export interface ApprovalRequiredEvent extends EventBase {
 }
 
 /** Final record of one delegated (paid) task — A2A, or MCP in older conversations. Legacy rows only carry `summary`. */
+/** What a `seller_info` look read about an agent's seller (the purchase card's "Inspect the seller" step). */
+export interface SellerRecord {
+  seller?: string | null;
+  price?: string | null;
+  /** reviews that count for the seller (an agent AgentPort runs: every recorded review of its seller) */
+  reviews?: number | null;
+  average?: string | null;
+  recent_reviews?: number | null;
+  onchain?: boolean | null;
+}
+
 export interface ToolResultEvent extends EventBase {
+  /** a `seller_info` result: what was read */
+  record?: SellerRecord | null;
   type: "tool_result";
   call_id?: string;
   tool: string;

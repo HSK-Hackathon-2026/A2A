@@ -1,6 +1,11 @@
 // Visualises the payment of one paid call on the HSP MCP rail:
 // ① HSP order (402) → ② pre-signature checks · spend policy → ③ wallet signature (EIP-3009) → ④ HSP submit · on-chain
 // → ⑤ redeem · result. The step ids (mandate, guard, sign, hsp, result) are historical; the labels carry the meaning.
+//
+// A task Delego delegates over A2A has more to it than its payment, and the same rail shows all of it
+// (A2A_PIPELINE_STEPS): the model picks the agent → the seller is inspected → the five payment steps → the result is
+// verified and reviewed. What happens around the payment comes from the chat events (PipelineInfo), not from
+// payment events.
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../api";
@@ -16,8 +21,11 @@ import { CheckList, ViolationList } from "./PolicyChecks";
 import { HspStatusBadge } from "./StatusBadge";
 import { Button, cx, KV } from "./ui";
 
+/** A stage of an A2A delegation: the five payment steps, and what Delego does before and after them. */
+export type PipelineKey = "pick" | "inspect" | StepKey | "review";
+
 export interface StepDef {
-  key: StepKey;
+  key: PipelineKey;
   label: string;
   short: string;
   desc: string;
@@ -63,13 +71,70 @@ export const A2A_PAYMENT_STEPS: StepDef[] = steps({
   result: "payment-submitted reaches the same task; the market redeems it and the agent completes the task",
 });
 
+/** One A2A delegation from the buyer agent's side, as agent.py runs it: choose (the model's pick out of the
+ *  registry's Agent Cards, then seller_info for the agent it picked and the owner's seller rules),
+ *  pay (MandatePay on HSP: order → checks → signature → settlement), deliver and verify (the market redeems the
+ *  payment and runs the agent once; Delego checks the result and leaves the payer's review). */
+export const A2A_PIPELINE_STEPS: StepDef[] = [
+  {
+    key: "pick",
+    label: "Pick the agent",
+    short: "Pick",
+    desc: "Delego's model reads every Agent Card in the A2A registry (price, seller tier, review count and average) and delegates to the one that fits, the cheaper one when two are good enough",
+  },
+  {
+    key: "inspect",
+    label: "Inspect the seller",
+    short: "Inspect",
+    desc: "Before buying, Delego reads the agent's record (seller_info, free): its seller, description, input schema, price and reviews, and for a seller AgentPort does not run its tier and on-chain record. Your seller rules are applied before any order",
+  },
+  ...A2A_PAYMENT_STEPS,
+  {
+    key: "review",
+    label: "Verify · review",
+    short: "Review",
+    desc: "Delego checks the result against your request and leaves the payer's review: it sets the seller's tier, price ceiling and payout hold",
+  },
+];
+
+export interface RailPhase {
+  label: string;
+  /** how many steps of the rail the phase covers */
+  span: number;
+}
+
+export const A2A_PIPELINE_PHASES: RailPhase[] = [
+  { label: "Choose", span: 2 },
+  { label: "Pay · MandatePay on HSP", span: 4 },
+  { label: "Deliver · verify", span: 2 },
+];
+
 export type StepperVariant = "http" | "mcp" | "a2a";
 
 /** `unconfirmed`: HSP has not confirmed the payment yet (the money may have moved; never pay again). */
 export type NodeState = "pending" | "active" | "done" | "blocked" | "approval" | "failed" | "skipped" | "unconfirmed";
 
+/** What the chat knows about the stages around the payment of one A2A delegation (see A2A_PIPELINE_STEPS). */
+export interface PipelineInfo {
+  pick: {
+    agent: string;
+    /** the model's name, or "rule-based fallback" */
+    by: string | null;
+    /** agents listed in the registry when the choice was made */
+    listed: number | null;
+    /** the agent's listed price, as text */
+    price: string | null;
+    /** the seller's standing the choice was made on ("tier NEW · 0 reviews", "run by AgentPort") */
+    seller: string | null;
+  };
+  inspect: { state: NodeState; note: string };
+  /** set when the market opened no HSP order for the purchase (its price is over the seller's tier ceiling) */
+  noOrder?: string | null;
+  review: { state: NodeState; note: string; check?: string | null; score?: number | null; reason?: string | null };
+}
+
 export interface StepView {
-  key: StepKey;
+  key: PipelineKey;
   label: string;
   short: string;
   desc: string;
@@ -120,6 +185,27 @@ export function deriveSteps(
   return views;
 }
 
+/** The eight stages of an A2A delegation: the five payment steps from their events, the rest from the chat. */
+export function derivePipeline(events: PaymentEvent[], running: boolean, finalStatus: string | undefined, info: PipelineInfo): StepView[] {
+  const def = (key: PipelineKey) => A2A_PIPELINE_STEPS.find((s) => s.key === key) as StepDef;
+  const stopped = info.inspect.state === "blocked" || !!info.noOrder;
+  const pay = deriveSteps(events, running && !stopped, finalStatus, A2A_PAYMENT_STEPS);
+  if (info.noOrder && pay[0].state !== "done") pay[0] = { ...pay[0], state: "blocked" };
+  return [
+    { ...def("pick"), state: "done", events: [] },
+    { ...def("inspect"), state: info.inspect.state, events: [] },
+    ...pay,
+    { ...def("review"), state: info.review.state, events: [] },
+  ];
+}
+
+function phaseState(part: StepView[]): "pending" | "active" | "done" | "blocked" {
+  if (part.some((v) => v.state === "blocked" || v.state === "failed")) return "blocked";
+  if (part.some((v) => v.state === "active" || v.state === "approval" || v.state === "unconfirmed")) return "active";
+  if (part.some((v) => v.state === "done") && part.every((v) => v.state === "done" || v.state === "skipped")) return "done";
+  return "pending";
+}
+
 function NodeGlyph({ state, index }: { state: NodeState; index: number }) {
   switch (state) {
     case "done":
@@ -141,10 +227,16 @@ function NodeGlyph({ state, index }: { state: NodeState; index: number }) {
   }
 }
 
-/** Horizontal progress rail (5 nodes). */
-export function PaymentRail({ views, size = "md" }: { views: StepView[]; size?: "sm" | "md" }) {
-  return (
-    <ol className={cx("pay-rail", size === "sm" && "pay-rail-sm")} aria-label="Payment steps">
+/** Horizontal progress rail: the five payment steps, or the eight stages of an A2A delegation under their phases. */
+export function PaymentRail({ views, size = "md", phases }: { views: StepView[]; size?: "sm" | "md"; phases?: RailPhase[] }) {
+  const dense = views.length > 5;
+  const columns = { gridTemplateColumns: `repeat(${views.length}, minmax(0, 1fr))` };
+  const rail = (
+    <ol
+      className={cx("pay-rail", size === "sm" && "pay-rail-sm", dense && "pay-rail-dense")}
+      style={columns}
+      aria-label={dense ? "Steps of the A2A delegation" : "Payment steps"}
+    >
       {views.map((v, i) => (
         <li
           key={v.key}
@@ -166,6 +258,24 @@ export function PaymentRail({ views, size = "md" }: { views: StepView[]; size?: 
         </li>
       ))}
     </ol>
+  );
+  if (!phases) return rail;
+  const starts = phases.map((_, i) => phases.slice(0, i).reduce((n, ph) => n + ph.span, 0));
+  return (
+    <div className="rail-wrap">
+      <div className="rail-phases" style={columns} aria-hidden="true">
+        {phases.map((ph, i) => (
+          <span
+            key={ph.label}
+            className={cx("rail-phase", `is-${phaseState(views.slice(starts[i], starts[i] + ph.span))}`)}
+            style={{ gridColumn: `span ${ph.span}` }}
+          >
+            {ph.label}
+          </span>
+        ))}
+      </div>
+      {rail}
+    </div>
   );
 }
 
@@ -256,22 +366,75 @@ function BlockedBox({ event }: { event: PaymentEvent }) {
   );
 }
 
+const NOTE_TONE: Partial<Record<NodeState, string>> = {
+  done: "success-text",
+  blocked: "danger-text",
+  failed: "danger-text",
+  approval: "warning-text",
+  unconfirmed: "warning-text",
+};
+
+/** The stages of an A2A delegation that are not payment steps: what the chat events say about them. */
+function PipelineBody({ view, info }: { view: StepView; info: PipelineInfo }) {
+  if (view.key === "pick") {
+    const { agent, by, listed, price, seller } = info.pick;
+    return (
+      <>
+        <p className="step-note success-text">
+          {by ? `${by} picked ` : "Picked "}
+          <strong>{agent}</strong>
+          {listed ? ` out of ${listed} agents listed in the AgentPort A2A registry` : ""}
+        </p>
+        <p className="step-note">
+          It sees each Agent Card's price, seller tier, review count and average, and takes the cheaper one when two are good enough
+          {price || seller ? ` · this one: ${[price, seller].filter(Boolean).join(" · ")}` : ""}
+        </p>
+      </>
+    );
+  }
+  if (view.key === "inspect") return <p className={cx("step-note", NOTE_TONE[view.state])}>{info.inspect.note}</p>;
+  const { note, check, score, reason } = info.review;
+  return (
+    <>
+      <p className={cx("step-note", NOTE_TONE[view.state])}>{note}</p>
+      {check && (
+        <p className="step-note">
+          <span className="muted">Checked</span> {check}
+        </p>
+      )}
+      {reason && (
+        <p className="step-note">
+          <span className="muted">Review{typeof score === "number" ? ` ${score}/5` : ""}</span> {reason}
+        </p>
+      )}
+    </>
+  );
+}
+
 function StepBody({
   view,
   onDecide,
   running,
   variant,
   hideBoxes,
+  info,
 }: {
   view: StepView;
   onDecide?: ApprovalHandler;
   running: boolean;
   variant: StepperVariant;
   hideBoxes: boolean;
+  info?: PipelineInfo;
 }) {
   const e = view.last;
   const mcp = variant === "mcp";
   const a2a = variant === "a2a";
+  if (info && (view.key === "pick" || view.key === "inspect" || view.key === "review")) {
+    return view.state === "pending" ? <p className="step-note">{view.desc}</p> : <PipelineBody view={view} info={info} />;
+  }
+  if (info?.noOrder && view.key === "mandate" && view.state === "blocked") {
+    return <p className="step-note danger-text">{info.noOrder}</p>;
+  }
   if (view.state === "skipped") {
     if (view.key === "sign") return <p className="step-note danger-text">Not signed — the key was not used</p>;
     return <p className="step-note">Not run</p>;
@@ -430,6 +593,7 @@ export function PaymentStepper({
   onDecide,
   variant = "http",
   hideBoxes = false,
+  pipeline,
 }: {
   events: PaymentEvent[];
   running: boolean;
@@ -440,18 +604,21 @@ export function PaymentStepper({
   variant?: StepperVariant;
   /** Do not render the built-in approval/blocked boxes (the caller shows its own). */
   hideBoxes?: boolean;
+  /** An A2A delegation by Delego: show the whole pipeline (pick → inspect → the payment steps → verify · review). */
+  pipeline?: PipelineInfo;
 }) {
   const [expanded, setExpanded] = useState(false);
   const steps = variant === "a2a" ? A2A_PAYMENT_STEPS : variant === "mcp" ? MCP_PAYMENT_STEPS : PAYMENT_STEPS;
-  const views = deriveSteps(events, running, finalStatus, steps);
+  const info = variant === "a2a" ? pipeline : undefined;
+  const views = info ? derivePipeline(events, running, finalStatus, info) : deriveSteps(events, running, finalStatus, steps);
   const showDetails = !compact || expanded;
-  const guard = views[1];
-  const approvalEvent = guard.state === "approval" ? guard.last : undefined;
-  const blockedEvent = guard.state === "blocked" ? guard.last : undefined;
+  const guard = views.find((v) => v.key === "guard");
+  const approvalEvent = guard?.state === "approval" ? guard.last : undefined;
+  const blockedEvent = guard?.state === "blocked" ? guard.last : undefined;
 
   return (
     <div className={cx("stepper", compact && "stepper-compact")}>
-      <PaymentRail views={views} size={compact ? "sm" : "md"} />
+      <PaymentRail views={views} size={compact ? "sm" : "md"} phases={info ? A2A_PIPELINE_PHASES : undefined} />
       {!showDetails && !hideBoxes && approvalEvent && <ApprovalBox event={approvalEvent} onDecide={running ? onDecide : undefined} />}
       {!showDetails && !hideBoxes && blockedEvent && <BlockedBox event={blockedEvent} />}
       {showDetails && (
@@ -467,7 +634,7 @@ export function PaymentStepper({
                 {v.last?.at && <time className="step-time">{formatClock(v.last.at)}</time>}
               </div>
               <div className="step-body">
-                <StepBody view={v} onDecide={onDecide} running={running} variant={variant} hideBoxes={hideBoxes} />
+                <StepBody view={v} onDecide={onDecide} running={running} variant={variant} hideBoxes={hideBoxes} info={info} />
               </div>
             </li>
           ))}
@@ -475,7 +642,7 @@ export function PaymentStepper({
       )}
       {compact && (
         <button type="button" className="link-btn stepper-toggle" aria-expanded={expanded} onClick={() => setExpanded((x) => !x)}>
-          {expanded ? "▾ Hide payment steps" : "▸ Show payment steps"}
+          {expanded ? (info ? "▾ Hide the steps" : "▾ Hide payment steps") : info ? `▸ Show all ${views.length} steps` : "▸ Show payment steps"}
         </button>
       )}
     </div>

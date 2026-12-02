@@ -1,7 +1,8 @@
 // "Delegation card": one task Delego delegated to an AgentPort agent over A2A (or a paid MCP tools/call in older
-// conversations) — the seller's tier, the HSP MCP payment stepper (order → pre-signature checks · spend policy →
-// wallet signature → HSP submit → redeem), human approval, refusal reasons (with the full guard decision one click
-// away), the result, the HSP receipt with its explorer link, and the review Delego wrote for the purchase.
+// conversations) — the seller's tier, the whole pipeline of the delegation on one rail (the model's pick → seller
+// inspection → HSP order → pre-signature checks · spend policy → wallet signature → HSP submit → redeem → verify ·
+// review), human approval, refusal reasons (with the full guard decision one click away), the result, the HSP
+// receipt with its explorer link, and the review Delego wrote for the purchase.
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { ApiError, api, errorMessage } from "../../api";
@@ -15,7 +16,7 @@ import type { MpDecision, MpReceipt, MpViolation, PaymentEvent, PolicyCheck, Rec
 import { RefundView } from "../CallOutcome";
 import { AddressHash, Hash, OrderId, TxHash } from "../Hash";
 import { Money } from "../Money";
-import { PaymentStepper } from "../PaymentStepper";
+import { PaymentStepper, type PipelineInfo } from "../PaymentStepper";
 import { ViolationList } from "../PolicyChecks";
 import { ResultView } from "../ResultView";
 import { OnchainState, ReviewForm, ReviewSourceBadge, Stars } from "../Reviews";
@@ -329,6 +330,37 @@ function ChecksLine({ guard }: { guard: PaymentEvent | undefined }) {
   );
 }
 
+/** The first two stages of the pipeline in one line above the rail: what picked this agent and out of how many,
+ *  and how its seller stands (inspected, run by AgentPort, or refused by the owner's seller rules). */
+function PickLine({ info }: { info: PipelineInfo }) {
+  const { by, listed, seller } = info.pick;
+  if (!by && !listed) return null;
+  const state = info.inspect.state;
+  const tone = state === "blocked" ? "danger" : state === "done" ? "success" : undefined;
+  const label =
+    state === "blocked"
+      ? "Refused by your seller rules"
+      : state === "done"
+        ? seller === "run by AgentPort"
+          ? "Seller inspected · run by AgentPort"
+          : "Seller inspected"
+        : seller === "run by AgentPort"
+          ? "Run by AgentPort"
+          : "Seller not inspected";
+  return (
+    <p className="call-checks" aria-label="How this agent was chosen">
+      <span className="muted small">Chosen by</span>
+      <Badge tone="accent" title="The model reads each Agent Card's price, seller tier, review count and average, and takes the cheaper one when two are good enough">
+        {by ?? "Delego"}
+        {listed ? " · out of " + listed + " agents" : ""}
+      </Badge>
+      <Badge tone={tone} title={info.inspect.note}>
+        {label}
+      </Badge>
+    </p>
+  );
+}
+
 /** HSP has not confirmed the payment yet: it may have moved, so Delego never pays again. The buyer can ask the
  *  market to check with HSP and collect the result (POST /api/v1/invocations/{id}/redeem — never pays). */
 function UnconfirmedPanel({ item, invocationId }: { item: SkillItem; invocationId: string | null }) {
@@ -454,6 +486,92 @@ function ReviewBox({ item, status, invocationId }: { item: SkillItem; status: st
   );
 }
 
+/** Where the review of a purchase is kept, in words (the badge on the review box says the same). */
+function reviewPlace(onchain: ReviewOnchain | null | undefined): string {
+  if (!onchain) return "kept in the market's record";
+  if (onchain.status === "recorded") return "attested on chain";
+  if (onchain.status === "market_only") return "kept in the market's record (paid from a wallet the market holds, so it is not written on chain)";
+  return "kept in the market's record, its on-chain record not written yet";
+}
+
+/** The stages around the payment of an A2A delegation, from what the chat events said (PaymentStepper's pipeline
+ *  view): how the agent was picked, whether its seller was inspected or refused, and the review of the result. */
+function pipelineOf(item: SkillItem, name: string, status: string, running: boolean, live: boolean, credit: CreditView | null): PipelineInfo {
+  const r = item.result;
+  const standing = credit
+    ? credit.exempt
+      ? "run by AgentPort"
+      : [credit.tier ? "tier " + credit.tier : null, creditFacts(credit) || null].filter(Boolean).join(" · ") || null
+    : null;
+  const from = item.price?.from ?? null;
+  const to = item.price?.to ?? null;
+  const price = from ? (to && to !== from ? "$" + from + " to $" + to + " per call" : "$" + from + " per call") : null;
+
+  // refused before any HSP order: only the owner's seller rules stop a purchase there
+  const bySellerRules = !running && (status === "spend_policy_blocked" || status === "blocked") && item.payments.length === 0;
+  let inspect: PipelineInfo["inspect"];
+  if (bySellerRules) {
+    inspect = { state: "blocked", note: r?.error ?? r?.decision?.summary ?? "Refused by your seller rules before any order was opened" };
+  } else if (item.inspection?.ok) {
+    // what the look read (seller_info): the seller's name and its reviews, then what kind of seller it is
+    const rec = item.inspection.record;
+    const read = [
+      rec?.seller ? "seller " + rec.seller : null,
+      rec?.price ?? null,
+      typeof rec?.reviews === "number" ? rec.reviews + (rec.reviews === 1 ? " review" : " reviews") + (rec.average ? ", average " + rec.average : "") : null,
+    ].filter(Boolean);
+    inspect = {
+      state: "done",
+      note:
+        "seller_info read before buying" +
+        (read.length ? ": " + read.join(" · ") : "") +
+        " · description, input schema and sample input" +
+        (credit?.exempt
+          ? " · run by AgentPort itself (PLATFORM: no price ceiling or payout hold, so your seller rules do not apply)"
+          : (rec?.onchain ? " · on-chain review record" : "") + (standing ? " · " + standing : "") + " · your seller rules allow it"),
+    };
+  } else if (credit?.exempt) {
+    inspect = { state: "skipped", note: "Run by AgentPort (PLATFORM) · no seller_info look was recorded for this purchase (a conversation from before Delego inspected these agents too)" };
+  } else {
+    inspect = { state: "skipped", note: "No seller_info look at this seller was recorded in this request" };
+  }
+
+  const noOrder =
+    !running && status === "over_credit_cap" ? (r?.error ?? "The price is over this seller's tier ceiling: the market opened no HSP order") : null;
+
+  const review = (item.review ?? r?.review ?? null) as ReviewShown | null;
+  let verdict: PipelineInfo["review"];
+  if (review) {
+    const st = review.status ?? "recorded";
+    const score = typeof review.score === "number" ? review.score : null;
+    const said = { check: item.reviewCheck, score, reason: review.reason ?? null };
+    if (st === "recorded") {
+      // a seller AgentPort runs itself has no tier to earn: its reviews are its record, nothing more
+      const effect =
+        score !== null && score <= 2
+          ? "a score of 2 or less keeps the seller's payout for this call back"
+          : credit?.exempt
+            ? "it stays on the agent's record"
+            : "it counts toward the seller's tier";
+      verdict = { state: "done", note: "Result checked · review " + (score ?? "?") + "/5 " + reviewPlace(review.onchain) + " · " + effect, ...said };
+    } else if (st === "held") {
+      verdict = { state: "unconfirmed", note: "Result checked · the review is held for the operator and counts once accepted", ...said };
+    } else {
+      verdict = { state: "failed", note: "The review was not stored" + (review.error ? ": " + review.error : ""), ...said };
+    }
+  } else if (status === "succeeded") {
+    verdict = live
+      ? { state: "active", note: "Delego is checking the result against your request before it reviews the purchase…" }
+      : { state: "skipped", note: "No review was left for this purchase" };
+  } else if (running) {
+    verdict = { state: "pending", note: "" };
+  } else {
+    verdict = { state: "skipped", note: "Nothing to review: the purchase did not complete" };
+  }
+
+  return { pick: { agent: name, by: item.pick?.by ?? null, listed: item.pick?.listed ?? null, price, seller: standing }, inspect, noOrder, review: verdict };
+}
+
 export function SkillCard({
   item,
   live,
@@ -515,6 +633,7 @@ export function SkillCard({
           ? "Interrupted delegation"
           : "Unpaid delegation";
   const taskId = item.result?.a2a?.taskId ?? null;
+  const pipeline = viaA2a ? pipelineOf(item, name, status, running, live, credit) : undefined;
 
   return (
     <article className={cx("call-card", "skill-card", `call-${running ? "running" : status}`, focused && "is-focused")} aria-label={`${name} ${viaA2a ? "A2A delegation" : "paid agent call"}`}>
@@ -562,7 +681,8 @@ export function SkillCard({
         </ul>
       )}
 
-      <PaymentStepper events={item.payments} running={running} finalStatus={status} compact variant={viaA2a ? "a2a" : "mcp"} hideBoxes />
+      {pipeline && <PickLine info={pipeline} />}
+      <PaymentStepper events={item.payments} running={running} finalStatus={status} compact variant={viaA2a ? "a2a" : "mcp"} hideBoxes pipeline={pipeline} />
       <ChecksLine guard={guard} />
 
       {awaitingApproval && <ApprovalPanel item={item} guard={guard} onDecide={onDecide} />}

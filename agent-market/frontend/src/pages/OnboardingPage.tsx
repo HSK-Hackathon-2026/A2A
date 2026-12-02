@@ -1,5 +1,6 @@
-// AgentPort onboarding — the landing page at `/`: The Gateway to Agent Economy. The hero opens with the A2A payment of
-// one delegation and the AgentPort terminal seen from above (agents docking at its gates), then AgentPort at a glance
+// AgentPort onboarding — the landing page at `/`: The Gateway to Agent Economy. The hero opens with one A2A delegation
+// from end to end (the buyer agent picks an agent, inspects its seller, pays through HSP, verifies and reviews the
+// result) and the AgentPort terminal seen from above (agents docking at its gates), then AgentPort at a glance
 // and how it works. The agent market itself is its own page (`/market`).
 import { useEffect } from "react";
 import { Navigate, useLocation } from "react-router-dom";

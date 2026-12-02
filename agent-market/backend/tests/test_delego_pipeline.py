@@ -53,11 +53,13 @@ def tool_payloads(messages: list[dict]) -> list[dict]:
     return out
 
 
-def review_last(score, reason: str):
-    """Review the purchase whose result came back last, by the invocation id the tool result gave."""
+def review_last(score, reason: str, check: str | None = None):
+    """Review the purchase whose result came back last, by the invocation id the tool result gave. ``check``: the
+    model's own note on what it compared, as the review tool asks for it first."""
     def turn(messages, tools):
         bought = [p for p in tool_payloads(messages) if p.get("status") == "succeeded"]
-        return _result(calls=[("review", {"invocation_id": bought[-1]["invocation_id"], "score": score, "reason": reason})])
+        args = {"invocation_id": bought[-1]["invocation_id"], "score": score, "reason": reason}
+        return _result(calls=[("review", {"check": check, **args} if check else args)])
     return turn
 
 
@@ -221,14 +223,23 @@ def test_an_honest_seller_is_inspected_bought_and_reviewed(stack):
 def test_a_wrong_answer_is_reviewed_low(stack):
     model = Scripted(call("seller_info", agent_id="quick_sum"),  # the tool-name form of the id is understood
                      call("delegate_quick_sum", numbers=[10, 20, 30]),
-                     review_last(1, "The sum of 10, 20 and 30 is 60, but the agent returned 30."),
+                     review_last(1, "The sum of 10, 20 and 30 is 60, but the agent returned 30.",
+                                 check="10 + 20 + 30 = 60,  the agent returned 30: wrong"),
                      say("The seller answered 30, which is wrong: the sum is 60."))
     ev = run(stack, model, "Add up 10, 20 and 30")["events"]
     assert of(ev, "tool_result", tool="seller_info")[0]["agent_id"] == "quick-sum"
-    res = of(ev, "tool_result", call_id=paid_calls(ev)[0]["call_id"])[0]
+    # what the chat draws the delegation's pipeline from (pick → inspect → pay → verify · review): out of how many
+    # listed agents this one was picked, by what, and that its seller was inspected in this request
+    bought = paid_calls(ev)[0]
+    cards = of(ev, "a2a", method="agent-cards", direction="in")[0]["payload"]
+    assert bought["listed"] == len(cards) > 1 and bought["picked_by"] == Scripted.model and bought["inspected"] is True
+    res = of(ev, "tool_result", call_id=bought["call_id"])[0]
     assert res["status"] == "succeeded" and res["result"]["sum"] == 30
     rv = of(ev, "review")[0]
     assert rv["score"] == 1 and rv["status"] == "recorded"
+    # the model's note on what it compared rides on the review event (shown on the card), and is not stored
+    assert rv["check"] == "10 + 20 + 30 = 60, the agent returned 30: wrong"
+    assert "returned 30: wrong" not in json.dumps(review_row(stack, res["invocation_id"]))
     assert "What is the fee" not in tool_payloads(model.seen[2])[-1]["next"] and "Add up 10, 20 and 30" in tool_payloads(
         model.seen[2])[-1]["next"]  # the result is judged against this request
     assert review_row(stack, res["invocation_id"])["score"] == 1
@@ -353,6 +364,13 @@ def test_a_seller_below_the_policys_tier_is_refused_before_any_order(stack):
         # only the translation (run by the market itself) opened an order and a guard decision
         assert (after[0] - before[0], after[2] - before[2]) == (1, 1)
         assert purchases(ev, "translator-lite")[0]["status"] == "succeeded"
+        # both were looked at (seller_info) before the purchase was tried: the outside seller by the model, the
+        # agent AgentPort runs itself by Delego, which then bought it in the same step
+        assert [(c["agent_id"], c["inspected"]) for c in paid_calls(ev)] == [("quick-sum", True), ("translator-lite", True)]
+        looks = of(ev, "tool_result", tool="seller_info")
+        assert [e["agent_id"] for e in looks] == ["quick-sum", "translator-lite"]
+        assert looks[1]["record"]["seller"] == "TransLite" and looks[1]["record"]["reviews"] is not None
+        assert looks[0]["record"]["seller"] == "QuickAnswers" and looks[0]["credit"]["tier"] == "NEW"
     finally:
         assert demo.post("/api/v1/me/guard/policy/reset").status_code == 200
 
@@ -390,6 +408,7 @@ def test_without_a_model_the_fallback_buys_and_writes_no_review(stack):
     rec = out["result"]["calls"][0]
     assert rec["status"] == "succeeded" and rec["review"] is None and rec["review_skipped"] == "Not reviewed: no model"
     assert "Not reviewed: no model." in answer(out["events"]) and not of(out["events"], "review")
+    assert paid_calls(out["events"])[0]["picked_by"] == "rule-based fallback"  # the request's wording chose, not a model
 
 
 def test_the_model_going_away_after_a_purchase_does_not_buy_again(stack, monkeypatch):

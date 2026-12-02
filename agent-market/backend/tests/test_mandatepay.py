@@ -270,7 +270,8 @@ def test_openai_agent_model_stream_fallback(stack):
     assert "tool_call" in types and "tool_result" in types and "payment" in types, types
     assert any(e["type"] == "a2a" and e.get("method") == "agent-cards" for e in events)       # Delego discovers over A2A
     assert any(e["type"] == "a2a" and e.get("method") == "message/send" for e in events)
-    assert next(e for e in events if e["type"] == "tool_result")["a2a"]["state"] == "completed"
+    # the free seller_info look comes first; the purchase's result is the one that is not free
+    assert next(e for e in events if e["type"] == "tool_result" and not e.get("free"))["a2a"]["state"] == "completed"
     assert "Total paid" in content
     assert summary and summary["receipts"] and float(summary["totalUsd"]) > 0
     assert summary["budget"]["limit_usd"] == "0.30"

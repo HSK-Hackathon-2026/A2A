@@ -232,6 +232,64 @@
   }
 }
 
+/* ---------------------------------------------------------------- the A2A pipeline: eight steps under three phases */
+.rail-wrap {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rail-phases {
+  display: grid;
+  column-gap: 6px;
+  min-width: 0;
+}
+
+.rail-phase {
+  min-width: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-3);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 750;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.2s, border-color 0.2s, color 0.2s;
+}
+
+.rail-phase.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-soft-2);
+  color: var(--accent-700);
+}
+
+.rail-phase.is-done {
+  background: var(--success-soft);
+  border-color: #c4ebd6;
+  color: var(--success-ink);
+}
+
+.rail-phase.is-blocked {
+  background: var(--danger-soft);
+  border-color: #f6c9cd;
+  color: var(--danger-ink);
+}
+
+/* eight steps leave no room for the long labels: the short ones show, the long ones are in the tooltip and the list */
+.pay-rail-dense .rail-label-long {
+  display: none;
+}
+
+.pay-rail-dense .rail-label-short {
+  display: inline;
+}
+
 /* ---------------------------------------------------------------- step list */
 .step-list {
   list-style: none;

@@ -163,7 +163,10 @@ def test_chat_fallback_buys_skill(stack):
         time.sleep(0.3)
     types = [e["type"] for e in events]
     assert "tool_result" in types and "assistant" in types and "spend" in types, types
-    call = next(e for e in events if e["type"] == "tool_result")
+    # the agent is looked at first (seller_info, free), also without a model and for an agent AgentPort runs itself
+    look, call = [e for e in events if e["type"] == "tool_result"]
+    assert (look["tool"], look["agent_id"], look["free"], look["status"]) == ("seller_info", "translator", True, "done")
+    assert look["record"]["seller"] and next(e for e in events if e["type"] == "tool_call" and e.get("paid"))["inspected"] is True
     assert call["status"] == "succeeded" and call["agent_id"] == "translator" and call["mode"] == "a2a"
     assert call["receipt"]["txHash"].startswith("0x") and call["a2a"]["paymentStatus"] == "payment-completed"
     assert any(e["type"] == "a2a" and e.get("method") == "agent-cards" for e in events)    # Delego delegates over A2A

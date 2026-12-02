@@ -20,6 +20,7 @@ import type {
   PaymentEvent,
   ReviewBrief,
   ReviewChatEvent,
+  SellerRecord,
   SpendItem,
   TokenUsage,
   ToolCallEvent,
@@ -67,6 +68,27 @@ export interface SkillItem {
   credit: CreditBrief | null;
   /** the review Delego wrote for this purchase (from a `review` event or the call record) */
   review: ReviewBrief | ReviewChatEvent | null;
+  /** how this agent came to be chosen: out of how many listed agents, and by what (the model, or the fallback) */
+  pick: PickInfo | null;
+  /** the `seller_info` look at this agent's seller made earlier in the same request (null: none was made) */
+  inspection: SellerCheck | null;
+  /** what the model says it compared or recomputed before it reviewed the result */
+  reviewCheck: string | null;
+  at: string | null;
+}
+
+export interface PickInfo {
+  /** agents listed in the A2A registry when the choice was made */
+  listed: number | null;
+  /** the model's name, or "rule-based fallback" */
+  by: string | null;
+}
+
+export interface SellerCheck {
+  ok: boolean;
+  credit: CreditBrief | null;
+  /** what the look read: the seller's name, the price, its reviews (conversations from before this was sent: null) */
+  record: SellerRecord | null;
   at: string | null;
 }
 
@@ -137,6 +159,14 @@ export interface ChatState {
   counter: number;
   /** call ids of free tool calls (`run:call` → tool), so their results do not open a delegation card */
   freeCalls: Record<string, string>;
+  /** agents the A2A registry listed for a run (`run` → count), from its Agent Card lookup */
+  listed: Record<string, number>;
+  /** the model that made the latest step of a run (`run` → model) */
+  models: Record<string, string>;
+  /** sellers looked at with `seller_info` in a run (`run:agent` → what came back) */
+  sellerChecks: Record<string, SellerCheck>;
+  /** the model's note on what it verified, from its `review` tool call (`run:invocation` → text) */
+  reviewChecks: Record<string, string>;
 }
 
 export const EMPTY_STATE: ChatState = {
@@ -148,6 +178,10 @@ export const EMPTY_STATE: ChatState = {
   budget: null,
   counter: 0,
   freeCalls: {},
+  listed: {},
+  models: {},
+  sellerChecks: {},
+  reviewChecks: {},
 };
 
 // ------------------------------------------------------------------ labels
@@ -281,6 +315,10 @@ function draftOf(s: ChatState): Draft {
     runs: s.runs.slice(),
     lastSeq: { ...s.lastSeq },
     freeCalls: { ...(s.freeCalls ?? {}) },
+    listed: { ...(s.listed ?? {}) },
+    models: { ...(s.models ?? {}) },
+    sellerChecks: { ...(s.sellerChecks ?? {}) },
+    reviewChecks: { ...(s.reviewChecks ?? {}) },
     now: Date.now(),
   };
 }
@@ -352,6 +390,9 @@ function upsertSkill(d: Draft, runKey: string, callId: string, init: Partial<Ski
     legacy: null,
     credit: null,
     review: null,
+    pick: null,
+    inspection: null,
+    reviewCheck: null,
     at: null,
     ...init,
   };
@@ -428,6 +469,7 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
       addEntry(d, runKey, { kind: "status", title: ev.text, at });
       break;
     case "a2a":
+      if (ev.method === "agent-cards" && ev.direction === "in" && Array.isArray(ev.payload)) d.listed[runKey] = ev.payload.length;
       addEntry(d, runKey, {
         kind: "a2a",
         callId: ev.call_id ?? null,
@@ -458,6 +500,7 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
       });
       break;
     case "llm": {
+      if (ev.model) d.models[runKey] = ev.model;
       const names = (ev.tool_calls ?? []).map((c) => c.name);
       addEntry(d, runKey, {
         kind: "llm",
@@ -480,6 +523,9 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
       if (ev.paid === false || FREE_TOOLS.has(ev.tool)) {
         d.freeCalls[`${runKey}:${callId}`] = ev.tool;
         const who = ev.agent_id ?? (typeof ev.arguments?.agent_id === "string" ? ev.arguments.agent_id : null);
+        if (ev.tool === "review" && typeof ev.arguments?.check === "string" && typeof ev.arguments?.invocation_id === "string") {
+          d.reviewChecks[`${runKey}:${ev.arguments.invocation_id}`] = ev.arguments.check;
+        }
         const text =
           ev.tool === "seller_info"
             ? `🔎 Checked the seller${who ? ` of ${who}` : ""}${ev.credit?.tier ? ` · tier ${ev.credit.tier}` : ""}`
@@ -509,6 +555,9 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
         protocol: ev.protocol ?? s.protocol,
         agentUrl: ev.agent_url ?? s.agentUrl,
         credit: ev.credit ?? s.credit,
+        // conversations recorded before the event carried these are read from the run's earlier events
+        pick: { listed: ev.listed ?? d.listed[runKey] ?? null, by: ev.picked_by ?? d.models[runKey] ?? null },
+        inspection: (ev.agent_id ? d.sellerChecks[`${runKey}:${ev.agent_id}`] : undefined) ?? s.inspection,
         at: s.at ?? at,
       }));
       d.status = ev.protocol === "a2a" ? "Delegating over A2A…" : "Calling a paid agent…";
@@ -568,6 +617,9 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
       if (d.freeCalls[`${runKey}:${callId}`] || FREE_TOOLS.has(ev.tool)) {
         // seller_info answers with the seller's credit: complete the note written at tool_call time
         const cv = creditView(ev.credit);
+        if (ev.agent_id && (ev.tool === "seller_info" || d.freeCalls[`${runKey}:${callId}`] === "seller_info")) {
+          d.sellerChecks[`${runKey}:${ev.agent_id}`] = { ok: ev.status !== "error" && !ev.error, credit: ev.credit ?? null, record: ev.record ?? null, at };
+        }
         if (cv?.tier && (ev.tool === "seller_info" || d.freeCalls[`${runKey}:${callId}`] === "seller_info")) {
           const ni = d.items.findIndex((it) => it.key === `${runKey}:n:${callId}`);
           const who = ev.title ?? ev.agent_id ?? null;
@@ -644,7 +696,11 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
           }
         }
       }
-      if (i >= 0) d.items[i] = { ...(d.items[i] as SkillItem), review: ev };
+      if (i >= 0) {
+        const card = d.items[i] as SkillItem;
+        const noted = ev.check ?? (ev.invocation_id ? d.reviewChecks[`${runKey}:${ev.invocation_id}`] : undefined) ?? card.reviewCheck;
+        d.items[i] = { ...card, review: ev, reviewCheck: noted ?? null };
+      }
       const info = REVIEW_STATUS[ev.status] ?? { label: `Review ${ev.status}`, tone: "neutral" as Tone };
       addEntry(d, runKey, {
         kind: "review",
