@@ -21,6 +21,9 @@ PROTOCOL_VERSION = "2025-06-18"
 TOOLS = ("get_chain_config", "create_order", "get_order", "prepare_payment", "finalize_payment", "estimate_fee",
          "submit_payment", "query_payment")
 QUOTE_EXPIRED = 30043  # quote older than 5 minutes, or network / asset / payTo differ from the order
+# The QA gateway's answer to get_order and query_payment once an order's time (its cart_expiry) is over, for paid and
+# unpaid orders alike and whichever id is asked with: "gateway code 10003: payment timeout" (seen 2026-12-02)
+PAYMENT_TIMEOUT = 10003
 
 
 class HspMcpError(Exception):

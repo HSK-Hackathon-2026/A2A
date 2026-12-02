@@ -115,6 +115,15 @@ Rules for both:
   own agents. One account can have up to 5 unpaid orders open.
 - A paid order nobody redeems is found by the sweep (every 30 s, orders older than 15 minutes) and refunded
   (custodial) or queued for the operator (external).
+- HSP QA stops answering about an order once its time is over: `get_order` and `query_payment` return `gateway code
+  10003: payment timeout`, for paid and unpaid orders alike and whichever id is asked with (seen 2026-12-02; a new
+  order is answered normally at the same moment). The sweep takes that refusal as an answer about that one order,
+  not as "HSP is down": the order counts as asked and the round goes on, so one such order cannot hold up the
+  others. When no signature can land any more it is closed on HSP's last answer: not paid → `expired`, failed →
+  `failed`. If HSP's last answer was neither (a payment under way, or no answer ever), the order is closed as
+  `unanswered` and listed for the operator, because nobody here can tell whether money moved. (Before 2026-12-02 the
+  refusal ended the round with the order still first in line: that order was asked every 30 seconds for ever and no
+  order behind it was looked at again.)
 - The fields of the payment-complete response follow the HSP server's tool schema. The 2026-12-01 live runs
   (sections 3 and 8) passed this comparison; if the shape ever differs, it fails on the side of not running the
   seller.
@@ -536,6 +545,13 @@ This is not "standards compliance" but a response to the threats the lists below
   cap (`Expected.max_fee_usd`, $0.50) more than its price: past the per-payment limit, the approval threshold, the
   new-seller cap, or what was left of the daily, monthly or conversation budget. It is counted in the budget, so
   the next payment is weighed against the real total, but the cap itself is not an owner setting yet.
+- (Added 2026-12-02.) HSP QA no longer answers about an order after its time (see section 1.1: `gateway
+  code 10003: payment timeout`). Two things follow. A payment that lands after the sweep's last answered question
+  about an order (with the market running, at most one round, 30 seconds, before HSP stops answering) is not seen
+  by the market; the paying Spend Guard still sees its own signature used on the chain. And a refund asked for
+  after that time cannot be sent by the guard: its reference check asks HSP for the original payment and gets the
+  same refusal, so a refund decided later (a bad-review dispute, for instance) is refused (`REFERENCE_CHECK`) and
+  is the operator's to make by hand. Keeping the guard's own verified record of a payment for this is not built.
 - If the operator retries a `stuck` on-chain record, a new transaction goes out while the earlier one is still
   pending (it is not replaced with the same nonce and a higher fee).
 - The market assumes it runs as a single process. The locks are inside the process, and one process owns

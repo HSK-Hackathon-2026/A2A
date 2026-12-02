@@ -147,3 +147,69 @@ def test_a_paid_retry_that_times_out_is_unconfirmed_and_collectable(stack):
         assert len(stack["hsp"].submitted) == submitted + 1  # paid once
     finally:
         market._execute = original
+
+
+def test_an_order_hsp_no_longer_answers_about_does_not_hold_up_the_rest(stack):
+    """HSP QA stops answering about an order once its time is over: get_order and query_payment answer "gateway code
+    10003: payment timeout", for paid and unpaid orders alike. One such order must not stay at the head of the queue
+    and end every round: the orders behind it are still looked at (a paid one refunded, a dead one closed), and the
+    silent order itself is closed on HSP's last answer once no signature can land any more."""
+    hsp, db = STATE["hsp"], STATE["market"].db
+
+    def row(o: dict) -> dict:
+        return db.one("SELECT status, hsp_status, checked_at FROM mcp_orders WHERE invocation_id = ?",
+                      (o["invocation_id"],))
+
+    def rounds(n: int) -> list:
+        return [d for _ in range(n) for d in sweep()]
+
+    rounds(4)  # what the tests above left open has been asked, and what was dead is closed
+    silent, late, dead = order(4000), order(4001), order(4002)
+    age(silent["invocation_id"], 45)  # its 30 minutes are over; a signature could still land, so it stays open
+    age(dead["invocation_id"], 40)
+    age(late["invocation_id"], 20, expired=False)  # still payable
+    sweep()  # HSP still answers about all three: nothing paid, all stay open
+    assert [(row(o)["status"], row(o)["hsp_status"]) for o in (silent, late, dead)] == [("open", "payment-required")] * 3
+
+    hsp.timed_out.add(silent["flow_id"])  # from now on: "gateway code 10003: payment timeout"
+    assert self_pay(stack, late, STATE["key"], STATE["payer"]) == "settled"  # paid, and nobody comes for the result
+    age(dead["invocation_id"], 180)  # past any signature's lifetime
+    before, asked = usdc(stack, STATE["payer"]), row(silent)["checked_at"]
+    done = rounds(4)
+    mine = [d for d in done if d["invocation_id"] == late["invocation_id"]]
+    assert mine and mine[0]["refund"]["status"] == "executed", done  # found behind the silent order, and refunded
+    assert usdc(stack, STATE["payer"]) == before + Decimal("0.55")
+    assert row(dead)["status"] == "expired"
+    # the silent order: not closed while a signature for it could still land, and asked in turn like any other
+    assert row(silent)["status"] == "open" and row(silent)["checked_at"] > asked
+
+    age(silent["invocation_id"], 180)
+    rounds(4)
+    closed = row(silent)
+    assert (closed["status"], closed["hsp_status"]) == ("expired", "payment-required")  # on HSP's last answer
+    assert STATE["market"].invocation(silent["invocation_id"])["status"] == "expired"
+    rounds(4)
+    assert row(silent)["checked_at"] == closed["checked_at"]  # closed: HSP is not asked about it any more
+
+
+def test_an_order_hsp_never_answered_about_is_left_to_the_operator(stack):
+    """HSP never said "not paid" about this order (the market was down, or HSP was, for the order's whole time) and
+    now refuses to say anything: whether money moved is not known here. It is not closed as expired like an order
+    HSP called unpaid; it is closed for the operator to look at, and not asked about again."""
+    hsp, db, rail = STATE["hsp"], STATE["market"].db, stack["app"].state.mcp_rail
+    unknown = order(5000)
+    hsp.timed_out.add(unknown["flow_id"])  # the sweep's first question already gets "payment timeout"
+    age(unknown["invocation_id"], 180, expired=False)
+    for _ in range(4):
+        assert sweep() == []
+    row = db.one("SELECT status, hsp_status, checked_at FROM mcp_orders WHERE invocation_id = ?",
+                 (unknown["invocation_id"],))
+    assert (row["status"], row["hsp_status"]) == ("unanswered", None)
+    inv = STATE["market"].invocation(unknown["invocation_id"])
+    assert inv["status"] == "expired" and "whether it was paid is not known" in inv["error"]
+    listed = [r for r in rail.attention() if r["invocation_id"] == unknown["invocation_id"]]
+    assert listed and listed[0]["order_status"] == "unanswered" and "payment timeout" in listed[0]["error"]
+    for _ in range(4):
+        sweep()
+    assert db.scalar("SELECT checked_at FROM mcp_orders WHERE invocation_id = ?",
+                     (unknown["invocation_id"],)) == row["checked_at"]  # closed: not asked about again

@@ -89,7 +89,8 @@ ORDER_COLUMNS = (("attribution_verified", "INTEGER"), ("expires_at", "TEXT"), ("
                  ("paid_at", "TEXT"), ("released_at", "TEXT"), ("checked_at", "REAL"))
 # mcp_orders.status: open → paid (HSP reported the payment of this order), or closed for good: expired (nobody paid
 # it within its time and a signature's lifetime), failed (HSP reported payment-failed), mismatch (HSP reports a
-# payment that is not this order's, e.g. from another wallet: the operator's, see attention())
+# payment that is not this order's, e.g. from another wallet: the operator's, see attention()), unanswered (HSP
+# stopped answering about it before it said "not paid" or "failed": also the operator's, see _unanswered())
 ACCOUNT_REQUIRED = {"error": "account_required",
                     "message": "Paid calls need an account: sign in, or send a Bearer API token with the pay scope"}
 
@@ -306,14 +307,15 @@ class McpRail:
 
     def attention(self) -> list[dict[str, Any]]:
         """What the operator has to look at: paid calls that failed or were never collected and whose refund did
-        not go out by itself, runs that were cut off, and sales whose money has not been moved to the treasury."""
+        not go out by itself, runs that were cut off, orders closed without knowing whether money moved for them
+        (mismatch, unanswered), and sales whose money has not been moved to the treasury."""
         rows = self.db.query(
             "SELECT o.flow_id, o.invocation_id, o.payer, o.amount_usd, o.network, o.coin, o.tx_hash, "
             "o.status AS order_status, o.hsp_status, i.status AS call_status, i.error, i.refund, i.agent_id, "
             "i.created_at, l.status AS ledger_status FROM mcp_orders o JOIN invocations i ON i.id = o.invocation_id "
             "LEFT JOIN ledger l ON l.invocation_id = i.id "
             "WHERE (o.status = 'paid' AND i.status IN ('failed', 'running', 'unredeemed', 'refund_failed')) "
-            "OR o.status = 'mismatch' OR l.status = 'rail' ORDER BY i.created_at")
+            "OR o.status IN ('mismatch', 'unanswered') OR l.status = 'rail' ORDER BY i.created_at")
         return [{**r, "refund": loads(r.get("refund"), None)} for r in rows]
 
     # ------------------------------------------------------------------ payment
@@ -458,7 +460,8 @@ class McpRail:
         a client that crashed): refunded when the guard holds the receiving key, else put in the operator's queue.
         Asks HSP, never the buyer. Unpaid orders past their time expire (the call), and once no signature can land
         any more they are closed (the order) and never asked about again. Each round asks the orders asked least
-        recently, so old unpaid orders cannot keep newer ones from being looked at."""
+        recently, so old unpaid orders cannot keep newer ones from being looked at. An order HSP refuses to answer
+        about counts as asked too and the round goes on (see ``_unanswered``); only no answer at all ends a round."""
         cutoff = iso(now() - timedelta(seconds=older_than_sec))
         out: list[dict[str, Any]] = []
         rows = self.db.query(
@@ -475,8 +478,11 @@ class McpRail:
                 try:
                     answer = await self._query(o)
                 except Exception as e:  # noqa: BLE001 - not known now: asked again on the next sweep
+                    if isinstance(e, HspMcpError) and e.kind == "tool":
+                        self._unanswered(o, inv, e)  # HSP is there and says nothing about this one order
+                        continue
                     log.info("sweep: HSP not reachable for %s (%s)", o["flow_id"], e)
-                    break
+                    break  # no answer at all: the same for every order
                 hsp_status = answer.get("status")
                 self.db.update("mcp_orders", "flow_id", o["flow_id"], {"hsp_status": hsp_status, "updated_at": iso_now(),
                                                                        "checked_at": time.time()})
@@ -510,6 +516,35 @@ class McpRail:
                         self.db.update("invocations", "id", o["invocation_id"], {"status": "expired",
                                                                                 "completed_at": iso_now()})
         return out
+
+    def _unanswered(self, o: dict[str, Any], inv: dict[str, Any], e: Exception) -> None:
+        """HSP answered the sweep's question about this order with a refusal. HSP QA does that for every order whose
+        time is over, paid or not ("gateway code 10003: payment timeout"), so it is no sign that HSP is down and
+        nothing a later round will get a better answer to. The order counts as asked (it goes to the back of the
+        queue instead of ending every round at the head of it) and, once no signature can land any more, is closed
+        on what HSP last said while it still answered: nothing paid → expired, payment failed → failed. If HSP's
+        last word was anything else (a payment under way, or it never answered at all), nobody here can tell
+        whether money moved: the order is closed as "unanswered", which puts it in the operator's list."""
+        self.db.update("mcp_orders", "flow_id", o["flow_id"], {"checked_at": time.time()})
+        last, expires = o.get("hsp_status"), o.get("expires_at") or ""
+        past_expiry = bool(expires) and expires < iso(now())
+        past_late = bool(expires) and expires < iso(now() - timedelta(seconds=LATE_PAYMENT_SEC))
+        unpaid = last in ("payment-required", "payment-failed")
+        if not past_late:
+            if past_expiry and (unpaid or last is None) and inv["status"] == "payment_required":
+                self.db.update("invocations", "id", o["invocation_id"], {"status": "expired", "completed_at": iso_now()})
+            log.debug("sweep: HSP does not answer about %s (%s); last status %s", o["flow_id"], e, last)
+            return
+        if unpaid:
+            self._close(o, inv, "failed" if last == "payment-failed" else "expired")
+        else:
+            self.db.update("mcp_orders", "flow_id", o["flow_id"], {"status": "unanswered", "updated_at": iso_now()})
+            self.db.update("invocations", "id", o["invocation_id"], {
+                **({"status": "expired", "completed_at": iso_now()} if inv["status"] == "payment_required" else {}),
+                "error": f"HSP no longer answers about this order ({e}) and its last answer was "
+                         f"{last or 'none at all'}: whether it was paid is not known. Look for a transfer from the "
+                         "payer on the payment chain, and refund it by hand if there is one"})
+        log.info("sweep: order %s closed (HSP no longer answers about it: %s; last status %s)", o["flow_id"], e, last)
 
     def _close(self, o: dict[str, Any], inv: dict[str, Any], status: str) -> None:
         """Nothing was paid and nothing can be any more: the order is closed and the sweep stops asking about it."""

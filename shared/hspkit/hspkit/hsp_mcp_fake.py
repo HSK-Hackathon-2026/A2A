@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 
 from .canonical import hash_canonical, to_units
-from .hsp_mcp import QUOTE_EXPIRED, TOOLS
+from .hsp_mcp import PAYMENT_TIMEOUT, QUOTE_EXPIRED, TOOLS
 from .mandate import recover_typed_data
 from .networks import PERMIT2_ADDRESS, X402_METHOD
 from .util import iso, new_id, now
@@ -49,9 +49,10 @@ _STATUSES = ("payment-submitted", "payment-processing", "payment-included", "pay
 
 
 class ToolError(Exception):
-    def __init__(self, code: int, msg: str):
+    def __init__(self, code: int, msg: str, *, text: str | None = None):
         super().__init__(msg)
         self.code = code
+        self.text = text  # the answer's text as the server sends it, when it is not the usual {"code", "msg"} JSON
 
 
 class FakeHspMcp:
@@ -68,6 +69,10 @@ class FakeHspMcp:
         self.expire_session_once = False
         self.multiline_sse = False
         self.forbidden = False  # True → answer like Cloudflare does for an IP that is not allow-listed
+        # flow ids whose time is over. HSP QA stops answering about such an order, paid or not, whether it is asked
+        # by flow_id or by payment_request_id: get_order and query_payment answer "gateway code 10003: payment
+        # timeout" (seen 2026-12-02: from the order's cart_expiry on)
+        self.timed_out: set[str] = set()
         self._session_no = 1
         self.transport = httpx.MockTransport(self._handle)
 
@@ -100,7 +105,8 @@ class FakeHspMcp:
                 out = getattr(self, f"_{name}")(**args)
                 result = {"content": [{"type": "text", "text": json.dumps(out)}], "structuredContent": out}
             except ToolError as e:
-                result = {"isError": True, "content": [{"type": "text", "text": json.dumps({"code": e.code, "msg": str(e)})}]}
+                text = e.text or json.dumps({"code": e.code, "msg": str(e)})
+                result = {"isError": True, "content": [{"type": "text", "text": text}]}
             if fault == "drop":
                 raise httpx.ReadTimeout("no reply", request=request)
             if fault == "error":  # the tool ran, and the server still answers with an error
@@ -119,7 +125,12 @@ class FakeHspMcp:
     def _order(self, flow_id: str) -> dict[str, Any]:
         if flow_id not in self.orders:
             raise ToolError(40004, "order not found")
+        self._in_time(flow_id)
         return self.orders[flow_id]
+
+    def _in_time(self, flow_id: str) -> None:
+        if flow_id in self.timed_out:
+            raise ToolError(PAYMENT_TIMEOUT, "payment timeout", text=f"gateway code {PAYMENT_TIMEOUT}: payment timeout")
 
     def _tokens(self) -> list[dict[str, Any]]:
         tokens = copy.deepcopy(CHAIN_CONFIG["tokens"])
@@ -273,6 +284,7 @@ class FakeHspMcp:
             (x for x in self.orders.values() if x["payment_request_id"] == payment_request_id), None)
         if o is None:
             raise ToolError(40004, "order not found")
+        self._in_time(o["flow_id"])
         if o["status"] in _STATUSES:  # each query moves a submitted payment one step towards finality
             o["status"] = _STATUSES[min(o["queries"], len(_STATUSES) - 1)]
             o["queries"] += 1
