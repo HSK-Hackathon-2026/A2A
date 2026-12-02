@@ -222,11 +222,14 @@ def sandbox_profile(workdir: str) -> str:
     Python runtime and the run's temporary directory. Uploaded code runs as the market's user: without this it
     could read the wallet keys the market keeps on disk."""
     deny = ["/Users", "/Volumes", "/private/var/root", "/home", os.path.realpath(str(Path(__file__).resolve().parents[2]))]
-    gateway = Path(__file__).resolve().parents[3] / "hsp-gateway-sandbox"  # its .secrets holds the relayer key
-    if gateway.is_dir():
-        deny.append(os.path.realpath(str(gateway)))
+    # the whole checkout (agent-market/.secrets, contracts' deployment keys, the buyer logs), wherever it lives
+    deny.append(os.path.realpath(str(Path(__file__).resolve().parents[3])))
     if os.environ.get("DATA_DIR"):
         deny.append(os.path.realpath(os.environ["DATA_DIR"]))
+    # key files the operator points the market at (gas key, review attester key): their directories
+    for var in ("CHAIN_GAS_KEY_FILE", "REVIEW_ATTESTER_KEY_FILE"):
+        if os.environ.get(var):
+            deny.append(os.path.realpath(os.path.dirname(os.path.abspath(os.path.expanduser(os.environ[var])))))
     allow = {os.path.realpath(p) for p in (sys.prefix, sys.base_prefix, sys.exec_prefix,
                                            os.path.dirname(os.path.realpath(sys.executable)), workdir)}
     return (SANDBOX_PROFILE

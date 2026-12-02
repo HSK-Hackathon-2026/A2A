@@ -1,4 +1,4 @@
-"""AgentPort core: registry, price lists, x402/HSP paid invocation, execution, refunds, settlement."""
+"""AgentPort core: registry, price lists, paid invocation on the HSP MCP rail, execution, refunds, settlement."""
 from __future__ import annotations
 
 import asyncio
@@ -11,30 +11,29 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-import httpx
 from fastapi import HTTPException
 from hspkit.canonical import fmt_amount, to_decimal
+from hspkit.chain import ChainError
 from hspkit.db import Database, dumps, loads
 from hspkit.guard_client import ApprovalPending, GuardError, PaymentBlocked
 from hspkit.llm import LlmClient
+from hspkit.rail import DEFAULT_MERCHANT
 from hspkit.runtime import HspRuntime
-from hspkit.util import iso, iso_now, new_id, now, parse_iso
+from hspkit.util import iso, iso_now, new_id, now
 from hspkit.x402 import request_fingerprint
 
 from . import pricing
 from .agents import BUILTIN_AGENTS, PROVIDERS, AgentContext
-from .agents.builtin import AgentInputError, offline_mode
+from .agents.builtin import offline_mode
 from .http_agent import HttpAgentError, call_http_agent, validate_endpoint
 from .sandbox_runner import check_code, run_python_agent
 
 log = logging.getLogger("agent_market")
 
-MERCHANT_KEY = "market"                    # internal id: treasury wallet, webhook path (never changes)
-# HSP merchant (display) name on Cart Mandates, receipts and spend policies. Live mode can follow the name onboarded at
-# HashKey with HSP_MERCHANT_NAME. Earlier names are migrated: the gateway record is renamed, policies carried over.
-MERCHANT_NAME = "AgentPort"
-LEGACY_MERCHANT_NAMES = ("Agent Market",)
-MERCHANT_PREFIX = "AP"                     # Cart Mandate / payment request ids: AP-…, payment ids: ap_…
+# The team name HSP attributes the market's payments to (``HSP_MCP_MERCHANT``; this is only the default, the running
+# value is ``rail.merchant``). Names the market used before are carried over in stored spend policies at start-up.
+MERCHANT_NAME = DEFAULT_MERCHANT
+LEGACY_MERCHANT_NAMES = ("Agent Market", "AgentPort")
 MAX_INPUT_BYTES = 64_000
 DEFAULT_FEE_RATE = "0.10"
 
@@ -59,6 +58,7 @@ class Market:
         self._locks: dict[str, asyncio.Lock] = {}
         self._settle_lock = asyncio.Lock()  # manual (admin) and automatic runs never settle the same entries twice
         self.reputation: Any = None  # reputation_service.Reputation, set by the app: price ceiling and payout hold
+        self.rail: Any = None        # mcp_rail.McpRail, set by the app: every paid call is an HSP order
         if "mode" not in {c["name"] for c in db.query("PRAGMA table_info(settlements)")}:
             db.execute("ALTER TABLE settlements ADD COLUMN mode TEXT")  # auto | manual
 
@@ -84,14 +84,19 @@ class Market:
         return self.provider(pid)  # type: ignore[return-value]
 
     async def sync_treasury_policy(self) -> None:
-        """Settlement payouts may only go to registered provider payout addresses."""
-        if not self.rt.guard or MERCHANT_KEY not in self.rt.treasuries:
-            return
+        """Settlement payouts may only go to registered provider payout addresses (treasury and receiving wallet)."""
         addrs = sorted({p["payout_address"].lower() for p in self.providers()})
-        try:
-            await self.rt.guard.set_policy(self.rt.treasuries[MERCHANT_KEY]["id"], {"allowed_recipients": addrs})
-        except GuardError as e:
-            log.warning("treasury policy sync failed: %s", e)
+        wallets = {w["id"] for w in (self.rt.treasury, self.rt.payee) if w}
+        for wid in wallets:
+            try:
+                await self.rt.guard.set_policy(wid, {"allowed_recipients": addrs})
+            except GuardError as e:
+                log.warning("treasury policy sync failed: %s", e)
+
+    @property
+    def custodial(self) -> bool:
+        """The guard holds the key of the rail's receiving address: refunds and payouts can go out by themselves."""
+        return self.rt.custodial
 
     # ================================================================ agents
     async def seed(self) -> None:
@@ -258,90 +263,28 @@ class Market:
                 r[k] = loads(r.get(k), None)
         return r
 
-    async def invoke(self, agent_id: str, input_: Any, payment_id: str | None, *, consumer: str | None = None,
+    async def invoke(self, agent_id: str, input_: Any, payment_id: str | None, *, user: dict[str, Any] | None,
+                     payer: str | None = None, consumer: str | None = None,
                      client: str = "api") -> tuple[int, dict[str, Any], dict[str, str]]:
+        """One paid call on the HSP MCP rail. Without ``payment_id``: open the HSP order and answer 402 with it.
+        With ``payment_id`` (the invocation id, or ``hsp-mcp:<flow_id>``): the same request again, after paying —
+        the input must be the paid one; the result comes once HSP reports the payment."""
         a = self.agent(agent_id)
         if a["status"] != "active":
             raise HTTPException(409, "This agent is disabled")
         input_ = self.validate_input(a, input_)
-        resource = f"/api/v1/agents/{agent_id}/invoke"
-        fp = request_fingerprint(agent_id, input_)
-        pw = self.rt.paywalls[MERCHANT_KEY]
+        if not user:
+            return 401, {"error": "account_required",
+                         "message": "Paid calls need an account: sign in, or send a Bearer API token with the pay scope"}, {}
         if payment_id:
-            inv = self.db.one("SELECT * FROM invocations WHERE payment_id = ?", (payment_id,))
+            inv_id = self.rail.find(payment_id)
+            inv = self.db.one("SELECT agent_id FROM invocations WHERE id = ?", (inv_id,)) if inv_id else None
             if not inv or inv["agent_id"] != agent_id:
                 return 402, {"error": "unknown_payment", "message": "Unknown payment ID"}, {}
-            order, reason = await pw.verify(payment_id, request_hash=fp, resource=resource)
-            if reason == "payment_request_mismatch":
-                return 409, {"error": "input_mismatch", "message": "The input differs from the input fixed at payment",
-                             "invocation_id": inv["id"]}, {}
-            if reason != "paid":
-                body = {"error": reason, "invocation_id": inv["id"],
-                        "hsp_status": order.get("hsp_status") if order else None}
-                if order and reason in ("payment_pending",):
-                    body.update(pw.requirement(order))
-                    body["error"] = reason
-                return 402, body, {}
-            lock = self._locks.setdefault(inv["id"], asyncio.Lock())
-            async with lock:
-                return await self._serve_paid(a, inv["id"], order)
-        q = self.quote(a, input_)
-        if self.reputation:  # a seller cannot ask more per call than its credit tier allows
-            # the ceiling is on the seller's own price, the number it lists; the platform fee comes on top
-            cap = self.reputation.price_check(a["provider_id"], q["base"])
-            if cap is not None and not cap.ok:
-                return 403, {"error": "over_credit_cap", "code": cap.code,
-                             "message": f"The price is over the ceiling for the seller's credit tier ({cap.detail})",
-                             "credit": self.reputation.credit_view(a["provider_id"])}, {}
-        inv_id = new_id("inv")
-        fee_pct = fmt_amount(to_decimal(a["fee_rate"]) * 100, 0, 2)
-        order = await pw.create(resource=resource, sku=agent_id, request_hash=fp,
-                                items=[{"label": f"{a['name']} — 1 call ({q['detail']})", "amount": q["base"]}],
-                                fees=[{"label": f"Platform fee {fee_pct}%", "amount": q["fee"]}],
-                                description=f"{a['name']} pay-per-call", meta={"invocation_id": inv_id, "agent_id": agent_id},
-                                ttl=1800)
-        self.db.insert("invocations", {
-            "id": inv_id, "agent_id": agent_id, "consumer": consumer, "client": client, "input": dumps(input_),
-            "input_hash": fp, "quote": dumps(q), "amount": order["amount"], "payment_id": order["id"],
-            "flow_id": order["flow_id"], "status": "payment_required", "created_at": iso_now(),
-        })
-        body = pw.requirement(order)
-        body.update({"invocation_id": inv_id, "agent": {"id": agent_id, "name": a["name"]}, "quote": q})
-        return 402, body, {"PAYMENT-REQUIRED": pw.requirement_header(order)}
-
-    async def _serve_paid(self, a: dict[str, Any], inv_id: str, order: dict[str, Any]) -> tuple[int, dict, dict]:
-        inv = self.invocation(inv_id)
-        assert inv
-        if inv["status"] == "succeeded":
-            return 200, self._result_body(a, inv), {}
-        if inv["status"] in ("failed", "refunded", "refund_failed"):
-            return 502, {"error": "agent_failed", "message": inv["error"], "invocation_id": inv_id,
-                         "refund": inv["refund"], "receipt": inv["receipt"]}, {}
-        pw = self.rt.paywalls[MERCHANT_KEY]
-        user = self.db.one("SELECT id FROM users WHERE lower(wallet_address) = lower(?)", (order.get("payer") or "",))
-        self.db.update("invocations", "id", inv_id, {"status": "running", "paid_at": inv.get("paid_at") or iso_now(),
-                                                     "user_id": user["id"] if user else None})
-        t0 = time.time()
-        try:
-            result = await self._execute(a, inv_id, inv["input"])
-        except (AgentRunError, AgentInputError, HttpAgentError) as e:
-            return await self._fail(a, inv_id, order, str(e), int((time.time() - t0) * 1000))
-        except Exception as e:  # noqa: BLE001
-            log.exception("agent %s crashed", a["id"])
-            return await self._fail(a, inv_id, order, f"Internal error: {e}", int((time.time() - t0) * 1000))
-        ms = int((time.time() - t0) * 1000)
-        receipt = pw.receipt(order)
-        q = inv["quote"] or {}
-        self.db.update("invocations", "id", inv_id, {"status": "succeeded", "result": dumps(result), "duration_ms": ms,
-                                                     "receipt": dumps(receipt), "completed_at": iso_now()})
-        self.db.execute("UPDATE agents SET calls = calls + 1, successes = successes + 1, total_ms = total_ms + ?, "
-                        "revenue_usd = ? WHERE id = ?",
-                        (ms, fmt_amount(to_decimal(a["revenue_usd"] or 0) + to_decimal(q.get("base", "0"))), a["id"]))
-        self.db.insert("ledger", {"invocation_id": inv_id, "provider_id": a["provider_id"], "agent_id": a["id"],
-                                  "gross": order["amount"], "fee": q.get("fee", "0"), "net": q.get("base", order["amount"]),
-                                  "status": "unsettled", "created_at": iso_now()})
-        pw.consume(order["id"])
-        return 200, self._result_body(a, self.invocation(inv_id)), {}  # type: ignore[arg-type]
+            status, body = await self.rail.redeem(user, inv_id, input_hash=request_fingerprint(agent_id, input_))
+            return status, body, {}
+        status, body = await self.rail.create(user, agent_id, input_, payer, client=client, consumer=consumer)
+        return status, body, {}
 
     def _result_body(self, a: dict[str, Any], inv: dict[str, Any]) -> dict[str, Any]:
         return {"invocation_id": inv["id"], "agent": {"id": a["id"], "name": a["name"]}, "result": inv["result"],
@@ -365,27 +308,6 @@ class Market:
             return await call_http_agent(a["endpoint"], a["endpoint_secret"], agent_id=a["id"], invocation_id=inv_id,
                                          input_=input_, own_origin=self.public_url)
         raise AgentRunError(f"unknown agent kind {a['kind']}")
-
-    async def _fail(self, a: dict[str, Any], inv_id: str, order: dict[str, Any], error: str,
-                    ms: int) -> tuple[int, dict, dict]:
-        pw = self.rt.paywalls[MERCHANT_KEY]
-        self.db.update("invocations", "id", inv_id, {"status": "failed", "error": error, "duration_ms": ms,
-                                                     "receipt": dumps(pw.receipt(order)), "completed_at": iso_now()})
-        self.db.execute("UPDATE agents SET calls = calls + 1, failures = failures + 1, total_ms = total_ms + ? WHERE id = ?",
-                        (ms, a["id"]))
-        refund: dict[str, Any]
-        status = "refunded"
-        try:
-            r = await self.rt.refund(MERCHANT_KEY, order, memo=f"Automatic refund, agent failed {inv_id}")
-            refund = {"status": r.get("execution_status"), "tx_hash": r.get("tx_hash"), "amount": order["amount"],
-                      "decision_id": r.get("decision_id")}
-        except (GuardError, ValueError) as e:
-            refund = {"status": "failed", "error": str(e)}
-            status = "refund_failed"
-        self.db.update("invocations", "id", inv_id, {"status": status, "refund": dumps(refund)})
-        pw.consume(order["id"])
-        return 502, {"error": "agent_failed", "message": error, "invocation_id": inv_id, "refund": refund,
-                     "receipt": pw.receipt(order)}, {}
 
     # ================================================================ history, ledger, settlement
     def invocations(self, *, user_id: str | None = None, agent_id: str | None = None, limit: int = 50) -> list[dict]:
@@ -437,36 +359,79 @@ class Market:
                                              "ON p.id = s.provider_id ORDER BY s.created_at DESC LIMIT 50")}
 
     async def sweep_unredeemed(self, older_than_sec: int = 900) -> list[dict[str, Any]]:
-        """Refund payments that settled but whose result was never collected (e.g. a human approved after the
-        client gave up), and expire challenges that were never paid. Runs periodically from the app."""
-        pw = self.rt.paywalls[MERCHANT_KEY]
-        cutoff = iso(now() - timedelta(seconds=older_than_sec))
-        out: list[dict[str, Any]] = []
-        # orders of the HSP MCP rail are not the paywall's: left in, fifty stale ones would fill this window for good
-        rows = self.db.query("SELECT * FROM invocations WHERE status = 'payment_required' AND created_at <= ? "
-                             "AND COALESCE(client, '') != 'hsp-mcp' ORDER BY created_at LIMIT 50", (cutoff,))
-        for inv in rows:
-            order = await pw.refresh(inv["payment_id"])
-            if not order:
-                continue
-            if order["status"] == "paid" and not order.get("consumed"):
-                try:
-                    r = await self.rt.refund(MERCHANT_KEY, order, memo=f"Automatic refund, result not collected {inv['id']}")
-                    refund = {"status": r.get("execution_status"), "tx_hash": r.get("tx_hash"), "amount": order["amount"],
-                              "decision_id": r.get("decision_id"), "reason": "unredeemed"}
-                    status = "refunded"
-                except (GuardError, ValueError) as e:
-                    refund = {"status": "failed", "error": str(e), "reason": "unredeemed"}
-                    status = "refund_failed"
-                pw.consume(order["id"])
-                self.db.update("invocations", "id", inv["id"], {
-                    "status": status, "refund": dumps(refund), "error": "Refunded automatically: the result was not collected after payment",
-                    "receipt": dumps(pw.receipt(order)), "completed_at": iso_now()})
-                out.append({"invocation_id": inv["id"], "refund": refund})
-            elif order["status"] == "failed" or (
-                    order["status"] != "paid" and (parse_iso(order.get("cart_expiry")) or now()) < now()):
-                self.db.update("invocations", "id", inv["id"], {"status": "expired", "completed_at": iso_now()})
+        """Refund payments HSP confirmed but whose result was never collected (e.g. a human approved after the
+        client gave up), expire orders that were never paid, and follow refunds that were left open. Runs
+        periodically from the app."""
+        out = await self.rail.sweep(older_than_sec) if self.rail is not None else []
+        await self.reconcile_refunds()
         return out
+
+    # ================================================================ refunds of paid calls
+    def _refund_view(self, d: dict[str, Any], order: dict[str, Any], reason: str) -> dict[str, Any]:
+        return {"status": d.get("execution_status"), "tx_hash": d.get("tx_hash"), "amount": order["amount_usd"],
+                "decision_id": d.get("decision_id"), "reason": reason,
+                "explorer_url": d.get("explorer_url") or self.rt.rail.tx_url(d.get("tx_hash")),
+                **({"error": d["error"]} if d.get("error") else {})}
+
+    async def refund_call(self, order: dict[str, Any], *, reason: str, memo: str) -> tuple[str | None, dict[str, Any]]:
+        """Send a paid call's money back to the wallet that paid it (failed run, result never collected).
+        Returns (new invocation status or None to keep it, refund record). A transfer whose outcome is not known is
+        recorded as such and followed by ``reconcile_refunds``; it is never sent twice. When the market does not hold
+        the receiving key, or the guard cannot send, the refund is left to the operator (``manual``)."""
+        manual = {"status": "manual", "amount": order["amount_usd"], "reason": reason}
+        if not self.custodial:
+            return None, {**manual, "note": "The money is at an address whose key the market does not hold: the "
+                                            "operator refunds the payer by hand"}
+        try:
+            d = await self.rt.refund({"payer": order["payer"], "amount": order["amount_usd"], "flow_id": order["flow_id"]},
+                                     memo=memo)
+        except PaymentBlocked as e:
+            return None, {**manual, "decision_id": e.decision.get("decision_id"),
+                          "error": e.decision.get("summary") or str(e)}
+        except ApprovalPending as e:  # goes out when a person approves it in the guard
+            return None, {**manual, "status": "approval", "decision_id": e.decision.get("decision_id"),
+                          "error": "Waiting for human approval in the Spend Guard"}
+        except ValueError as e:
+            return None, {**manual, "error": str(e)}
+        except GuardError as e:
+            body = e.body if isinstance(e.body, dict) else {}
+            if body.get("decision_id") and body.get("execution_status") not in ("failed", "rejected"):
+                d = body  # the guard kept a record: it is followed like any other open refund
+            else:
+                return None, {**manual, "decision_id": body.get("decision_id"), "error": body.get("error") or str(e)}
+        status = d.get("execution_status")
+        if status == "executed":
+            return "refunded", self._refund_view(d, order, reason)
+        if status in ("unconfirmed", "executing", "awaiting_approval"):
+            return None, {**self._refund_view(d, order, reason),
+                          "status": "approval" if status == "awaiting_approval" else "unconfirmed"}
+        return None, {**manual, "decision_id": d.get("decision_id"), "error": d.get("error") or f"Not sent ({status})"}
+
+    async def reconcile_refunds(self) -> int:
+        """Refunds of paid calls that were sent without a receipt yet, or wait for a person: ask the guard's record
+        how each ended. Done → the call is refunded. Not sent → the operator's. Still open → unchanged."""
+        n = 0
+        for inv in self.db.query("SELECT id, status, refund FROM invocations WHERE refund IS NOT NULL "
+                                 "AND status IN ('failed', 'unredeemed')"):
+            refund = loads(inv["refund"], None) or {}
+            if refund.get("status") not in ("unconfirmed", "approval") or not refund.get("decision_id"):
+                continue
+            try:
+                d = await self.rt.guard.get_decision(refund["decision_id"])
+            except GuardError:
+                continue
+            es = d.get("execution_status")
+            if es == "executed":
+                upd = {"status": "refunded", "refund": dumps({**refund, "status": "executed", "tx_hash": d.get("tx_hash"),
+                                                              "explorer_url": self.rt.rail.tx_url(d.get("tx_hash"))})}
+            elif es in ("failed", "rejected", "blocked", "manual") or d.get("result") in ("deny", "rejected"):
+                upd = {"refund": dumps({**refund, "status": "manual", "error": d.get("error") or d.get("summary")
+                                        or f"The refund was not sent ({es})"})}
+            else:
+                continue
+            self.db.update("invocations", "id", inv["id"], upd)
+            n += 1
+        return n
 
     async def run_settlement(self, *, mode: str = "manual", min_usd: str | Decimal | None = None,
                              max_age_sec: int | None = None) -> list[dict[str, Any]]:
@@ -481,8 +446,9 @@ class Market:
 
     async def _run_settlement(self, mode: str, min_usd: str | Decimal | None,
                               max_age_sec: int | None) -> list[dict[str, Any]]:
-        assert self.rt.guard
-        treasury = self.rt.treasuries[MERCHANT_KEY]
+        treasury = self.rt.treasury
+        if treasury is None or (mode == "auto" and not self.rt.rail.rpc_url):
+            return []  # nothing to pay from, or no node to send through: the operator settles by hand
         threshold = to_decimal(min_usd) if min_usd is not None else None
         cutoff = iso(now() - timedelta(seconds=max_age_sec)) if max_age_sec else None
         results = []
@@ -544,23 +510,29 @@ class Market:
         return results
 
     async def _transfer_outcome(self, d: dict[str, Any]) -> bool | None:
-        """Did the treasury transfer of this guard decision happen? True: the chain shows it. False: it did not
-        and will not (refused, or its transaction failed). None: not known yet. The guard says "executed" as soon
-        as the transaction is out, so that word alone is not taken for "paid"."""
+        """Did the treasury transfer of this guard decision happen? True: the payment chain shows it. False: it did
+        not and will not (refused, nothing sent, or its transaction reverted with the authorization unused). None:
+        not known yet. The chain is asked for the receipt itself when the guard's record does not name one."""
         status = d.get("execution_status")
-        if d.get("result") in ("deny", "rejected") or status in ("rejected", "failed"):
+        if d.get("result") in ("deny", "rejected") or status in ("rejected", "failed", "blocked", "manual"):
             return False
         if status != "executed":
             return None
-        seen = (d.get("payment") or {}).get("status")
-        if seen not in ("included", "failed") and d.get("tx_hash"):
-            try:  # the guard stopped watching after a few seconds: ask the chain's own record
-                async with httpx.AsyncClient(timeout=10) as c:
-                    r = await c.get(f"{self.rt.gateway_url}/sandbox/chain/txs/{d['tx_hash']}")
-                seen = r.json().get("status") if r.status_code == 200 else None
-            except (httpx.HTTPError, ValueError):
-                seen = None
-        return True if seen == "included" else False if seen == "failed" else None
+        seen = (d.get("payment") or {}).get("receipt")
+        if seen in ("included", "used_by_another_transaction"):
+            return True
+        if seen in ("reverted", "expired"):
+            return False
+        chain = self.rt.rail.chain()
+        if not d.get("tx_hash") or chain is None:
+            return None
+        try:
+            r = await chain.receipt(d["tx_hash"])
+        except ChainError:
+            return None
+        if not isinstance(r, dict):
+            return None
+        return True if r.get("status") == "0x1" else False if r.get("status") == "0x0" else None
 
     async def _reconcile_settlements(self) -> None:
         """Settlements whose transfer was left open (waiting for a person, no answer, not yet in a block): ask how
@@ -600,7 +572,6 @@ class Market:
                                         "in a block, or resolve it as sent"}
             if not sent and st.get("decision_id"):
                 # the guard has a record of this transfer: "not sent" is the guard's to say, not the operator's
-                assert self.rt.guard
                 try:
                     d = await self.rt.guard.get_decision(st["decision_id"])
                     seen = await self._transfer_outcome(d)
@@ -616,13 +587,13 @@ class Market:
             return 200, self.db.one("SELECT * FROM settlements WHERE id = ?", (settlement_id,))  # type: ignore[return-value]
 
     async def fund_rail_earning(self, invocation_id: str) -> tuple[int, dict[str, Any]]:
-        """A sale paid through the HSP MCP rail put its money at our address on another chain, not in the treasury
-        settlements are paid from. Its entry waits ("rail") until the operator has moved the money and says so."""
+        """A sale whose money arrived at a receiving address the market holds no key for. Its entry waits ("rail")
+        until the operator has moved the money to the treasury settlements are paid from, and says so."""
         async with self._settle_lock:
             entry = self.db.one("SELECT * FROM ledger WHERE invocation_id = ?", (invocation_id,))
             if not entry or entry["status"] != "rail":
-                return 409, {"error": "not_a_rail_earning", "message": "This is not a sale received through the HSP rail "
-                             "whose money has not been moved yet"}
+                return 409, {"error": "not_a_rail_earning", "message": "This is not a sale whose money is still waiting "
+                             "to be moved to the treasury"}
             self.db.update("ledger", "invocation_id", invocation_id, {"status": "unsettled"})
             return 200, {"invocation_id": invocation_id, "status": "unsettled"}
 
@@ -648,7 +619,8 @@ class Market:
 
     async def resolve_refund(self, invocation_id: str, sent: bool, by: str) -> tuple[int, dict[str, Any]]:
         """The operator looked for themselves at a refund whose outcome the market could not learn (the request
-        died half-way, no decision id), or refunded a payment this market cannot send back itself (HSP MCP rail).
+        died half-way, no decision id), or refunded a payment this market cannot send back itself (its money is at
+        a receiving address whose key the market does not hold).
         ``sent``: the buyer has the money. Not ``sent``: nothing went out, so refund or release is open again."""
         rep = self.reputation
         assert rep
@@ -657,8 +629,13 @@ class Market:
             entry = self.db.one("SELECT * FROM ledger WHERE invocation_id = ?", (invocation_id,))
             d = rep.dispute(invocation_id)
             open_refund = bool(d and d["decision"] == "refund" and d["status"] in ("sending", "unknown", "unconfirmed"))
-            off_market = bool(inv and not d and rep.bad_review(invocation_id)
-                              and str(inv.get("payment_id") or "").startswith("hsp-mcp:"))
+            # the money was received at an address whose key the market does not hold (still there: "rail", or
+            # moved by the operator to the treasury: "unsettled"): only a person can send it back. A dispute the
+            # market already noted as "blocked" here never reached the guard (nothing was sent)
+            off_market = bool(inv and entry and rep.bad_review(invocation_id)
+                              and (entry["status"] == "rail" or not self.rt.custodial)
+                              and (not d or (d["decision"] == "refund" and d["status"] == "blocked"
+                                             and not d.get("decision_id") and not d.get("tx_hash"))))
             if (not inv or not entry or entry["status"] not in ("unsettled", "rail")
                     or not (open_refund or (sent and off_market))):
                 return 409, {"error": "nothing_to_resolve", "dispute": d,
@@ -681,7 +658,7 @@ class Market:
         out to the seller meanwhile. The decision is written before the transfer is asked for, and a transfer
         whose outcome is not known is looked up, never sent a second time."""
         rep = self.reputation
-        assert rep and self.rt.guard
+        assert rep
         async with self._settle_lock:
             inv = self.invocation(invocation_id)
             entry = self.db.one("SELECT * FROM ledger WHERE invocation_id = ?", (invocation_id,))
@@ -694,9 +671,9 @@ class Market:
                 return 409, {"error": "released", "message": "This payment has already been released to the seller", "dispute": d}
             if entry["status"] == "refunded" or (d and d["decision"] == "refund" and d["status"] == "done"):
                 return 200, {"dispute": d, "refund": self._finish_refund(inv, entry, d or {})}
-            if entry["status"] == "rail":
+            if entry["status"] == "rail" or (entry["status"] == "unsettled" and not self.rt.custodial and not open_refund):
                 return 409, {"error": "not_refundable", "dispute": d,
-                             "message": "A payment received through the HSP rail is not in the market's treasury. "
+                             "message": "This payment was received at an address whose key the market does not hold. "
                                         "Refund it by hand, then resolve it as sent"}
             if entry["status"] != "unsettled":
                 return 409, {"error": "already_settled",
@@ -711,13 +688,13 @@ class Market:
                 except GuardError as e:
                     return 502, {"error": "guard_unreachable", "message": str(e), "dispute": d}
             else:
-                order = await self.rt.paywalls[MERCHANT_KEY].refresh(inv["payment_id"])
-                if not order or order.get("status") != "paid":
+                order = self.rail.paid_order(invocation_id) if self.rail is not None else None
+                if not order:
                     return 409, {"error": "not_refundable", "message": "The payment is not in a state that can be refunded"}
                 rep.note_dispute(invocation_id, "refund", "sending", by=by, amount=order["amount"], error=None,
                                  decision_id=None, tx_hash=None)
                 try:
-                    out = await self.rt.refund(MERCHANT_KEY, order, memo=f"Refund, bad review {invocation_id}")
+                    out = await self.rt.refund(order, memo=f"Refund, bad review {invocation_id}")
                 except PaymentBlocked as e:  # policy said no: nothing was sent, the operator may try again
                     d = rep.note_dispute(invocation_id, "refund", "blocked", error=e.decision.get("summary") or str(e),
                                          decision_id=e.decision.get("decision_id"))
@@ -749,7 +726,12 @@ class Market:
                 d = rep.note_dispute(invocation_id, "refund", "blocked", tx_hash=None, decision_id=did,
                                      error=f"The refund transaction failed: {out.get('tx_hash')}")
                 return 403, {"error": "refund_blocked", "message": d["error"], "dispute": d}
-            if status == "executed":  # broadcast, not yet seen in a block: not done until the chain shows it
+            if status == "manual":  # no sender for the payment chain: nothing went out, a person sends it
+                d = rep.note_dispute(invocation_id, "refund", "unknown", decision_id=did, tx_hash=None,
+                                     error="No sender is configured for the payment chain. Refund the buyer by hand, "
+                                           "then resolve it as sent")
+                return 202, {"dispute": d}
+            if status in ("executed", "unconfirmed"):  # sent, not yet seen in a block: not done until the chain shows it
                 d = rep.note_dispute(invocation_id, "refund", "unconfirmed", tx_hash=out.get("tx_hash"), decision_id=did,
                                      error="The transfer was sent but is not confirmed in a block yet")
                 return 202, {"dispute": d}
@@ -759,7 +741,7 @@ class Market:
 
     def stats(self) -> dict[str, Any]:
         q = self.db.scalar
-        paid = self.db.query("SELECT amount FROM invocations WHERE status IN ('succeeded','failed','refunded')")
+        paid = self.db.query("SELECT amount FROM invocations WHERE status IN ('succeeded','failed','refunded','unredeemed')")
         return {"agents": q("SELECT COUNT(*) FROM agents WHERE status = 'active'"),
                 "providers": q("SELECT COUNT(*) FROM providers"),
                 "paid_calls": len(paid), "volume_usd": fmt_amount(sum((to_decimal(p["amount"]) for p in paid), start=Decimal(0))),

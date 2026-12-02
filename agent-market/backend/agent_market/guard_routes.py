@@ -24,8 +24,11 @@ from .guard import RULES, EmbeddedGuard, GuardHttpError
 EDITABLE = ("enabled", "max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd", "require_approval_over_usd",
             "allowed_merchants", "allowed_tokens", "max_cart_ttl_sec", "min_remaining_sec", "velocity_max_tx",
             "velocity_window_sec", "block_duplicate_cart", "require_merchant_signature",
-            "skill_rules", "default_skill_action", "channel_rules", "time_window")
-NULLABLE = ("monthly_limit_usd", "require_approval_over_usd", "time_window")
+            "skill_rules", "default_skill_action", "channel_rules", "time_window",
+            # rules about the seller (its credit tier, review score and on-chain review record)
+            "min_seller_tier", "min_seller_score", "min_seller_reviews", "new_seller_max_usd", "min_onchain_reviews")
+NULLABLE = ("monthly_limit_usd", "require_approval_over_usd", "time_window", "min_seller_tier", "min_seller_score",
+            "new_seller_max_usd")
 CHANNEL_HELP = {
     "chat": "When Delego chat (web app or OpenAI-compatible agent model) pays AgentPort agents for delegated work",
     "a2a": "When an external agent calls Delego over A2A and Delego pays on its behalf",
@@ -55,6 +58,11 @@ class PolicyIn(BaseModel):
     default_skill_action: str | None = None
     channel_rules: dict[str, str] | None = None
     time_window: dict[str, Any] | None = None
+    min_seller_tier: str | None = None
+    min_seller_score: str | None = None
+    min_seller_reviews: int | None = None
+    new_seller_max_usd: str | None = None
+    min_onchain_reviews: int | None = None
 
 
 class DraftIn(BaseModel):
@@ -109,29 +117,19 @@ def policy_update(body: PolicyIn) -> dict[str, Any]:
 
 def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
                  ensure_wallet: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]], user_policy: dict[str, Any],
-                 gateway_url: str) -> APIRouter:
+                 paying_wallet: Callable[[dict[str, Any]], str | None] | None = None,
+                 rail_status: Callable[[], dict[str, Any]] | None = None) -> APIRouter:
+    """``paying_wallet(user)``: the wallet the account is bound to pay the rail from (its own custodial one, or a
+    self-custody wallet), or None while it has named none. ``rail_status()``: the rail as ``/api/v1/system`` shows it."""
     guard = embedded.guard
+    rail = embedded.rail
     router = APIRouter()
 
     async def current(request: Request) -> dict[str, Any]:      # read: sessions and tokens with the read scope
         return await ensure_wallet(auth.require_scope(request, "read"))
 
-    async def actor(request: Request) -> dict[str, Any]:        # pay: sessions and tokens with the pay scope
-        return await ensure_wallet(auth.require_scope(request, "pay"))
-
     async def human(request: Request) -> dict[str, Any]:        # human-only: login session (+CSRF on cookies)
         return await ensure_wallet(auth.require_human(request))
-
-    # what a payment flow buys, from the market's own records (never from the paying client) → skill scope rules
-    def resolve_item(flow_id: str) -> dict[str, Any] | None:
-        row = chat.db.one("SELECT a.id, a.name, a.category FROM invocations i JOIN agents a ON a.id = i.agent_id "
-                          "WHERE i.flow_id = ?", (flow_id,))
-        if not row:
-            row = chat.db.one("SELECT a.id, a.name, a.category FROM paywall_orders o JOIN agents a ON a.id = o.sku "
-                              "WHERE o.flow_id = ?", (flow_id,))
-        return {"agent_id": row["id"], "agent_name": row["name"], "category": row["category"] or "Other"} if row else None
-
-    guard.item_resolver = resolve_item
 
     def saved_policy(user: dict[str, Any]) -> SpendPolicy:
         w = guard.wallet_row(user["wallet_id"])
@@ -178,11 +176,17 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
         return d
 
     async def wallet_view(user: dict[str, Any]) -> dict[str, Any]:
+        """The account's custodial wallet: policy, spend, its balance read from the payment chain (no faucet here:
+        ``network.faucet_url`` is the public testnet faucet), and the wallet the account pays the rail from."""
         w = guard.wallet_row(user["wallet_id"])
         if not w:
             raise HTTPException(404, "Wallet not found")
         view = guard.wallet_view(w)
-        view["balances"] = await guard.balances(w["address"])
+        view["balances"], view["balances_error"] = await guard.balances_with_error(w["address"])
+        view["faucet_url"] = rail.faucet_url
+        # plan §3.6: the rail payer the account is bound to, or null while it has named none (its first order binds
+        # it; an order without a payer is paid by this custodial wallet)
+        view["paying_wallet"] = paying_wallet(user) if paying_wallet else None
         return view
 
     # ------------------------------------------------------------ overview
@@ -198,13 +202,11 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
                                                     "expires_at", "created_at", "decisions")}
                            | {"kind": kind, "session_id": s["id"] if s else None,
                               "session_title": s["title"] if s else None})
-        # the directory is refreshed every few seconds; force it while it is still empty (right after start-up)
-        await guard.sync_merchants(force=not guard.merchants())
         merchants = [{"name": m["name"], "pay_to": m.get("pay_to") or [], "source": m.get("source")}
                      for m in guard.merchants()]
         return {"wallet": wallet, "stats": guard.wallet_stats(user["wallet_id"]), "budgets": budgets, "rules": RULES,
                 "merchants": merchants, "default_policy": guard.default_policy("agent", user_policy).model_dump(),
-                "mode": guard.mode, "gateway_url": gateway_url, "embedded": True}
+                "rail": rail_status() if rail_status else rail.public(), "network": wallet["network"], "embedded": True}
 
     # ------------------------------------------------------------ decision log (audit)
     @router.get("/api/v1/me/decisions")
@@ -228,8 +230,10 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
     # ------------------------------------------------------------ wallet & policy (human-only controls)
     @router.get("/api/v1/me/wallet")
     async def me_wallet(user: dict = Depends(current)) -> dict:
-        return {"wallet": await wallet_view(user),
-                "decisions": guard.decisions(None, wallet_id=user["wallet_id"], limit=50), "gateway_url": gateway_url}
+        wallet = await wallet_view(user)
+        return {"wallet": wallet, "balances": wallet["balances"], "network": wallet["network"],
+                "faucet_url": rail.faucet_url, "paying_wallet": wallet["paying_wallet"],
+                "decisions": guard.decisions(None, wallet_id=user["wallet_id"], limit=50)}
 
     @router.put("/api/v1/me/policy")
     async def me_policy(body: PolicyIn, user: dict = Depends(human)) -> dict:
@@ -275,16 +279,14 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
         policy = merged_policy(user, body.policy)
         w = guard.wallet_row(user["wallet_id"])
         assert w
-        await guard.sync_merchants(force=not guard.merchants())
-        ours = (user_policy.get("allowed_merchants") or ["AgentPort"])[0]
-        m = guard.merchant(ours) or next(iter(guard.merchants()), None)
-        merchant = m["name"] if m else ours
-        pay_to = (m.get("pay_to") or ["0x" + "0" * 40])[0] if m else "0x" + "0" * 40
+        # the probe is a payment of this market's rail: its team name, receiving address and token
+        merchant = rail.merchant
+        pay_to = rail.pay_to or "0x" + "0" * 40
         probe = PaymentIntent(kind="payment", payer=w["address"], merchant_name=merchant, pay_to=pay_to,
-                              amount_usd="0.01", token="USDC", network="hashkey-testnet")
+                              amount_usd="0.01", token=rail.token.coin, network=rail.token.network)
         ctx = guard.context_for(w, policy, probe)
         return policy_nl.simulate(policy, ctx, policy_nl.catalog(chat.db), merchant=merchant, pay_to=pay_to,
-                                  payer=w["address"])
+                                  payer=w["address"], token=rail.token.coin, network=rail.token.network)
 
     @router.post("/api/v1/me/guard/policy/reset")
     async def reset_policy(user: dict = Depends(human)) -> dict:
@@ -295,13 +297,6 @@ def build_router(*, embedded: EmbeddedGuard, auth: Auth, chat: ChatService,
     async def freeze(body: FreezeIn, user: dict = Depends(human)) -> dict:
         guard.set_frozen(user["wallet_id"], body.frozen)
         return await wallet_view(user)
-
-    @router.post("/api/v1/me/faucet")
-    async def me_faucet(user: dict = Depends(actor)) -> dict:
-        try:
-            return await guard.faucet(user["wallet_id"], "10", "USDC")
-        except GuardHttpError as e:
-            raise HTTPException(e.status, e.detail) from e
 
     # ------------------------------------------------------------ human approvals
     @router.get("/api/v1/me/approvals")

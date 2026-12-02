@@ -8,6 +8,9 @@
   actions need a session; a cookie-authenticated request must also echo the session's CSRF token in
   ``X-CSRF-Token`` (double submit: the token is also handed out in the readable ``am_csrf`` cookie).
 * **Admin** (``users.role = 'admin'``) — a human session of an operator: runs settlements, sees the whole ledger.
+* **Call token** (``amc_…``, in memory only) — what the market's own paying client carries when it calls the public
+  invoke endpoint for an account (web console, delegated MCP / OpenAI calls). It has the ``read`` and ``pay`` scopes,
+  lives for one call and never reaches a browser or a database.
 """
 from __future__ import annotations
 
@@ -15,6 +18,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import time
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -57,7 +61,7 @@ def _token_hash(token: str) -> str:
 @dataclass
 class AuthContext:
     user: dict[str, Any]
-    kind: str                         # "session" (a human logged in) | "api_token"
+    kind: str                         # "session" (a human logged in) | "api_token" | "call_token"
     via: str                          # "cookie" | "bearer"
     scopes: frozenset[str] = field(default_factory=frozenset)
     csrf: str | None = None           # the session's CSRF token (sessions only)
@@ -74,6 +78,7 @@ class AuthContext:
 class Auth:
     def __init__(self, db: Database):
         self.db = db
+        self._call_tokens: dict[str, tuple[str, float]] = {}  # hash → (user id, monotonic expiry)
         self._migrate()
 
     def _migrate(self) -> None:
@@ -170,11 +175,31 @@ class Auth:
             self.db.execute("UPDATE api_tokens SET revoked_at = ? WHERE id = ?", (iso_now(), token_id))
         return self._token_view(self.db.one("SELECT * FROM api_tokens WHERE id = ?", (token_id,)))  # type: ignore[arg-type]
 
+    def call_token(self, uid: str, ttl_sec: float = 900) -> str:
+        """A short-lived bearer token for one paid call the market makes on the account's behalf (never stored)."""
+        now_m = time.monotonic()
+        for h, (_uid, exp) in list(self._call_tokens.items()):
+            if exp <= now_m:
+                self._call_tokens.pop(h, None)
+        token = "amc_" + secrets.token_urlsafe(32)
+        self._call_tokens[_token_hash(token)] = (uid, now_m + ttl_sec)
+        return token
+
+    def drop_call_token(self, token: str) -> None:
+        self._call_tokens.pop(_token_hash(token), None)
+
     # ------------------------------------------------------------------ resolution
     def inspect_token(self, token: str | None, via: str = "bearer") -> AuthContext | None:
-        """API token (``amk_…``, not revoked, not expired) or login session token → who and with what authority."""
+        """API token (``amk_…``, not revoked, not expired), call token (``amc_…``) or login session token → who
+        and with what authority."""
         if not token:
             return None
+        if token.startswith("amc_"):
+            entry = self._call_tokens.get(_token_hash(token))
+            if not entry or entry[1] <= time.monotonic():
+                return None
+            user = self.user(entry[0])
+            return AuthContext(user, "call_token", via, frozenset(SCOPES)) if user else None
         if token.startswith("amk_"):
             h = _token_hash(token)
             row = self.db.one("SELECT * FROM api_tokens WHERE token_hash = ?", (h,))

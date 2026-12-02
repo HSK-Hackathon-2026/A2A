@@ -1,7 +1,7 @@
 """HSP payment statuses and the USD money object, shared by the payer (Spend Guard) and the merchant rail.
 
-These lived in ``hspkit.merchant`` (the HMAC merchant client of the gateway sandbox). They are small and both sides
-of the HSP MCP path need them, so they have their own module now; ``hspkit.merchant`` re-exports them until it goes.
+Both sides of the HSP MCP path need them (the payer's confirmation wait, the market's redeem check); ``hspkit.rail``
+re-exports them.
 """
 from __future__ import annotations
 

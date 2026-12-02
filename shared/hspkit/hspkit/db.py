@@ -42,7 +42,7 @@ class Database:
         """INSERT/REPLACE → lastrowid; every other statement → number of affected rows.
 
         (sqlite3 keeps ``lastrowid`` of the previous INSERT on UPDATE/DELETE, so it must not be
-        used as an "affected" signal — single-use checks such as ``Paywall.consume`` rely on this.)
+        used as an "affected" signal — conditional updates that claim a row once rely on this.)
         """
         with self._lock:
             cur = self._conn.execute(sql, params)

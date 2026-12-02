@@ -2,17 +2,11 @@
 the seller. The refund is sent once; a transfer whose outcome is not known is looked up, never sent again."""
 from decimal import Decimal
 
-import httpx
-from conftest import login
+from conftest import login, usdc
 from hspkit.guard_client import ApprovalPending, GuardError, PaymentBlocked
 
 CODE = "def run(input):\n    return {'echo': input.get('x')}\n"
 STATE: dict = {}
-
-
-def usdc(stack, address: str) -> Decimal:
-    bal = httpx.get(f"{stack['gw'].url}/sandbox/balances/{address}").json()["balances"]
-    return next((Decimal(b["balance"]) for b in bal if b["coin"] == "USDC"), Decimal(0))
 
 
 def bad_call(reason: str = "A different value came back") -> dict:
@@ -139,7 +133,7 @@ def test_a_refund_without_an_answer_is_looked_up_not_sent_again(stack):
         assert payouts()["disputed"] and decide(inv, "release").status_code == 409
         late = decide(inv, "not-sent")  # a transaction exists: nobody may declare it unsent and refund again
         assert late.status_code == 409 and late.json()["error"] == "refund_has_transaction"
-        state.update(payment={"status": "included"})
+        state.update(payment={"receipt": "included"})
         r = decide(inv, "refund")  # the approval came: the refund is recorded from the guard's record
         assert r.status_code == 200 and r.json()["dispute"]["status"] == "done" and sent == [1]
         assert market.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (inv,))["status"] == "refunded"
@@ -189,7 +183,7 @@ def test_dropping_the_review_does_not_free_a_payment_whose_refund_is_out(stack):
         assert market.reputation.payable(payouts()["provider_id"], entries) == []  # the seller is still not paid
         assert inv in [d["invocation_id"] for d in payouts()["disputed"]]
         assert inv in [d["invocation_id"] for d in STATE["admin"].get("/api/v1/admin/disputes").json()]
-        state.update(execution_status="executed", tx_hash="0x" + "ab" * 32, payment={"status": "included"})
+        state.update(execution_status="executed", tx_hash="0x" + "ab" * 32, payment={"receipt": "included"})
         r = decide(inv, "refund")  # the approval came: the refund is followed to its end without the review
         assert r.status_code == 200 and r.json()["dispute"]["status"] == "done" and ledger(stack, inv) == "refunded"
     finally:
@@ -201,7 +195,7 @@ def test_a_refund_the_guard_reports_as_failed_is_not_stuck(stack):
     real, before = market.rt.refund, usdc(stack, STATE["wallet"])
 
     async def failed(*a, **kw):  # the guard answers 502 with its decision: the transfer failed, nothing went out
-        raise GuardError("guard HTTP 502", 502, {"decision_id": "dec_fail", "execution_status": "failed", "error": "relayer has no gas"})
+        raise GuardError("guard HTTP 502", 502, {"decision_id": "dec_fail", "execution_status": "failed", "error": "the sender has no gas"})
 
     market.rt.refund = failed
     try:
@@ -267,7 +261,7 @@ def test_a_settlement_that_may_still_go_out_is_neither_sent_again_nor_refunded(s
         state.update(execution_status="executed", tx_hash="0x" + "ee" * 32)
         admin.post("/api/v1/settlements/run")
         assert ledger(stack, inv) == "settling"  # out, not yet in a block: "executed" alone is not "paid"
-        state.update(payment={"status": "included"})
+        state.update(payment={"receipt": "included"})
         admin.post("/api/v1/settlements/run")
         assert ledger(stack, inv) == "settled" and len(sent) == n + 1
     finally:
@@ -322,7 +316,7 @@ def test_a_settlement_whose_transaction_is_out_cannot_be_called_not_sent(stack):
     market.db.update("ledger", "invocation_id", inv, {"created_at": "2020-01-01T00:00:00Z"})
     real_transfer, real_get = market.rt.guard.transfer, market.rt.guard.get_decision
     out = {"execution_status": "executed", "tx_hash": "0x" + "dd" * 32, "decision_id": "dec_out",
-           "payment": {"status": "broadcast"}}  # the guard sent it; no block has it yet
+           "payment": {"receipt": None}}  # the guard sent it; no block has it yet
 
     async def transfer(*a, **kw):
         return dict(out)
@@ -372,12 +366,12 @@ def test_not_sent_is_the_guards_to_say_when_the_guard_has_a_record(stack):
         market.db.update("ledger", "invocation_id", inv, {"status": "settled"})  # keep later tests' settlements clean
 
 
-def test_no_answer_from_the_gateway_is_unknown_not_failed(stack):
+def test_no_answer_from_the_guard_is_unknown_not_failed(stack):
     inv, market = bad_call()["invocation_id"], stack["app"].state.market
     real_refund, real_get = market.rt.refund, market.rt.guard.get_decision
-    state = {"decision_id": "dec_silent", "execution_status": "unknown", "error": "No answer from the gateway"}
+    state = {"decision_id": "dec_silent", "execution_status": "unknown", "error": "No answer from the payment chain"}
 
-    async def silent(*a, **kw):  # what the guard answers when the gateway did not answer it
+    async def silent(*a, **kw):  # what the guard answers when the chain did not answer it
         raise GuardError("guard HTTP 502", 502, dict(state))
 
     async def get_decision(decision_id):
@@ -388,7 +382,7 @@ def test_no_answer_from_the_gateway_is_unknown_not_failed(stack):
         r = decide(inv, "refund")
         assert r.status_code == 202 and r.json()["dispute"]["status"] == "unknown"
         assert decide(inv, "refund").status_code == 202 and decide(inv, "release").status_code == 409  # still unknown
-        state.update(execution_status="executed", tx_hash="0x" + "bc" * 32, payment={"status": "included"})
+        state.update(execution_status="executed", tx_hash="0x" + "bc" * 32, payment={"receipt": "included"})
         assert decide(inv, "refund").status_code == 200 and ledger(stack, inv) == "refunded"  # it had gone out after all
     finally:
         market.rt.refund, market.rt.guard.get_decision = real_refund, real_get

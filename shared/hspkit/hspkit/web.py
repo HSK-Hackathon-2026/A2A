@@ -7,7 +7,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-API_PREFIXES = ("api/", "v1/", "sandbox/", "webhooks/", "mcp/", "a2a/", "providers/", ".well-known/", "media/", "healthz",
+API_PREFIXES = ("api/", "v1/", "mcp/", "a2a/", "providers/", ".well-known/", "media/", "healthz",
                 "docs", "openapi.json", "redoc")
 
 

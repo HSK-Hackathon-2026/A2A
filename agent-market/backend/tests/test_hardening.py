@@ -9,7 +9,7 @@ OWN = "http://127.0.0.1:4100"
 
 
 @pytest.mark.parametrize("url", [
-    "http://127.0.0.1:4000/sandbox/faucet",        # the gateway next door
+    "http://127.0.0.1:4000/admin",                 # another service on this machine
     "http://localhost:4000/",                      # the same, by name
     "http://169.254.169.254/latest/meta-data/",    # cloud metadata
     "http://10.0.0.5/", "http://192.168.0.10:8080/", "http://172.16.3.4/",
@@ -43,9 +43,9 @@ def test_signature_helper_compares_in_constant_time_and_still_works():
     assert not verify_market_signature("s", b"{}", "0", "00")
 
 
-def test_a_seller_cannot_register_the_gateway_as_its_endpoint(stack):
+def test_a_seller_cannot_register_a_local_service_as_its_endpoint(stack):
     provider = login(stack["market"].url, "provider", "provider1234")
-    body = {"kind": "http", "name": "Inside Job", "category": "Test", "endpoint": f"{stack['gw'].url}/healthz",
+    body = {"kind": "http", "name": "Inside Job", "category": "Test", "endpoint": "http://127.0.0.1:4000/healthz",
             "pricing": {"model": "per_call", "price": "0.01"}, "sample_input": {"x": 1}}
     r = provider.post("/api/v1/agents", json=body)
     assert r.status_code == 400 and "private addresses" in r.text  # refused before the health check goes out

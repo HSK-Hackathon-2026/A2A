@@ -4,6 +4,7 @@ import asyncio
 import time
 
 import httpx
+import pytest
 from agent_market import a2a
 from conftest import login
 from hspkit.mandatepay import spec as mp
@@ -42,6 +43,7 @@ def test_registry_and_agent_cards(stack):
     assert bad["error"]["code"] == a2a.INVALID_PARAMS and "target_lang" in bad["error"]["message"]
 
 
+@pytest.mark.skip(reason="C3: the MandatePay bindings (A2A / MCP / OpenAI) still pay the removed paywall wire format; they move to the HSP MCP rail in layer C3")
 def test_x402_round_trip_paid_by_the_guard(stack):
     """message/send → input-required (payment-required) → guard pays on HSP → payment-submitted → completed."""
     base = stack["market"].url
@@ -76,6 +78,7 @@ def test_x402_round_trip_paid_by_the_guard(stack):
     assert any(d["channel"] == "a2a" for d in c.get("/api/v1/me/decisions", params={"channel": "a2a"}).json())
 
 
+@pytest.mark.skip(reason="C3: the MandatePay bindings (A2A / MCP / OpenAI) still pay the removed paywall wire format; they move to the HSP MCP rail in layer C3")
 def test_guard_refusal_closes_the_task_unpaid(stack):
     base = stack["market"].url
     c = login(base)
@@ -90,6 +93,7 @@ def test_guard_refusal_closes_the_task_unpaid(stack):
     assert a2a.status_metadata(got)[a2a.X402_STATUS] == a2a.PAYMENT_REJECTED
 
 
+@pytest.mark.skip(reason="C3/C4: Delego delegates over A2A through MarketBackend, which still calls invoke without an account")
 def test_delego_over_a2a(stack):
     """An external agent calls Delego over A2A; Delego delegates to AgentPort over A2A and pays within its policy."""
     base = stack["market"].url

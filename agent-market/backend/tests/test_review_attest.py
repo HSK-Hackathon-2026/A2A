@@ -420,23 +420,25 @@ def test_two_providers_cannot_share_a_payout_address(stack):
     assert STATE["provider"].post("/api/v1/agents", json={**body, "name": "Own Address"}).status_code == 201
 
 
-def test_the_attester_is_told_when_it_shares_the_gateways_relayer_key(tmp_path, monkeypatch):
+def test_the_attester_needs_a_network_and_a_key_file(tmp_path, monkeypatch):
     from agent_market.app import review_attester
 
-    key, other, dep = tmp_path / "relayer.json", tmp_path / "attester.json", tmp_path / "hashkey-testnet.json"
-    key.write_text(json.dumps({"key": "0x" + "11" * 32}))
-    other.write_text(json.dumps({"key": "0x" + "22" * 32}))
+    key, dep = tmp_path / "attester.json", tmp_path / "hashkey-testnet.json"
+    key.write_text(json.dumps({"key": "0x" + "22" * 32}))
     dep.write_text(json.dumps({"resolver": "0x" + "aa" * 20, "schema_uid": "0x" + "5c" * 32, "chain_id": 133,
                                "network": "hashkey-testnet", "register_tx": "0x" + "ee" * 32,
                                "resolver_version": "2.0.0"}))
     monkeypatch.setenv("REVIEW_ATTEST_NETWORK", "hashkey-testnet")
     monkeypatch.setenv("REVIEW_DEPLOYMENT_FILE", str(dep))
-    monkeypatch.setenv("HSK_RELAYER_KEY_FILE", str(key))
     monkeypatch.setenv("REVIEW_ATTESTER_KEY_FILE", str(key))
-    assert review_attester().shares_relayer_key is True  # the app turns recording off unless the gateway chain is simulated
-    monkeypatch.setenv("REVIEW_ATTESTER_KEY_FILE", str(other))
-    assert review_attester().shares_relayer_key is False
-    monkeypatch.delenv("REVIEW_ATTEST_NETWORK")
-    assert review_attester() is None  # both values are needed
+    att = review_attester()
+    assert att is not None and att.resolver == "0x" + "aa" * 20 and att.chain_id == 133
+    assert not hasattr(att, "shares_relayer_key")  # no gateway relayer exists to share a key with
+    monkeypatch.setenv("REVIEW_ATTEST_NETWORK", "hashkey")  # a known network whose record is not this one
+    monkeypatch.setenv("REVIEW_DEPLOYMENT_FILE", str(tmp_path / "missing.json"))
+    assert review_attester() is None
+    monkeypatch.setenv("REVIEW_ATTEST_NETWORK", "hashkey-testnet")
     monkeypatch.delenv("REVIEW_ATTESTER_KEY_FILE")
+    assert review_attester() is None  # both values are needed
+    monkeypatch.delenv("REVIEW_ATTEST_NETWORK")
     assert review_attester() is None

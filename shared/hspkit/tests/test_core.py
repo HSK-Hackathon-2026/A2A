@@ -1,17 +1,10 @@
 from datetime import timedelta
 
 import pytest
-from hspkit import es256k, hmac_auth
+from hspkit import es256k, hmac_auth, x402
 from hspkit.canonical import canonical_json, fmt_amount, hash_canonical, to_units
-from hspkit.mandate import (
-    MandateError,
-    attach_signature,
-    build_payment_mandate,
-    new_wallet,
-    sign_typed_data,
-    verify_payment_mandate,
-)
-from hspkit.merchant import HspMerchantClient, MerchantConfig, amount_due, meets_confirmation
+from hspkit.hsp_mcp_pay import cart_mandate
+from hspkit.hsp_status import meets_confirmation
 from hspkit.networks import find_token
 from hspkit.policy import GuardContext, PaymentIntent, ScopeState, SpendPolicy, evaluate
 from hspkit.util import now
@@ -42,59 +35,29 @@ def test_es256k_roundtrip_and_low_s():
         es256k.verify_jwt(tok, other)
 
 
-def test_hmac_and_webhook():
-    h = hmac_auth.sign_headers("k", "s", "POST", "/api/v1/merchant/orders", "", {"b": 1, "a": 2}, ts=1709123456, nonce="a3f1b2c4d5e6")
-    msg = hmac_auth.build_message("POST", "/api/v1/merchant/orders", "", hmac_auth.body_hash({"a": 2, "b": 1}), "1709123456", "a3f1b2c4d5e6")
-    assert h["X-Signature"] == hmac_auth.hmac_hex("s", msg)
-    raw = b'{"x":1}'
-    header = hmac_auth.sign_webhook("sec", raw)
-    hmac_auth.verify_webhook("sec", raw, header)
-    with pytest.raises(hmac_auth.WebhookSignatureError):
-        hmac_auth.verify_webhook("sec", b'{"x":2}', header)
+def test_hmac_signature_of_market_calls():
+    sig = hmac_auth.hmac_hex("secret", "1709123456.{}")
+    assert len(sig) == 64 and sig == hmac_auth.hmac_hex("secret", b"1709123456.{}")
+    assert hmac_auth.safe_equal(sig, sig) and not hmac_auth.safe_equal(sig, hmac_auth.hmac_hex("other", "1709123456.{}"))
 
 
-def _flow():
-    priv, _ = es256k.generate_keypair()
-    _, pay_to = new_wallet()
-    cfg = MerchantConfig("http://gw", "ak", "as", "Shop", priv, pay_to,
-                         [find_token("hashkey-testnet", "USDC"), find_token("hashkey-testnet", "USDT")])
-    c = HspMerchantClient(cfg)
-    contents = c.build_cart_contents(cart_id="C1", payment_request_id="P1",
-                                     items=[{"label": "call", "amount": "0.10"}],
-                                     fees=[{"label": "fee", "amount": "0.01"}], expires_in=600)
-    opts = []
-    for i, m in enumerate(contents["payment_request"]["method_data"]):
-        t = find_token(m["data"]["network"], m["data"]["coin"])
-        opts.append({"index": i, "network": t.network, "chain_id": t.chain_id, "coin": t.coin, "contract": t.contract,
-                     "pay_to": pay_to, "protocol": t.protocol, "decimals": t.decimals, "amount_due": amount_due(contents, i),
-                     "eip712": {"name": t.eip712_name, "version": t.eip712_version}})
-    _, facilitator = new_wallet()
-    return {"flow_id": "F1", "cart_mandate": {"contents": contents}, "options": opts, "facilitator": facilitator}
+def test_request_fingerprint_binds_agent_and_input():
+    a = x402.request_fingerprint("web-search", {"query": "x", "n": 1})
+    assert a == x402.request_fingerprint("web-search", {"n": 1, "query": "x"})  # key order does not matter
+    assert a != x402.request_fingerprint("web-search", {"query": "y", "n": 1})
+    assert a != x402.request_fingerprint("translator", {"query": "x", "n": 1})
 
 
-@pytest.mark.parametrize("method_index", [0, 1])
-def test_payment_mandate_sign_and_verify(method_index):
-    flow = _flow()
-    assert flow["options"][method_index]["amount_due"] == "0.11"
-    key, addr = new_wallet()
-    unsigned = build_payment_mandate(flow, method_index, addr)
-    pm = attach_signature(unsigned, sign_typed_data(key, unsigned["typed_data"]))
-    core = verify_payment_mandate(flow, pm)
-    assert core["value"] == "110000" and core["payer"] == addr
-    # tamper amount -> rejected
-    pm2 = attach_signature(build_payment_mandate(flow, method_index, addr), "0x" + "00" * 65)
-    with pytest.raises(MandateError):
-        verify_payment_mandate(flow, pm2)
-    # different signer -> rejected
-    key2, _ = new_wallet()
-    unsigned3 = build_payment_mandate(flow, method_index, addr)
-    pm3 = attach_signature(unsigned3, sign_typed_data(key2, unsigned3["typed_data"]))
-    with pytest.raises(MandateError):
-        verify_payment_mandate(flow, pm3)
-    # cart changed after signing -> rejected
-    flow["cart_mandate"]["contents"]["payment_request"]["details"]["display_items"][0]["label"] = "evil"
-    with pytest.raises(MandateError):
-        verify_payment_mandate(flow, pm)
+def test_order_from_402_reads_only_an_hsp_order():
+    order = {"error": "payment_required", "rail": "hsp-mcp", "flow_id": "flow_1", "invocation_id": "inv_1",
+             "merchant_name": "Call of Agents", "pay_to": "0x" + "11" * 20, "amount_usd": "0.011",
+             "network": "sepolia", "coin": "USDC"}
+    assert x402.order_from_402(order) is order
+    assert x402.expected_from_order(order) == {"merchant_name": "Call of Agents", "pay_to": "0x" + "11" * 20,
+                                               "amount_usd": "0.011", "network": "sepolia", "coin": "USDC"}
+    assert x402.order_from_402({**order, "rail": "gateway"}) is None
+    assert x402.order_from_402({**order, "pay_to": ""}) is None
+    assert x402.order_from_402({"error": "payment_not_confirmed"}) is None and x402.order_from_402("text") is None
 
 
 def test_confirmation_levels():
@@ -139,7 +102,68 @@ def test_policy_allow_and_blocks():
     assert evaluate(pol2, _intent(), ctx).result == "approval_required"
 
 
-def test_cart_hash_matches_jwt():
-    flow = _flow()
-    contents = flow["cart_mandate"]["contents"]
-    assert len(hash_canonical(contents)) == 64
+def test_cart_hash_is_stable():
+    contents = cart_mandate(order_id="inv_1", payment_request_id="pr-inv_1", label="call", amount_usd="0.11",
+                            token=find_token("sepolia", "USDC"), cart_expiry=now() + timedelta(minutes=10))["contents"]
+    assert len(hash_canonical(contents)) == 64 and hash_canonical(contents) == hash_canonical(dict(contents))
+
+
+ORDER_402 = {"error": "payment_required", "rail": "hsp-mcp", "flow_id": "flow_1", "invocation_id": "inv_1",
+             "merchant_name": "Call of Agents", "pay_to": "0x" + "11" * 20, "amount_usd": "0.011",
+             "network": "sepolia", "coin": "USDC"}
+
+
+class _PaidGuard:
+    async def authorize(self, wallet_id, flow_id, **kw):
+        return {"decision_id": "dec_1", "execution_status": "executed", "payment": {"status": "payment-included"}}
+
+
+def test_a_paid_retry_that_fails_in_transport_is_unconfirmed_not_an_error():
+    """After the guard has paid, a timeout or a dropped connection of the retry (it includes the seller's run) is
+    asked again, then reported as unconfirmed with the invocation id: never as a plain error."""
+    import asyncio
+
+    import httpx
+
+    seen: list = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get(x402.PAYMENT_HEADER))
+        if request.headers.get(x402.PAYMENT_HEADER) is None:
+            return httpx.Response(402, json=ORDER_402)
+        raise httpx.ReadTimeout("the agent is still running", request=request)
+
+    pc = x402.PayingClient(_PaidGuard(), "w1", agent="test", redeem_wait=0.05, poll=0.01,
+                           transport=httpx.MockTransport(handle))
+    with pytest.raises(x402.PaymentUnconfirmed) as e:
+        asyncio.run(pc.request("POST", "http://market.test/api/v1/agents/a/invoke", json_body={"input": {}}))
+    assert e.value.invocation_id == "inv_1" and e.value.decision["decision_id"] == "dec_1"
+    assert seen[0] is None and len(seen) >= 2 and set(seen[1:]) == {"inv_1"}  # asked again, never ordered again
+
+
+def test_ensure_wallet_finds_a_known_wallet_without_reading_its_balance(tmp_path):
+    """Start-up must not wait on the payment chain: a stored wallet is found in the wallet list (no balance read)."""
+    import asyncio
+
+    from hspkit.bootstrap import ensure_wallet
+
+    class Guard:
+        def __init__(self):
+            self.calls: list = []
+
+        async def create_wallet(self, label, kind, *, policy=None, owner=None):
+            self.calls.append("create")
+            return {"id": "w1", "address": "0x" + "22" * 20, "kind": kind}
+
+        async def list_wallets(self, kind=None):
+            self.calls.append("list")
+            return [{"id": "w1", "address": "0x" + "22" * 20, "kind": "treasury"}]
+
+        async def get_wallet(self, wallet_id):  # reads balances from the payment chain
+            self.calls.append("get")
+            raise AssertionError("get_wallet reads the chain")
+
+    g = Guard()
+    first = asyncio.run(ensure_wallet(g, tmp_path, "treasury:market", "Treasury", "treasury"))
+    again = asyncio.run(ensure_wallet(g, tmp_path, "treasury:market", "Treasury", "treasury"))
+    assert first["id"] == again["id"] == "w1" and g.calls == ["create", "list"]

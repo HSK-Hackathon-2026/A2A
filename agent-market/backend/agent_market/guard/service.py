@@ -18,6 +18,7 @@ sends on the payment chain itself (``hspkit.chain``); with no node configured th
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import secrets
 import weakref
@@ -160,7 +161,7 @@ class Guard:
         self._inflight: set[str] = set()
         # flow_id -> {"agent_id", "agent_name", "category", seller facts…}: set by the host (the market owns the
         # order → skill → seller mapping and the seller's credit)
-        self.item_resolver: Callable[[str], dict[str, Any] | None] | None = None
+        self.item_resolver: Callable[[str], Any] | None = None
         self._migrate_policies()
         # an approval being decided when the process stopped goes back to the queue (its decision never moved on)
         self.db.execute("UPDATE approvals SET status = 'pending' WHERE status = 'approving' AND decision_id IN "
@@ -454,13 +455,17 @@ class Guard:
                             tx_in_window=tx_in_window, duplicate_cart=dup, scope=scope, scope_missing=missing,
                             merchant_addresses=directory, default_network=self.rail.token.network)
 
-    def resolve_item(self, flow_id: str) -> dict[str, Any]:
+    async def resolve_item(self, flow_id: str) -> dict[str, Any]:
         """What an order buys and from whom (agent id, name, category, the seller's credit) from the host's
-        server-side records — never from the caller. Fields of the wrong type are dropped, not trusted."""
+        server-side records — never from the caller. Fields of the wrong type are dropped, not trusted. The host's
+        resolver may be async (the seller's on-chain review record is read from a node)."""
         if not self.item_resolver:
             return {}
         try:
-            raw = self.item_resolver(flow_id) or {}
+            raw = self.item_resolver(flow_id)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            raw = raw or {}
         except Exception:  # noqa: BLE001 - an unknown item falls back to the default skill rule
             log.exception("item resolver failed for %s", flow_id)
             return {}
@@ -534,7 +539,7 @@ class Guard:
                 "amount_usd": exp["amount_usd"], "token": tok.coin, "network": tok.network, "purpose": purpose,
                 "scope_id": scope_id, "channel": channel}
         if w["frozen"]:  # the kill switch: nothing is asked of HSP and nothing is signed
-            intent = PaymentIntent(**base, **self.resolve_item(flow_id))
+            intent = PaymentIntent(**base, **(await self.resolve_item(flow_id)))
             frozen = Check(code="WALLET_FROZEN", name="Freeze wallet", ok=False,
                            detail="The wallet is frozen; every signature is blocked")
             return _decide([frozen], ""), intent, {"expected": exp, "cart_expiry": None, "items": None}
@@ -563,7 +568,7 @@ class Guard:
             **base, cart_mandate_id=order.get("cart_mandate_id") or contents.get("id"),
             payment_request_id=order.get("payment_request_id"), cart_expiry=cart_expiry,
             merchant_signature="invalid" if blocking else "valid" if known else "unknown_merchant",
-            totals_consistent=_totals_ok(contents), **self.resolve_item(flow_id))
+            totals_consistent=_totals_ok(contents), **(await self.resolve_item(flow_id)))
         decision = evaluate(policy, intent, self._context(w, policy, intent))
         decision = _decide(decision.checks + extra + order_checks, decision.summary)
         return decision, intent, {"expected": exp, "cart_expiry": iso(cart_expiry), "items": items}

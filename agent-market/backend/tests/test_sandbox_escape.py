@@ -5,6 +5,7 @@ keeps on disk. Three layers are tested: the upload check (refuses the code), the
 dangerous functions away) and, on macOS, the process profile (the system refuses the read).
 """
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -174,7 +175,8 @@ def test_macos_profile_refuses_the_read_even_with_the_harness_guards_gone(unchec
     assert "Operation not permitted" in out["error"], out
     profile = sandbox.sandbox_profile("/private/tmp/x")
     assert "(deny network*)" in profile and "(deny process-fork)" in profile and '(subpath "/Users")' in profile
-    assert "hsp-gateway-sandbox" in profile  # the relayer key next door
+    checkout = os.path.realpath(str(Path(sandbox.__file__).resolve().parents[3]))
+    assert f'(subpath "{checkout}")' in profile  # the key files kept in the checkout (agent-market/.secrets, …)
 
 
 def test_an_honest_agent_still_runs():

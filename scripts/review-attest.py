@@ -3,21 +3,24 @@
 
     (cd contracts && forge build)                       # once: compile the contract
     .venv/bin/python scripts/review-attest.py plan      # read-only: deployer, balance, gas estimate
+    .venv/bin/python scripts/review-attest.py plan --from 0x…   # the same without a key file (estimate only)
     .venv/bin/python scripts/review-attest.py deploy    # two transactions: deploy, then register the schema
     .venv/bin/python scripts/review-attest.py show --seller 0x… [--ref inv_…]
+    .venv/bin/python scripts/review-attest.py set-gate 0x… [--remove]   # the owner registers or removes a gate
 
 Reviews themselves are not written from here: a review is the buyer's, signed by the paying wallet
 (scripts/a2a-buy.py review), vouched for and carried to the chain by the market.
 
-The signing key is the gateway relayer's (the testnet gas wallet in hsp-gateway-sandbox/.secrets) unless
---key-file names another one; with --key-file the HSK_RELAYER_KEY environment variable is ignored. The signer
-deploys the resolver and is its gate: the key the market vouches for payments with, and voids reviews with.
---owner names the address that may manage gates: on testnet it defaults to the signer, on mainnet it must be a
-different address, and the relayer key is not accepted there.
+The signing key comes from --key-file, else from REVIEW_ATTESTER_KEY_FILE (a JSON file {"address", "key"}, the
+same file the market vouches with). Without either, commands that send a transaction stop; plan still estimates
+the gas for the address given with --from. The signer deploys the resolver and is its gate: the key the market
+vouches for payments with, and voids reviews with. --owner names the address that may manage gates (set-gate):
+on testnet it defaults to the signer, on mainnet it must be a different address, and a key that is an owner or a
+gate of a testnet deployment is not accepted there (use a dedicated key).
 
 Commands that send a transaction show what they send and ask for the network name to be typed back; without a
 terminal they refuse. On a testnet --yes skips that question (for unattended test runs); on mainnet it is refused.
-Mainnet needs --allow-mainnet. Results are kept in contracts/deployments/<network>.json,
+Mainnet needs --allow-mainnet for deploy and set-gate. Results are kept in contracts/deployments/<network>.json,
 written as soon as the contract is deployed, so a run that stopped before the schema was registered resumes.
 """
 from __future__ import annotations
@@ -36,7 +39,6 @@ import httpx
 from eth_abi import decode, encode
 from eth_account import Account
 from eth_utils import keccak, to_checksum_address
-from hsp_gateway.onchain import DEFAULT_RELAYER_KEY_FILE, load_relayer_key, relayer_key_file
 from hspkit.attestation import (
     EAS_ADDRESS,
     REVIEW_NETWORKS,
@@ -47,6 +49,7 @@ from hspkit.attestation import (
     schema_uid,
 )
 from hspkit.attester import RESOLVER_VERSION
+from hspkit.chain import ChainError, read_key_file
 
 ROOT = Path(__file__).resolve().parent.parent
 ARTIFACT = ROOT / "contracts" / "out" / "ReviewResolver.sol" / "ReviewResolver.json"
@@ -150,36 +153,39 @@ def creation_code(owner: str, attester: str) -> str:
     return bytecode + encode(["address", "address", "address"], [EAS_ADDRESS, owner, attester]).hex()
 
 
-def relayer_addresses() -> set[str]:
-    """Addresses of the gateway's testnet relayer key: the one in the environment and the one in its file. A key
-    file that exists but cannot be read stops the run, because it could not be compared."""
+def testnet_addresses() -> set[str]:
+    """Owners and gates of the testnet deployments: keys that have been used for testing. A record that exists but
+    cannot be read stops the run, because it could not be compared."""
     found = set()
-    if os.environ.get("HSK_RELAYER_KEY"):
-        found.add(Account.from_key(os.environ["HSK_RELAYER_KEY"]).address)
-    for path in {relayer_key_file(), Path(DEFAULT_RELAYER_KEY_FILE)}:  # the configured file and the usual place
-        if path.exists():
-            try:
-                found.add(Account.from_key(json.loads(path.read_text(encoding="utf-8"))["key"]).address)
-            except (OSError, ValueError, KeyError, TypeError):
-                sys.exit(f"{BAD} The relayer key file cannot be read, so the keys could not be compared: {path}")
+    for path in sorted((ROOT / "contracts" / "deployments").glob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            sys.exit(f"{BAD} The deployment record cannot be read, so the keys could not be compared: {path}")
+        if isinstance(record, dict) and not NETWORKS.get(str(record.get("network")), {}).get("mainnet"):
+            found.update(to_checksum_address(record[k]) for k in ("owner", "gate") if record.get(k))
     return found
 
 
-def signing_key(key_file: str | None, mainnet: bool) -> str:
-    """With --key-file, that file and nothing else. Otherwise the gateway relayer key, which is testnet-only."""
+def key_source(key_file: str | None) -> tuple[Path | None, str]:
+    """--key-file first, then REVIEW_ATTESTER_KEY_FILE (the market's vouching key). (None, "") when neither is set."""
     if key_file:
-        path = Path(key_file)
-        if not path.exists():
-            sys.exit(f"{BAD} Key file not found: {path}")
-        key = json.loads(path.read_text(encoding="utf-8"))["key"]
-        if mainnet and Account.from_key(key).address in relayer_addresses():
-            sys.exit(f"{BAD} This key is the gateway relayer's (test) key. Use a dedicated key on mainnet")
-        return key
-    if mainnet:
-        sys.exit(f"{BAD} The gateway relayer key is not used on mainnet. Name a dedicated key with --key-file")
-    if not relayer_key_file().exists():
-        sys.exit(f"{BAD} Key file not found: {relayer_key_file()}")
-    return load_relayer_key(create=False)
+        return Path(key_file).expanduser(), "--key-file"
+    env = (os.environ.get("REVIEW_ATTESTER_KEY_FILE") or "").strip()
+    return (Path(env).expanduser(), "REVIEW_ATTESTER_KEY_FILE") if env else (None, "")
+
+
+def signing_key(path: Path, source: str, mainnet: bool) -> str:
+    """The key of ``path`` (``{"address", "key"}``; the two halves must agree). On mainnet it must be a dedicated key."""
+    if not path.exists():
+        sys.exit(f"{BAD} Key file not found: {path} ({source})")
+    try:
+        key = read_key_file(path)
+    except ChainError as e:
+        sys.exit(f"{BAD} {e}")
+    if mainnet and Account.from_key(key).address in testnet_addresses():
+        sys.exit(f"{BAD} This key is an owner or gate of a testnet deployment. Use a dedicated key on mainnet")
+    return key
 
 
 def verify_deployment(chain: Chain, resolver: str, owner: str, gate: str) -> str:
@@ -224,23 +230,80 @@ def resume_deployment(chain: Chain, path: Path, record: dict[str, Any]) -> dict[
     return finish_deployment(chain, path, record, receipt)
 
 
-def main() -> int:
+def common_options(p: argparse.ArgumentParser, suppress: bool) -> None:
+    """Accepted before and after the command. After it, only what is given overrides (SUPPRESS)."""
+    def d(value: Any) -> Any:
+        return argparse.SUPPRESS if suppress else value
+    p.add_argument("--network", default=d("hashkey-testnet"), choices=sorted(NETWORKS))
+    p.add_argument("--allow-mainnet", action="store_true", default=d(False))
+    p.add_argument("--yes", action="store_true", default=d(False), help="testnet only: send without typing the network name back")
+    p.add_argument("--key-file", default=d(None), help="JSON key file {address, key} (default: REVIEW_ATTESTER_KEY_FILE)")
+
+
+def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("command", choices=["plan", "deploy", "show"])
-    ap.add_argument("--network", default="hashkey-testnet", choices=sorted(NETWORKS))
-    ap.add_argument("--allow-mainnet", action="store_true")
-    ap.add_argument("--yes", action="store_true", help="testnet only: send without typing the network name back")
-    ap.add_argument("--key-file", help="JSON key file like the gateway relayer's (default: that file)")
-    ap.add_argument("--owner", help="address that will manage gates (default on testnet: the signer)")
-    ap.add_argument("--ref", help="show: payment reference, the market's invocation id (lower case)")
-    ap.add_argument("--seller", help="show: a seller's payout address")
+    common_options(ap, suppress=False)
+    sub = ap.add_subparsers(dest="command", required=True, metavar="{plan,deploy,show,set-gate}")
+    owner_help = "address that will manage gates (default on testnet: the signer)"
+    p = sub.add_parser("plan", help="read-only: signer, balance, gas estimate of the deployment")
+    p.add_argument("--owner", help=owner_help)
+    p.add_argument("--from", dest="sender", metavar="ADDRESS", help="estimate for this address when no key file is given")
+    p = sub.add_parser("deploy", help="deploy the resolver, then register the schema (two transactions)")
+    p.add_argument("--owner", help=owner_help)
+    p = sub.add_parser("show", help="the deployment, and a seller's record or a payment's review")
+    p.add_argument("--ref", help="payment reference, the market's invocation id (lower case)")
+    p.add_argument("--seller", help="a seller's payout address")
+    p = sub.add_parser("set-gate", help="the resolver's owner registers (or removes) a key that vouches for reviews",
+                       description="Send setGate(ADDRESS, true), or false with --remove, from the resolver's owner key.")
+    p.add_argument("address", metavar="ADDRESS", help="the gate's address")
+    p.add_argument("--remove", action="store_true", help="remove the gate instead of registering it")
+    for p in sub.choices.values():
+        common_options(p, suppress=True)
     a = ap.parse_args()
+    for name in ("owner", "sender", "ref", "seller", "address"):
+        setattr(a, name, getattr(a, name, None))
+    a.remove = getattr(a, "remove", False)
+    return a
+
+
+def set_gate(chain: Chain, key: str, me: str, address: str, remove: bool) -> int:
+    d = load_deployment(chain)
+    resolver, allowed = to_checksum_address(d["resolver"]), not remove
+    gate = to_checksum_address(address)
+    (owner,) = chain.call(resolver, "owner()", [], [], ["address"])
+    if to_checksum_address(owner) != me:
+        sys.exit(f"{BAD} Only the resolver's owner {to_checksum_address(owner)} can change gates. The signing key is {me}")
+    if chain.spec.get("mainnet") and allowed and gate == me:
+        sys.exit(f"{BAD} On mainnet the owner key is not a gate as well (the owner key and the gate key are kept apart)")
+    (now,) = chain.call(resolver, "isGate(address)", ["address"], [gate], ["bool"])
+    if bool(now) == allowed:
+        print(f"{OK} {gate} is {'already a registered gate' if allowed else 'not a gate'}: nothing to send")
+        return 0
+    data = "0x" + (keccak(text="setGate(address,bool)")[:4] + encode(["address", "bool"], [gate, allowed])).hex()
+    gas, price = chain.estimate(me, resolver, data)
+    print(f"  transaction  to {resolver} (ReviewResolver)\n"
+          f"               setGate({gate}, {str(allowed).lower()})  — {'register' if allowed else 'remove'} the gate\n"
+          f"               from {me}, data {data}\n"
+          f"               estimated gas {gas:,} × {price / 1e9:.4f} gwei ≈ {gas * 12 // 10 * price / 1e18:.6f} HSK")
+    if not confirm(chain, f"the setGate transaction ({'register' if allowed else 'remove'} {gate})"):
+        return 1
+    receipt = chain.send(key, resolver, data)
+    (after,) = chain.call(resolver, "isGate(address)", ["address"], [gate], ["bool"])
+    if bool(after) != allowed:
+        sys.exit(f"{BAD} The transaction went through but isGate({gate}) is still {bool(after)}: {receipt['transactionHash']}")
+    print(f"{OK} {gate} {'is a registered gate' if allowed else 'is no longer a gate'}\n"
+          f"  {chain.spec['explorer']}/tx/{receipt['transactionHash']}")
+    return 0
+
+
+def main() -> int:
+    a = parse_args()
     chain = Chain(a.network)
     if a.yes and chain.spec.get("mainnet"):
         sys.exit(f"{BAD} --yes is for testnets only. On mainnet nothing goes out until the network name is typed in")
     global ASSUME_YES
     ASSUME_YES = a.yes
-    if chain.spec.get("mainnet") and not a.allow_mainnet and a.command == "deploy":
+    if chain.spec.get("mainnet") and not a.allow_mainnet and a.command in ("deploy", "set-gate"):
         sys.exit(f"{BAD} Mainnet needs --allow-mainnet. Real HSK is spent on gas")
 
     if a.command == "show":
@@ -257,14 +320,30 @@ def main() -> int:
         return 0
 
     mainnet = bool(chain.spec.get("mainnet"))
-    key = signing_key(a.key_file, mainnet)
-    me = Account.from_key(key).address
+    path, source = key_source(a.key_file)
+    key: str | None = None
+    if path is not None:
+        key = signing_key(path, source, mainnet)
+        me = Account.from_key(key).address
+        if a.sender and to_checksum_address(a.sender) != me:
+            sys.exit(f"{BAD} --from {to_checksum_address(a.sender)} is not the signing key's address {me} ({source})")
+    elif a.command == "plan" and a.sender:
+        me = to_checksum_address(a.sender)  # an estimate needs a sender, not a key
+    else:
+        sys.exit(f"{BAD} No signing key: name a key file {{\"address\", \"key\"}} with --key-file or REVIEW_ATTESTER_KEY_FILE"
+                 + (", or give plan an address with --from" if a.command == "plan" else ""))
+    if a.command == "set-gate":
+        assert key is not None
+        balance = int(chain.rpc("eth_getBalance", [me, "latest"]), 16)
+        print(f"{chain.name} (chain {chain.spec['chain_id']})  signer {me}  balance {balance / 1e18:.6f} HSK")
+        return set_gate(chain, key, me, a.address, a.remove)
     owner = to_checksum_address(a.owner) if a.owner else me
     if mainnet and a.command in ("plan", "deploy") and owner == me:
         sys.exit(f"{BAD} On mainnet, name an address other than the signing key with --owner (the owner key and the gate key "
                  f"are kept apart)")
     balance = int(chain.rpc("eth_getBalance", [me, "latest"]), 16)
-    print(f"{chain.name} (chain {chain.spec['chain_id']})  signer {me}  balance {balance / 1e18:.6f} HSK")
+    print(f"{chain.name} (chain {chain.spec['chain_id']})  signer {me}  balance {balance / 1e18:.6f} HSK"
+          + ("  (--from: no key, estimate only)" if key is None else ""))
 
     if a.command in ("plan", "deploy"):
         path = deployment_file(chain)
@@ -286,6 +365,7 @@ def main() -> int:
                 return 0
             if not confirm(chain, "the contract deployment transaction"):
                 return 1
+            assert key is not None  # only plan runs without a key, and it returned above
             pending = {"network": chain.name, "chain_id": chain.spec["chain_id"], "resolver": None, "schema_uid": None,
                        "schema": REVIEW_SCHEMA, "eas": EAS_ADDRESS, "owner": owner, "gate": me,
                        "resolver_version": RESOLVER_VERSION, "deploy_tx": None, "register_tx": None}
@@ -306,6 +386,7 @@ def main() -> int:
         else:
             if not confirm(chain, "the schema registration transaction"):
                 return 1
+            assert key is not None
             record["register_tx"] = chain.send(key, SCHEMA_REGISTRY_ADDRESS, register_calldata(resolver))["transactionHash"]
         write_record(path, record)
         print(f"{OK} schema {uid}\n  record {path}\n  {chain.spec['explorer']}/address/{resolver}")

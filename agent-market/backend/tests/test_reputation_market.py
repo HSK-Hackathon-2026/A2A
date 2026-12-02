@@ -50,6 +50,7 @@ def test_new_seller_cannot_charge_above_its_ceiling(stack):
     res = STATE["demo"].post("/api/v1/me/calls", json={"agent_id": pricey, "input": {"x": 1}, "wait": True}).json()
     assert res["status"] != "succeeded" and not res.get("receipt")  # no order was created, nothing was paid
     assert "over the ceiling" in (res.get("error") or "")  # and the buyer is told why
+    assert res["status"] == "over_credit_cap" and res["code"] == "OVER_CREDIT_CAP" and res["credit"]["tier"] == "NEW"
     # the ceiling is on the price the seller lists: exactly $1.00 is allowed although the fee comes on top
     edge = register(STATE["provider"], "Rep Edge", "1.00")
     assert STATE["demo"].post(f"/api/v1/agents/{edge}/invoke", json={"input": {"x": 1}}).status_code == 402
@@ -76,9 +77,12 @@ def test_only_the_payer_reviews_a_paid_call_and_only_once(stack):
 
 def test_seller_buying_from_itself_earns_no_review(stack):
     provider = STATE["provider"]
-    inv = call(provider, STATE["echo"])["invocation_id"]  # the provider pays its own agent
+    # the provider cannot even buy its own agent: no order is opened, so no sale and no review of its own
+    res = provider.post("/api/v1/me/calls", json={"agent_id": STATE["echo"], "input": {"x": 1}, "wait": True}).json()
+    assert res["status"] == "error" and res["code"] == "own_agent" and not res.get("receipt"), res
+    inv = STATE["inv1"]  # nor review someone else's purchase of it
     r = provider.post("/api/v1/me/reviews", json={"invocation_id": inv, "score": 5, "reason": "The best"})
-    assert r.status_code == 403 and "REVIEW_SELF_DEALING" in codes(r)
+    assert r.status_code == 403 and "REVIEW_NOT_PAYER" in codes(r)
     assert STATE["demo"].get(f"/api/v1/agents/{STATE['echo']}").json()["credit"]["counted"] == 1
 
 

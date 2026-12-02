@@ -198,6 +198,21 @@ class Reputation:
                 "revoke_tx": a["revoke_tx"], "payment_tx": a["payment_tx"], "payment_chain_id": a["payment_chain_id"],
                 **({"error": a["error"], "attempts": a["attempts"], "looks": a["looks"]} if detail else {})}
 
+    def brief(self, invocation_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """The review of each of these calls (any status), keyed by invocation id: what a purchase list shows."""
+        if not invocation_ids:
+            return {}
+        marks = ",".join("?" * len(invocation_ids))
+        rows = self.db.query(f"SELECT * FROM reviews WHERE invocation_id IN ({marks})", invocation_ids)
+        return {r["invocation_id"]: {"id": r["id"], "score": r["score"], "reason": r["reason"], "status": r["status"],
+                                     "source": r["source"], "onchain": self.onchain_view(r["id"])} for r in rows}
+
+    def by_user(self, user_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        """The reviews an account wrote, newest first, with the agent's name."""
+        rows = self.db.query("SELECT r.*, a.name AS agent_name FROM reviews r LEFT JOIN agents a ON a.id = r.agent_id "
+                             "WHERE r.user_id = ? ORDER BY r.created_at DESC LIMIT ?", (user_id, limit))
+        return [{**self.view(r), "agent_name": r.get("agent_name") or r["agent_id"]} for r in rows]
+
     def list(self, *, agent_id: str | None = None, status: str = "recorded", limit: int = 50) -> list[dict[str, Any]]:
         sql, args = "SELECT * FROM reviews WHERE status = ?", [status]
         if agent_id:
@@ -208,13 +223,13 @@ class Reputation:
     def submit(self, user: dict[str, Any], invocation_id: str, *, order: dict[str, Any] | None,
                score: Any = None, reason: Any = None, agent_output: str | None = None,
                human: bool = True, paid_by: str | None = None) -> tuple[int, dict[str, Any]]:
-        """Record a review of one paid invocation. ``order`` is the paywall's order for it, freshly refreshed by
-        the caller. With ``agent_output`` the score and reason are read from an AI reviewer's raw answer.
+        """Record a review of one paid invocation. ``order`` is the market's record of its HSP order
+        (``McpRail.paid_order``: None unless HSP reported the payment of exactly that order). With ``agent_output`` the score and reason are read from an AI reviewer's raw answer.
         ``human`` is how the caller authenticated. Who wrote a review is decided by that, not by which fields the
         request used: a program holding an API token is an agent even when it fills in score and reason itself.
-        ``paid_by`` is for a call paid from a wallet the market does not keep (the HSP MCP rail): the address HSP
-        reported as the payer, taken from the market's own order record. The account that placed that order
-        reviews as that wallet; everyone else is, as always, not the payer."""
+        ``paid_by`` is the address HSP reported as the payer, taken from the market's own order record (a
+        self-custody wallet, or the account's custodial one). The account that placed that order reviews as that
+        wallet; everyone else is, as always, not the payer."""
         checks: list[Check] = []
         source = "human" if human and agent_output is None else "agent"
         if agent_output is not None:
@@ -232,11 +247,12 @@ class Reputation:
             reviewer = paid_by if user["id"] == inv.get("user_id") else reviewer
         payment = seller = None
         if inv and provider and payer and payer.get("wallet_address"):
-            # paid and delivered: the call succeeded and the paywall still holds the payment (not refunded)
+            # paid and delivered: the call succeeded and HSP reported the payment of its order (not refunded)
             paid = inv["status"] == "succeeded" and bool(order) and order.get("status") == "paid"
             status = (order or {}).get("hsp_status") if paid else f"invocation:{inv['status']}"
             payment = PaymentFact(invocation_id, payer["wallet_address"], provider["payout_address"], inv["amount"],
-                                  status or "", None, parse_iso(inv.get("paid_at")))
+                                  status or "", (order or {}).get("attribution_verified"), parse_iso(inv.get("paid_at")),
+                                  source="hsp-mcp")
             seller = self._seller(provider)
             if paid_by and provider.get("owner_user_id") == inv.get("user_id"):
                 # the seller's own account ordered this call: whatever wallet paid, it is the seller's

@@ -86,7 +86,7 @@ def test_clients_links_and_expected():
     assert plain.client().proxy == "socks5h://127.0.0.1:1080"
 
 
-def test_status_helpers_keep_their_old_import_path():
-    from hspkit import merchant, rail
-    assert merchant.money is rail.money and merchant.meets_confirmation("payment-safe", "payment-included")
+def test_status_helpers_are_reexported_by_the_rail():
+    from hspkit import hsp_status, rail
+    assert hsp_status.money is rail.money and hsp_status.meets_confirmation("payment-safe", "payment-included")
     assert rail.status_rank("payment-finalized") > rail.status_rank("payment-included")

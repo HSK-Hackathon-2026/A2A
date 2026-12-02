@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from ..merchant import meets_confirmation
+from ..hsp_status import meets_confirmation
 
 
 class RelayError(RuntimeError):

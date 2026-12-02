@@ -18,19 +18,19 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from hspkit.attestation import REVIEW_NETWORKS
 from hspkit.attester import ReviewAttester
+from hspkit.auto_pay import ChainView
 from hspkit.canonical import fmt_amount, to_decimal
-from hspkit.db import Database
+from hspkit.db import Database, loads
 from hspkit.guard_client import GuardError
-from hspkit.hsp_mcp import HspMcpClient
 from hspkit.llm import LlmClient
-from hspkit.networks import find_token
-from hspkit.runtime import HspRuntime, MerchantSpec
+from hspkit.policy import SpendPolicy
+from hspkit.rail import RailConfig
+from hspkit.runtime import HspRuntime
 from hspkit.util import env_int, iso_now
 from hspkit.web import mount_spa
 from pydantic import BaseModel, StrictInt
@@ -47,7 +47,7 @@ from .demo_sellers import build_router as build_demo_router
 from .guard import RULES, EmbeddedGuard
 from .guard_routes import build_router as build_guard_router
 from .http_agent import verify_market_signature
-from .market import LEGACY_MERCHANT_NAMES, MERCHANT_KEY, MERCHANT_NAME, MERCHANT_PREFIX, Market
+from .market import LEGACY_MERCHANT_NAMES, Market
 from .mcp_bridge import MarketBackend
 from .mcp_rail import McpRail
 from .mcp_server import build_server, sync_skills
@@ -63,8 +63,12 @@ EXAMPLES = ROOT / "examples" / "agents"
 SPEC_PATH = ROOT.parent / "docs" / "standards" / "MandatePay-v0.1.md"
 EXAMPLE_HTTP_SECRET = "demo-endpoint-secret"
 
+# the default spend policy of an account wallet: this market's team name (and through the guard's directory its
+# receiving address) and the rail's network (an empty network list means the rail's)
 USER_POLICY = {"max_per_tx_usd": "1.00", "daily_limit_usd": "10.00", "require_approval_over_usd": "0.08",
-               "allowed_merchants": [MERCHANT_NAME], "max_cart_ttl_sec": 3600, "velocity_max_tx": 20}
+               "allowed_merchants": [], "max_cart_ttl_sec": 3600, "velocity_max_tx": 20}
+DEMO_ACCOUNTS = (("demo", "demo1234", "Demo user", "user"), ("buyer", "buyer1234", "Buyer agent", "user"),
+                 ("provider", "provider1234", "Community Dev", "provider"), ("admin", "admin1234", "Operator", "admin"))
 
 
 class SignupIn(BaseModel):
@@ -82,6 +86,7 @@ class InvokeIn(BaseModel):
     input: dict[str, Any] = {}
     consumer: str | None = None
     client: str | None = None
+    payer: str | None = None  # the paying wallet when it is not the account's custodial one (also: X-Payer)
 
 
 class QuoteIn(BaseModel):
@@ -149,7 +154,7 @@ class ChatMsgIn(BaseModel):
 
 class HspOrderIn(BaseModel):
     input: dict[str, Any] = {}
-    payer: str  # the wallet that will pay the HSP order
+    payer: str | None = None  # the wallet that will pay the HSP order (default: the account's custodial wallet)
 
 
 class ReviewIn(BaseModel):
@@ -207,48 +212,26 @@ def review_attester() -> ReviewAttester | None:
                     "not registered yet, or the record is of the earlier (v1) contract, from before buyer-signed "
                     "reviews", deployment)
         return None
-    relayer_files = [os.environ.get("HSK_RELAYER_KEY_FILE"), ROOT.parent / "hsp-gateway-sandbox" / ".secrets" / "hsk-relayer.json"]
-    attester.shares_relayer_key = any(f and Path(f).resolve() == Path(key_file).resolve() for f in relayer_files)
     log.info("On-chain review records on: %s resolver %s", network, attester.resolver)
     return attester
 
 
-def mcp_rail(db: Database, market: Market) -> McpRail | None:
-    """Calls can also be paid through HSP's Agentic Payment MCP server when the operator names the team and the
-    receiving address: ``HSP_MCP_MERCHANT`` and ``HSP_MCP_PAY_TO`` (token: ``HSP_MCP_NETWORK``/``HSP_MCP_COIN``,
-    default sepolia USDC; server and proxy: ``HSP_MCP_URL``, ``HSP_PROXY_URL``)."""
-    merchant, pay_to = os.environ.get("HSP_MCP_MERCHANT"), os.environ.get("HSP_MCP_PAY_TO")
-    if not merchant and not pay_to:
-        return None
-    token = find_token(os.environ.get("HSP_MCP_NETWORK", "sepolia"), os.environ.get("HSP_MCP_COIN", "USDC"))
-    try:
-        if not merchant or not pay_to or token is None or not token.stable:
-            raise ValueError("HSP_MCP_MERCHANT, HSP_MCP_PAY_TO and a supported dollar stablecoin are all required")
-        rail = McpRail(db, market, HspMcpClient, merchant=merchant, pay_to=pay_to, token=token,
-                       confirmation=os.environ.get("HSP_MCP_CONFIRMATION", "payment-included"))
-    except ValueError as e:
-        log.warning("HSP MCP payment rail off: %s", e)
-        return None
-    log.info("HSP MCP payment rail on: %s → %s (%s %s)", merchant, pay_to, token.network, token.coin)
-    return rail
-
-
 def create_app(data_dir: str | Path | None = None, public_url: str | None = None,
-               gateway_url: str | None = None) -> FastAPI:
+               rail: RailConfig | None = None) -> FastAPI:
+    """The whole service. ``rail``: the HSP MCP rail configuration (default ``RailConfig.from_env()``); tests pass
+    one built on the in-process fakes. Nothing here needs HSP to be reachable to start."""
     port = env_int("PORT", 4100)
     data = Path(data_dir or os.environ.get("DATA_DIR") or ROOT / "data")
     data.mkdir(parents=True, exist_ok=True)
     public = (public_url or os.environ.get("PUBLIC_URL") or f"http://localhost:{port}").rstrip("/")
-    gateway = (gateway_url or os.environ.get("HSP_GATEWAY_URL") or "http://localhost:4000").rstrip("/")
-    mode = os.environ.get("HSP_MODE", "sandbox")
-    merchant_name = os.environ.get("HSP_MERCHANT_NAME") or MERCHANT_NAME
-    user_policy = {**USER_POLICY, "allowed_merchants": [merchant_name]}
+    rail = rail or RailConfig.from_env()
+    user_policy = {**USER_POLICY, "allowed_merchants": [rail.merchant]}
     db = Database(data / "market.db", SCHEMA)
-    # Spend Guard built into Delego: custody of the account wallet + policy check before every signature (every
-    # channel: Delego, A2A, MCP, OpenAI API, AgentPort web console, HTTP API), human approvals and the decision log,
-    # running in this process (no separate service).
-    guard = EmbeddedGuard(data / "guard", gateway, mode)
-    rt = HspRuntime("agent-market", data, public, guard=guard.client("agent-market"), gateway_url=gateway, mode=mode)
+    # Spend Guard built into Delego: custody of the account wallet + order checks and policy before every signature
+    # (every channel: Delego, A2A, MCP, OpenAI API, AgentPort web console, HTTP API), human approvals and the decision
+    # log, running in this process (no separate service). It pays HSP orders and sends treasury transfers itself.
+    guard = EmbeddedGuard(data / "guard", rail)
+    rt = HspRuntime("agent-market", data, public, guard=guard.client("agent-market"), rail=rail)
     llm = LlmClient()
     market = Market(db, rt, llm, data / "media", public)
     # reviews of paid calls → credit tier → price ceiling per call and payout hold for user-registered providers
@@ -256,7 +239,25 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     # no voucher for a payment from a wallet the guard holds the key of: its "buyer's signature" would be ours too
     reputation.custody = lambda address: bool(guard.guard.db.one(
         "SELECT 1 AS x FROM wallets WHERE lower(address) = ?", (str(address).lower(),)))
-    rail = mcp_rail(db, market)
+    # every paid call is an order on HSP's Agentic Payment MCP server
+    market.rail = mcp_rail = McpRail(db, market, rail)
+
+    def guard_flow_state(flow_id: str) -> str | None:
+        """What the Spend Guard did with an HSP order (see ``McpRail.guard_state``)."""
+        gdb = guard.guard.db
+        if gdb.one("SELECT 1 AS x FROM signatures WHERE flow_id = ? LIMIT 1", (flow_id,)):
+            return "signed"
+        rows = gdb.query("SELECT d.execution_status, a.status AS approval FROM decisions d "
+                         "LEFT JOIN approvals a ON a.id = d.approval_id WHERE d.kind = 'payment' AND d.flow_id = ?",
+                         (flow_id,))
+        if not rows:
+            return None
+        refused = all(r["execution_status"] in ("blocked", "failed", "rejected")
+                      or (r["execution_status"] == "awaiting_approval" and r["approval"] in ("expired", "rejected"))
+                      for r in rows)
+        return "refused" if refused else "pending"
+
+    mcp_rail.guard_state = guard_flow_state
     background: set[asyncio.Task] = set()
 
     def attest_soon() -> None:
@@ -266,20 +267,71 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
             background.add(task)
             task.add_done_callback(background.discard)
     auth = Auth(db)
-    calls = CallJobs(market, rt, public)
+    calls = CallJobs(market, rt, public, auth)
 
     async def ensure_user_wallet(u: dict[str, Any]) -> dict[str, Any]:
         if u.get("wallet_id") and guard.guard.wallet_row(u["wallet_id"]):
             return u
+        # testnet wallets start empty: the wallet page links to the public faucet
         w = await rt.agent_wallet(f"user:{u['id']}", f"{u['username']} agent wallet", kind="agent",
-                                  policy=user_policy, fund={"USDC": "20"}, owner=u["username"])
+                                  policy=user_policy, owner=u["username"])
         db.update("users", "id", u["id"], {"wallet_id": w["id"], "wallet_address": w["address"]})
         return auth.user(u["id"])  # type: ignore[return-value]
 
+    async def resolve_item(flow_id: str) -> dict[str, Any] | None:
+        """What an order buys and from whom, from the market's own records (never from the paying client): the
+        agent (skill scope rules) and the seller's credit (seller rules of the buyer's spend policy). The seller's
+        on-chain review record is read only when the paying wallet's policy asks for it."""
+        row = db.one("SELECT i.agent_id, i.quote, a.name, a.category, a.provider_id, o.payer FROM invocations i "
+                     "JOIN agents a ON a.id = i.agent_id LEFT JOIN mcp_orders o ON o.invocation_id = i.id "
+                     "WHERE i.flow_id = ?", (flow_id,))
+        if not row:
+            return None
+        out: dict[str, Any] = {"agent_id": row["agent_id"], "agent_name": row["name"],
+                               "category": row["category"] or "Other"}
+        base = (loads(row["quote"], None) or {}).get("base")
+        if base is not None:
+            out["listed_price_usd"] = str(base)
+        credit = reputation.credit_view(row["provider_id"])
+        out["seller_exempt"] = bool(credit.get("exempt"))
+        if not credit.get("exempt"):
+            out["seller_tier"] = credit.get("tier")
+            out["seller_reviews"] = int(credit.get("counted") or 0)
+            if credit.get("average") is not None:
+                out["seller_score"] = str(credit["average"])
+            out.update(await onchain_record(row["provider_id"], row.get("payer")))
+        return out
+
+    async def onchain_record(provider_id: str, payer: str | None) -> dict[str, Any]:
+        att = reputation.attester
+        w = guard.guard.db.one("SELECT policy FROM wallets WHERE lower(address) = ?", ((payer or "").lower(),))
+        try:
+            wants = bool(w) and SpendPolicy(**(loads(w["policy"]) or {})).min_onchain_reviews > 0
+        except ValueError:
+            wants = False
+        if att is None or not wants:
+            return {}
+        prov = market.provider(provider_id)
+        claimed = int(db.scalar(
+            "SELECT COUNT(*) FROM review_attestations ra JOIN reviews r ON r.id = ra.review_id WHERE r.provider_id = ? "
+            "AND ra.status = 'recorded' AND ra.data IS NOT NULL", (provider_id,)) or 0)
+        out: dict[str, Any] = {"seller_onchain_claimed": claimed}
+        record = await ChainView(att.rpc_url, transport=getattr(att, "_transport", None)).review_record(
+            att.resolver, prov["payout_address"]) if prov else None
+        if record is not None:  # no answer: the rule that needs it fails closed in the guard
+            out.update(seller_onchain_reviews=int(record[0]), seller_onchain_average=str(record[1]))
+        return out
+
+    guard.guard.item_resolver = resolve_item
+
+    def rail_status() -> dict[str, Any]:
+        return {**rail.public(), "reachable": mcp_rail.reachable, "tools_pinned": mcp_rail.tools_pinned,
+                "treasury": (rt.treasury or {}).get("address"), "treasury_custodial": rt.custodial,
+                "auto_transfers": rt.auto_transfers, "guard": {"embedded": True, "rules": len(RULES)}}
+
     # MandatePay bindings: A2A (AgentPort agents as A2A agents) + MCP server + OpenAI-compatible API
     backend = MarketBackend(db=db, market=market, calls=calls, rt=rt, auth=auth, self_url=public, public_url=public,
-                            merchant_name=merchant_name,
-                            ensure_wallet=ensure_user_wallet)
+                            merchant_name=rail.merchant, ensure_wallet=ensure_user_wallet)
     mcp_server = build_server(backend)
     mcp_app = mcp_server.streamable_http_app(streamable_http_path="/mcp")
     agentport_a2a = AgentPortA2A(db=db, market=market, backend=backend, public_url=public)
@@ -315,11 +367,14 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     }
 
     async def seed_demo() -> None:
-        for username, pw, name, role in (("demo", "demo1234", "Demo user", "user"),
-                                         ("provider", "provider1234", "Community Dev", "provider"),
-                                         ("admin", "admin1234", "Operator", "admin")):
+        for username, pw, name, role in DEMO_ACCOUNTS:
             u = auth.by_username(username) or auth.create_user(username, pw, name, role)
-            await ensure_user_wallet(auth.user(u["id"]))  # type: ignore[arg-type]
+            u = await ensure_user_wallet(auth.user(u["id"]))  # type: ignore[arg-type]
+            if username == "demo":
+                # the web demo account pays from its custodial wallet (one account, one paying wallet); the "buyer"
+                # account is for the self-custody CLI buyer, which names its own wallet on its first order
+                db.execute("INSERT OR IGNORE INTO mcp_claims (user_id, payer, created_at) VALUES (?, ?, ?)",
+                           (u["id"], u["wallet_address"], iso_now()))
         prov = auth.user(auth.by_username("provider")["id"])  # type: ignore[index]
         assert prov
         for aid, spec in seed_agents.items():
@@ -342,8 +397,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
                 if done:
                     log.info("refunded %d unredeemed payments", len(done))
                 attest_soon()  # retries, receipts that came late, reviews dropped since
-                if app.state.mcp_rail is not None:
-                    app.state.mcp_rail.expire_stale()
+                app.state.mcp_rail.expire_stale()
             except Exception:  # noqa: BLE001
                 log.exception("housekeeping failed")
 
@@ -383,43 +437,20 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
                     **migrate_guard(guard.guard.db)}
         if any(moved_en.values()):
             log.info("carried stored values over to English: %s", {k: v for k, v in moved_en.items() if v})
-        # the HSP merchant was renamed (Agent Market → AgentPort): carry spend policies and the treasury label over
-        # before the first payment; the gateway record itself is renamed in place by rt.start (same app_key)
-        moved = guard.guard.rename_merchant(LEGACY_MERCHANT_NAMES, merchant_name)
+        # the treasury wallet; without HSP_MCP_PAY_TO it is where HSP pays the market (custodial: refunds and
+        # payouts go out by themselves)
+        await rt.start()
+        # the market's team name changed over time (Agent Market → AgentPort → the HSP team name): carry spend
+        # policies and the treasury label over before the first payment
+        moved = guard.guard.rename_merchant(LEGACY_MERCHANT_NAMES, rail.merchant)
         if any(moved.values()):
-            log.info("merchant renamed to %s: %s", merchant_name, moved)
-        await rt.start([MerchantSpec(MERCHANT_KEY, merchant_name, prefix=MERCHANT_PREFIX, confirmation="payment-included",
-                                     default_ttl=1800, previous_names=LEGACY_MERCHANT_NAMES)])
-        await guard.guard.sync_merchants(force=True)      # sandbox: the directory now shows the renamed merchant
-        if rt.mode == "live":
-            # HSP has no merchant directory: the guard trusts our own merchant key and treasury
-            for pw in rt.paywalls.values():
-                c = pw.merchant.cfg
-                guard.guard.add_merchant(c.merchant_name, c.public_key_pem, [c.pay_to])
-            # our gateway as live bridge (HSP_UPSTREAM_URL) keeps serving /sandbox/* on HashKey Chain: relayer for
-            # refunds and settlements, balances. Straight at HashKey's HSP there is none, so treasury transfers stay off.
-            try:
-                async with httpx.AsyncClient(timeout=5) as c:
-                    hz = (await c.get(f"{gateway}/healthz")).json()
-            except (httpx.HTTPError, ValueError):
-                hz = {}
-            guard.guard.helpers = bool(hz.get("upstream"))
-            if guard.guard.helpers and hz.get("chain") == "simulated":
-                log.warning("live bridge runs a simulated chain: refunds and settlements will not reach HashKey Chain")
-        if reputation.attester is not None and getattr(reputation.attester, "shares_relayer_key", False):
-            # the gateway keeps its own nonce for the relayer key: a second sender with that key makes its
-            # settlement transactions collide. Fine while the gateway's chain is simulated, not otherwise.
-            try:
-                async with httpx.AsyncClient(timeout=5) as c:
-                    chain_mode = (await c.get(f"{gateway}/healthz")).json().get("chain")
-            except (httpx.HTTPError, ValueError):
-                chain_mode = None
-            if chain_mode != "simulated":
-                log.warning("On-chain review records off: the attester key is the gateway's relayer key. While the gateway "
-                            "sends transactions to a real chain, give the attester a key of its own "
-                            "(REVIEW_ATTESTER_KEY_FILE)")
-                reputation.attester = None
+            log.info("merchant renamed to %s: %s", rail.merchant, moved)
+        log.info("HSP MCP rail: %s pays to %s (%s %s, custodial: %s) via %s", rail.merchant, rail.pay_to,
+                 rail.token.network, rail.token.coin, rt.custodial, rail.mcp_url)
+        # HSP is asked in the background: an unreachable server must not keep the market from starting
+        app.state.probe_task = asyncio.create_task(mcp_rail.probe())
         await market.seed()
+        await market.sync_treasury_policy()
         sync_skills(mcp_server, backend)
         app.state.seed_task = asyncio.create_task(seed_and_sync())
         app.state.llm_task = asyncio.create_task(llm.available(refresh=True))
@@ -431,6 +462,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         app.state.housekeeping.cancel()
         if app.state.settlement_task:
             app.state.settlement_task.cancel()
+        app.state.probe_task.cancel()
         await rt.stop()
         await guard.stop()
 
@@ -439,17 +471,20 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
                               "pay-per-call on HSP) and Delego, the A2A AI agent service on top of it.")
     app.state.market = market
     app.state.reputation = reputation
-    app.state.mcp_rail = rail
+    app.state.mcp_rail = mcp_rail
+    app.state.rail = rail
+    app.state.rt = rt
+    app.state.calls = calls
     app.state.guard = guard
     app.state.auth = auth
     app.add_middleware(McpDispatch, mcp_app=mcp_app)
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
                        expose_headers=["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "Mcp-Session-Id"])
-    app.include_router(rt.webhook_router())
     app.include_router(build_openai_router(market=market, backend=backend, chat=chat, auth=auth,
                                            ensure_wallet=ensure_user_wallet, llm=llm))
     app.include_router(build_guard_router(embedded=guard, auth=auth, chat=chat, ensure_wallet=ensure_user_wallet,
-                                          user_policy=user_policy, gateway_url=rt.gateway_url))
+                                          user_policy=user_policy, rail_status=rail_status,
+                                          paying_wallet=lambda u: mcp_rail.bound_payer(u["id"])))
     app.include_router(agentport_a2a.router())
 
     def read_scope(request: Request) -> dict[str, Any]:
@@ -494,12 +529,13 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     @app.get("/api/v1/system")
     async def system() -> dict:
         await llm.available()
-        pw = rt.paywalls.get(MERCHANT_KEY)
-        return {"hsp": {"mode": rt.mode, "gateway_url": rt.gateway_url,
-                        "merchant": pw.merchant.cfg.merchant_name if pw else merchant_name,
-                        "treasury": rt.treasuries.get(MERCHANT_KEY, {}).get("address"),
-                        "guard": {"embedded": True, "rules": len(RULES)}},
-                "settlement": {"auto": auto_settle["interval_sec"] > 0, **auto_settle},
+        att = reputation.attester
+        reviews = {"onchain": att is not None, "network": getattr(att, "network", None),
+                   "chain_id": getattr(att, "chain_id", None), "resolver": getattr(att, "resolver", None),
+                   "schema_uid": getattr(att, "schema_uid", None), "explorer": getattr(att, "explorer", None)}
+        return {"hsp": rail_status(), "reviews": reviews, "demo_sellers": demo_sellers,
+                "settlement": {"auto": auto_settle["interval_sec"] > 0, "possible": rt.treasury is not None,
+                               "auto_transfers": rt.auto_transfers, **auto_settle},
                 "services": {
                     "agentport": {"name": "AgentPort", "path": "/", "tagline": "The Gateway to Agent Economy",
                                   "a2a": {"card": f"{public}/.well-known/agent-card.json", "registry": f"{public}/a2a/agents",
@@ -586,9 +622,24 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         a = market.agent(agent_id)
         return market.quote(a, market.validate_input(a, body.input))
 
+    async def paying_user(request: Request) -> dict[str, Any] | None:
+        """The account behind a paid call (login session, API token with the pay scope, or the market's own call
+        token), or None for an anonymous caller. A token without the pay scope is refused outright."""
+        ctx = auth.context(request)
+        if not ctx:
+            return None
+        if not ctx.can("pay"):
+            raise HTTPException(403, "This API token does not have payment (pay) permission")
+        return await ensure_user_wallet(ctx.user)
+
     @app.post("/api/v1/agents/{agent_id}/invoke")
     async def invoke(agent_id: str, body: InvokeIn, request: Request) -> JSONResponse:
-        status, out, headers = await market.invoke(agent_id, body.input, request.headers.get("x-hsp-payment"),
+        """One paid call. No payment id: 402 with the HSP order to pay (payer: the body's ``payer``, the
+        ``X-Payer`` header, or the account's custodial wallet). With ``X-HSP-Payment: <invocation id>``: the
+        result once HSP reports the payment (402 ``payment_not_confirmed`` until then)."""
+        user = await paying_user(request)
+        status, out, headers = await market.invoke(agent_id, body.input, request.headers.get("x-hsp-payment"), user=user,
+                                                   payer=body.payer or request.headers.get("x-payer"),
                                                    consumer=body.consumer, client=body.client or "api")
         return JSONResponse(out, status_code=status, headers=headers)
 
@@ -653,9 +704,9 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         # a person in the web UI is "web", a program holding an API token is "api"
         ctx = auth.context(request)
         client = "web" if ctx and ctx.human else "api"
-        if body.wait:
-            return await calls.run_call(user, body.agent_id, body.input, max_price_usd=max_price, scope_id=body.scope_id,
-                                        client=client, approval_wait=0)
+        if body.wait:  # a job as well: its id is what /collect takes when the payment is not confirmed in time
+            return await calls.run(user, body.agent_id, body.input, max_price_usd=max_price, scope_id=body.scope_id,
+                                   client=client, approval_wait=0)
         return calls.start(user, body.agent_id, body.input, max_price_usd=max_price, scope_id=body.scope_id,
                            client=client, approval_wait=180)
 
@@ -666,9 +717,26 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
             raise HTTPException(404, "call not found")
         return job
 
+    @app.post("/api/v1/me/calls/{call_id}/collect")
+    async def me_call_collect(call_id: str, user: dict = Depends(actor)) -> dict:
+        """A call whose payment was not confirmed in time: ask for its result again (it is never paid twice)."""
+        job = await calls.collect(call_id, user)
+        if not job:
+            raise HTTPException(404, "call not found")
+        return job
+
     @app.get("/api/v1/me/invocations")
     async def me_invocations(user: dict = Depends(current)) -> list:
-        return market.invocations(user_id=user["id"], limit=100)
+        rows = market.invocations(user_id=user["id"], limit=100)
+        reviews = reputation.brief([r["id"] for r in rows])
+        for r in rows:
+            r.pop("input_hash", None)
+            r["review"] = reviews.get(r["id"])
+        return rows
+
+    @app.get("/api/v1/me/reviews")
+    async def me_reviews(user: dict = Depends(current)) -> list:
+        return reputation.by_user(user["id"])
 
     @app.get("/api/v1/me/installs")
     async def installs(user: dict = Depends(current)) -> list:
@@ -782,18 +850,16 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     # ------------------------------------------------------------ HSP MCP rail
     @app.post("/api/v1/agents/{agent_id}/hsp-order")
     async def hsp_order(agent_id: str, body: HspOrderIn, user: dict = Depends(actor)) -> JSONResponse:
-        """Open an HSP order for one call. The buyer pays it from its own wallet, then redeems the result."""
-        if app.state.mcp_rail is None:
-            raise HTTPException(409, "The HSP MCP payment rail is off")
-        status, out = await app.state.mcp_rail.create(user, agent_id, body.input, body.payer)
+        """Open an HSP order for one call (the same order ``invoke`` answers 402 with). The buyer pays it from its
+        own wallet, then redeems the result."""
+        user = await ensure_user_wallet(user)
+        status, out = await mcp_rail.create(user, agent_id, body.input, body.payer, client="api")
         return JSONResponse(out, status_code=status)
 
     @app.post("/api/v1/invocations/{invocation_id}/redeem")
     async def redeem(invocation_id: str, user: dict = Depends(actor)) -> JSONResponse:
         """The result of a call paid through HSP, once HSP reports that payment."""
-        if app.state.mcp_rail is None:
-            raise HTTPException(409, "The HSP MCP payment rail is off")
-        status, out = await app.state.mcp_rail.redeem(user, invocation_id)
+        status, out = await mcp_rail.redeem(user, invocation_id)
         return JSONResponse(out, status_code=status)
 
     # ------------------------------------------------------------ reviews / credit
@@ -803,13 +869,9 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         user = await ensure_user_wallet(user)
         ctx = auth.context(request)
         inv = market.invocation(body.invocation_id)
-        rail = app.state.mcp_rail
-        paid_by = None
-        if inv and rail is not None and rail.order(inv["id"]):  # paid through HSP MCP: our record of that order
-            order = rail.paid_order(inv["id"])
-            paid_by = order["payer"] if order else None
-        else:
-            order = await rt.paywalls[MERCHANT_KEY].refresh(inv["payment_id"]) if inv and inv.get("payment_id") else None
+        # our record of the call's HSP order: paid (HSP reported exactly that payment) or not, and by which wallet
+        order = mcp_rail.paid_order(inv["id"]) if inv else None
+        paid_by = order["payer"] if order else None
         status, out = reputation.submit(user, body.invocation_id, order=order, score=body.score, reason=body.reason,
                                         agent_output=body.agent_output, human=bool(ctx and ctx.human), paid_by=paid_by)
         if status == 201:
@@ -897,8 +959,9 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
 
     @app.get("/api/v1/admin/rail")
     async def rail_attention(user: dict = Depends(admin_view)) -> list:
-        """HSP MCP rail: paid calls that failed, runs cut off, sales whose money is not in the treasury yet."""
-        return app.state.mcp_rail.attention() if app.state.mcp_rail is not None else []
+        """HSP MCP rail: paid calls whose refund did not go out by itself, runs cut off, sales whose money is not in
+        the treasury yet."""
+        return mcp_rail.attention()
 
     @app.post("/api/v1/admin/rail/{invocation_id}/funded")
     async def rail_funded(invocation_id: str, user: dict = Depends(admin)) -> JSONResponse:
