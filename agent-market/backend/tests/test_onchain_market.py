@@ -139,6 +139,43 @@ def test_a_settlement_without_a_receipt_stays_settling_until_the_chain_shows_it(
     assert st["status"] == "executed" and st["tx_hash"] == labs["tx_hash"] and len(node.sent) == sent
 
 
+def test_a_refund_being_sent_or_unanswered_is_not_the_operators_yet(stack):
+    """While the automatic refund of a failed call is on its way the call already says "failed". Its refund says
+    "sending" from the same write, and "unknown" when the guard gave no answer: neither can be marked as sent by
+    hand (that click, plus the transfer the guard may still send, would refund twice)."""
+    from hspkit.guard_client import GuardError
+
+    market, admin = STATE["market"], STATE["admin"]
+    seen: dict = {}
+    refund_call = market.refund_call
+
+    async def watch(order, **kw):
+        seen.update(market.invocation(order["invocation_id"]))  # the row as the operator would see it meanwhile
+        return await refund_call(order, **kw)
+
+    market.refund_call = watch
+    try:
+        fail = failing_call(5)
+    finally:
+        market.refund_call = refund_call
+    assert seen["status"] == "failed" and seen["refund"]["status"] == "sending"
+    assert fail["refund"]["status"] == "executed"
+
+    refund = market.rt.refund
+
+    async def silent(*a, **kw):
+        raise GuardError("the guard did not answer", 0, None)
+
+    market.rt.refund = silent
+    try:
+        lost = failing_call(6)
+    finally:
+        market.rt.refund = refund
+    assert lost["refund"]["status"] == "unknown"
+    early = admin.post(f"/api/v1/admin/rail/{lost['invocation_id']}/refunded", json={"tx_hash": "0x" + "ef" * 32})
+    assert early.status_code == 409 and early.json()["error"] == "not_a_manual_refund"
+
+
 def test_a_reverted_transfer_stays_open_until_its_authorization_is_dead(stack):
     """The reverted transaction carries the signed authorization: until it expires anyone can submit it again. A
     refund by hand or a second payout before then could pay twice, so neither is possible until it is dead."""

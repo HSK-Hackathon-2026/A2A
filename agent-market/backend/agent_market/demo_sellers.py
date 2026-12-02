@@ -142,14 +142,48 @@ REASONS = {5: "Accurate, exactly as requested", 4: "Accurate, but a little slow"
            3: "Usable, but some items were missing"}
 
 
+def _seed_account(auth: Auth, db: Database, s: dict[str, Any], password: str) -> dict[str, Any] | None:
+    """The demo seller's account, when this seeding is the one that made it. A name somebody registered first is
+    left alone: the demo agents, their endpoint secret and the labelled review history never land on an account a
+    stranger holds (anyone may sign up, and may pick a demo seller's name or a demo agent's id before the first
+    seeding).
+
+    An account from before this mark existed is taken over only when it already carries what seeding alone
+    leaves: every agent of this seller, and, for a seller with a labelled history, its ``source = 'seed'``
+    reviews."""
+    db.execute("CREATE TABLE IF NOT EXISTS demo_seed (username TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at TEXT)")
+    u = auth.by_username(s["username"])
+    if u is None:
+        u = auth.create_user(s["username"], password, s["name"], "provider")
+        db.insert("demo_seed", {"username": s["username"], "user_id": u["id"], "created_at": iso(now())}, or_replace=True)
+        return u
+    mark = db.one("SELECT user_id FROM demo_seed WHERE username = ?", (s["username"],))
+    if mark:
+        return u if mark["user_id"] == u["id"] else None
+    owned = [db.one("SELECT provider_id FROM agents WHERE id = ? AND owner_user_id = ?", (a["id"], u["id"]))
+             for a in s["agents"]]
+    seeded = all(owned) and (not s.get("history") or bool(db.one(
+        "SELECT 1 FROM reviews WHERE provider_id = ? AND source = 'seed'", (owned[0]["provider_id"],))))
+    if seeded:
+        db.insert("demo_seed", {"username": s["username"], "user_id": u["id"], "created_at": iso(now())}, or_replace=True)
+        return u
+    log.warning("demo seller %s: an account with this name exists and was not made by the seeding; left alone",
+                s["username"])
+    return None
+
+
 async def seed_demo_sellers(auth: Auth, market: Market, db: Database, examples: Path, public: str,
                             ensure_wallet: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]) -> None:
     """Register the demo sellers and their agents once; add the labelled review history once."""
+    owners: list[str] = []
     for s in SELLERS:
         # nobody needs to log in as a demo seller. With DEMO_SELLER_PASSWORD the operator can (to show the
         # seller's payout screen); without it each account gets a password nobody knows.
         password = os.environ.get("DEMO_SELLER_PASSWORD") or secrets.token_urlsafe(24)
-        u = auth.by_username(s["username"]) or auth.create_user(s["username"], password, s["name"], "provider")
+        u = _seed_account(auth, db, s, password)
+        if u is None:
+            continue
+        owners.append(u["id"])
         user = await ensure_wallet(auth.user(u["id"]))  # type: ignore[arg-type]
         for a in s["agents"]:
             if db.one("SELECT 1 FROM agents WHERE id = ?", (a["id"],)):
@@ -167,15 +201,17 @@ async def seed_demo_sellers(auth: Auth, market: Market, db: Database, examples: 
             except HTTPException as e:
                 log.warning("demo seller %s: %s was not registered: %s", s["username"], a["id"], e.detail)
         if s.get("history"):
-            seed_history(db, s["history"])
+            seed_history(db, s["history"], u["id"])
     endpoints = [a["id"] for s in SELLERS for a in s["agents"] if a.get("endpoint")]
-    db.execute(f"UPDATE agents SET endpoint_secret = ? WHERE id IN ({','.join('?' * len(endpoints))}) AND kind = 'http'",
-               [SECRET, *endpoints])
+    if owners:  # only on the demo sellers' own agents: an id somebody else took first keeps its own secret
+        db.execute(f"UPDATE agents SET endpoint_secret = ? WHERE id IN ({','.join('?' * len(endpoints))}) "
+                   f"AND kind = 'http' AND owner_user_id IN ({','.join('?' * len(owners))})", [SECRET, *endpoints, *owners])
 
 
-def seed_history(db: Database, h: dict[str, Any]) -> int:
-    """Reviews that stand in for days of past sales. Marked ``source = 'seed'``; nothing was paid for them."""
-    agent = db.one("SELECT id, provider_id FROM agents WHERE id = ?", (h["agent"],))
+def seed_history(db: Database, h: dict[str, Any], owner_user_id: str) -> int:
+    """Reviews that stand in for days of past sales. Marked ``source = 'seed'``; nothing was paid for them. Only on
+    an agent the demo seller itself owns: an id somebody else registered first gets none."""
+    agent = db.one("SELECT id, provider_id FROM agents WHERE id = ? AND owner_user_id = ?", (h["agent"], owner_user_id))
     if not agent or db.one("SELECT 1 FROM reviews WHERE provider_id = ? AND source = 'seed'", (agent["provider_id"],)):
         return 0
     total = h["payers"] * h["each"]

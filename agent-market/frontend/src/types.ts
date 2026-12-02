@@ -932,6 +932,8 @@ export interface SpendPolicy {
   min_remaining_sec: number;
   max_cart_ttl_sec: number;
   max_signature_validity_sec: number;
+  /** how much more than the agreed price HSP's quote may ask the wallet to sign (default "0.50") */
+  max_quote_fee_usd?: string;
   velocity_max_tx: number;
   velocity_window_sec: number;
   block_duplicate_cart: boolean;
@@ -1204,6 +1206,7 @@ export interface PolicyUpdate {
   /** null clears */
   new_seller_max_usd?: string | null;
   min_onchain_reviews?: number;
+  max_quote_fee_usd?: string;
 }
 
 export interface Approval {

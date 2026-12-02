@@ -26,6 +26,7 @@ ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 EDITABLE = ("enabled", "max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd", "require_approval_over_usd",
             "allowed_merchants", "allowed_tokens", "max_cart_ttl_sec", "min_remaining_sec", "velocity_max_tx",
             "velocity_window_sec", "block_duplicate_cart", "require_merchant_signature",
+            "max_quote_fee_usd",  # how much more than the agreed price HSP's quote may ask the wallet to sign
             "skill_rules", "default_skill_action", "channel_rules", "time_window",
             # rules about the seller (its credit tier, review score and on-chain review record)
             "min_seller_tier", "min_seller_score", "min_seller_reviews", "new_seller_max_usd", "min_onchain_reviews",
@@ -50,6 +51,7 @@ class PolicyIn(BaseModel):
     monthly_limit_usd: str | None = None
     require_approval_over_usd: str | None = None
     clear_approval: bool = False  # legacy form flag == require_approval_over_usd: null
+    max_quote_fee_usd: str | None = None
     allowed_merchants: list[str] | None = None
     allowed_tokens: list[str] | None = None
     max_cart_ttl_sec: int | None = None

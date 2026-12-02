@@ -444,8 +444,11 @@ class McpRail:
     async def _failed(self, a: dict[str, Any], o: dict[str, Any], receipt: dict[str, Any], error: str,
                       t0: float) -> tuple[int, dict[str, Any]]:
         ms, inv_id = int((time.time() - t0) * 1000), o["invocation_id"]
+        # the refund is marked as on its way in the same write that says "failed": while it is being sent the call
+        # is not one the operator may mark as refunded by hand (Market.mark_refund_sent)
         self.db.update("invocations", "id", inv_id, {
-            "status": "failed", "error": error, "duration_ms": ms, "receipt": dumps(receipt), "completed_at": iso_now()})
+            "status": "failed", "error": error, "duration_ms": ms, "receipt": dumps(receipt), "completed_at": iso_now(),
+            "refund": dumps({"status": "sending", "amount": o["amount_usd"], "reason": "agent_failed"})})
         self.db.execute("UPDATE agents SET calls = calls + 1, failures = failures + 1, total_ms = total_ms + ? WHERE id = ?",
                         (ms, a["id"]))
         status, refund = await self.market.refund_call(o, reason="agent_failed",

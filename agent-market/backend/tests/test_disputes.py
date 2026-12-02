@@ -386,3 +386,26 @@ def test_no_answer_from_the_guard_is_unknown_not_failed(stack):
         assert decide(inv, "refund").status_code == 200 and ledger(stack, inv) == "refunded"  # it had gone out after all
     finally:
         market.rt.refund, market.rt.guard.get_decision = real_refund, real_get
+
+
+
+def test_a_refund_decided_after_the_orders_time_is_checked_on_the_chain(stack):
+    """HSP stops answering about an order once its time is over, and a bad review usually comes later than that. The
+    refund is then checked against the payment transaction on the payment chain, and still goes out once."""
+    market, node, hsp = stack["app"].state.market, stack["chain"], stack["hsp"]
+    late = bad_call("The answer was wrong, noticed a day later")
+    inv = late["invocation_id"]
+    order = market.rail.order(inv)
+    hsp.timed_out.add(order["flow_id"])
+    before = usdc(stack, STATE["wallet"])
+    blocked = decide(inv, "refund")  # the chain does not show the payment (yet): nothing is sent
+    assert blocked.status_code == 403 and "not a successful transaction" in blocked.json()["message"]
+    assert usdc(stack, STATE["wallet"]) == before
+    gross = Decimal(market.db.one("SELECT gross FROM ledger WHERE invocation_id = ?", (inv,))["gross"])
+    treasury = STATE["demo"].get("/api/v1/system").json()["hsp"]["treasury"]
+    node.record_transfer(order["tx_hash"], STATE["wallet"], treasury, int(gross * 1_000_000))  # HSP's settlement
+    r = decide(inv, "refund")
+    assert r.status_code == 200, r.text
+    assert r.json()["dispute"]["status"] == "done" and usdc(stack, STATE["wallet"]) == before + gross
+    again = decide(inv, "refund")  # asking twice does not pay twice
+    assert again.status_code == 200 and usdc(stack, STATE["wallet"]) == before + gross

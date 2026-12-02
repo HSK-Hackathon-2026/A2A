@@ -33,10 +33,13 @@ _NETWORKS = frozenset(t.network for t in TOKENS)
 def _money_or_none(v: str | None) -> str | None:
     if v is None or v == "":
         return None
-    d = to_decimal(v)
-    if d < 0:
-        raise ValueError("limits must be >= 0")
-    return fmt_amount(d)
+    try:
+        d = to_decimal(v)
+        if d < 0:
+            raise ValueError("limits must be >= 0")
+        return fmt_amount(d)
+    except ArithmeticError:  # decimal's own errors are not ValueErrors: an amount out of range ("1e30")
+        raise ValueError("not an amount") from None
 
 
 class SkillRule(BaseModel):
@@ -120,6 +123,9 @@ class SpendPolicy(BaseModel):
     max_cart_ttl_sec: int = 3 * 3600
     # HSP decides how long a quote's signature stays valid (QA: one hour); a smaller bound here refuses such quotes
     max_signature_validity_sec: int = Field(3600, ge=1)
+    # HSP's quote for signing is the price plus its conversion and network fee. How much more than the agreed price
+    # one payment may be signed for; above it the payment is refused before any signature
+    max_quote_fee_usd: str = "0.50"
     velocity_max_tx: int = 30
     velocity_window_sec: int = 60
     block_duplicate_cart: bool = True
@@ -143,6 +149,14 @@ class SpendPolicy(BaseModel):
     @classmethod
     def _money(cls, v: str | None) -> str | None:
         return _money_or_none(v)
+
+    @field_validator("max_quote_fee_usd")
+    @classmethod
+    def _fee(cls, v: str) -> str:
+        out = _money_or_none(v)
+        if out is None:
+            raise ValueError("max_quote_fee_usd must be an amount of 0 or more")
+        return out
 
     @field_validator("min_seller_score")
     @classmethod

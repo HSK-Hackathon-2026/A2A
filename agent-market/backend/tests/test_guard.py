@@ -511,7 +511,11 @@ def test_transfer_outcomes_unconfirmed_reverted_refused(world):
         assert "reverted" in d["error"] and spend_status(g, d["decision_id"]) == "reserved"
         await g.reconcile()
         assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "unconfirmed"
-        expire_transfer(g, d["decision_id"])  # dead and unused: only now is it over
+        expire_transfer(g, d["decision_id"])
+        node.behind_sec = 3600  # a node that lags behind has not seen the deadline pass: its "unused" is not final
+        await g.reconcile()
+        assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "unconfirmed"
+        node.behind_sec = 0  # dead and unused: only now is it over
         await g.reconcile()
         done = await world.provider.get_decision(d["decision_id"])
         assert done["execution_status"] == "failed" and "reverted" in done["error"]
@@ -525,6 +529,10 @@ def test_transfer_outcomes_unconfirmed_reverted_refused(world):
         await g.reconcile()
         assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "unconfirmed"
         expire_transfer(g, d["decision_id"])
+        node.behind_sec = 3600
+        await g.reconcile()
+        assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "unconfirmed"
+        node.behind_sec = 0
         await g.reconcile()
         done = await world.provider.get_decision(d["decision_id"])
         assert done["execution_status"] == "failed" and done["payment"]["receipt"] == "expired"
@@ -572,9 +580,14 @@ def test_sandbox_era_policies_are_migrated(tmp_path, world):
     old = {**json.loads(g.wallet_row(world.agent["id"])["policy"]), "allowed_networks": ["hashkey-testnet"],
            "max_signature_validity_sec": 300}
     g.db.update("wallets", "id", world.agent["id"], {"policy": dumps(old)})
+    g.db.execute("PRAGMA user_version = 0")  # a database the sandbox-era guard left
     again = Guard(tmp_path / "guard", world.rail)
     pol = json.loads(again.wallet_row(world.agent["id"])["policy"])
     assert pol["allowed_networks"] == ["sepolia"] and pol["max_signature_validity_sec"] == 3600
+    # once: five minutes an owner sets afterwards looks like the old default, and is theirs
+    again.set_policy(world.agent["id"], {"max_signature_validity_sec": 300})
+    later = Guard(tmp_path / "guard", world.rail)
+    assert json.loads(later.wallet_row(world.agent["id"])["policy"])["max_signature_validity_sec"] == 300
 
 
 # ====================================================================== review findings (C1)
@@ -1033,6 +1046,31 @@ def test_the_budget_holds_what_the_wallet_signs(world):
     run(go())
 
 
+def test_how_much_a_quote_may_add_to_the_price_is_the_owners_setting(world):
+    """HSP's quote for signing is a little more than the price. How much more one payment may be signed for is the
+    wallet owner's (max_quote_fee_usd, $0.50 unless set), and a quote over it is refused before any signature."""
+    cg, wid = world.cg, world.agent["id"]
+
+    async def go():
+        g = world.emb.guard  # a policy stored before the setting existed reads, and is weighed, as $0.50
+        stored = json.loads(g.wallet_row(wid)["policy"])
+        del stored["max_quote_fee_usd"]
+        g.db.update("wallets", "id", wid, {"policy": dumps(stored)})
+        assert (await cg.get_wallet(wid))["policy"]["max_quote_fee_usd"] == "0.50"
+        world.fake.tamper["raw_and_value"] = 60_000  # a $0.05 order quoted at 0.06 USDC
+        await cg.set_policy(wid, {"max_quote_fee_usd": "0.005"})
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay("0.05")
+        assert "TYPED_DATA_AMOUNT_OVER" in codes(e.value.decision) and not world.fake.signatures
+        await cg.set_policy(wid, {"max_quote_fee_usd": "0.01"})
+        assert (await world.pay("0.05"))["execution_status"] == "executed" and await world.spent() == "0.06"
+        for bad in ("-0.01", "", "much"):
+            with pytest.raises(GuardError):
+                await cg.set_policy(wid, {"max_quote_fee_usd": bad})
+        assert (await cg.get_wallet(wid))["policy"]["max_quote_fee_usd"] == "0.01"
+    run(go())
+
+
 def test_a_refund_gives_back_the_price_and_the_rest_that_was_signed_stays_counted(world):
     async def go():
         world.fake.tamper["raw_and_value"] = 200_000  # a $0.05 order signed at $0.20
@@ -1044,6 +1082,237 @@ def test_a_refund_gives_back_the_price_and_the_rest_that_was_signed_stays_counte
         with pytest.raises(PaymentBlocked):  # the order was for $0.05: no more than that is refunded
             await world.provider.transfer(world.treasury["id"], world.agent["address"], "0.15", purpose="refund",
                                           reference={"flow_id": paid["flow_id"]})
+    run(go())
+
+
+def test_a_refund_of_an_older_payment_makes_no_room_above_the_daily_limit(world):
+    """The budget a refund gives back is dated like the payment. Dated at the refund, it would still be in the
+    24-hour window when the payment has left it, and the wallet could spend that much more than its limit."""
+    g = world.emb.guard
+
+    async def go():
+        paid = await world.pay("0.05")
+        g.db.execute("UPDATE spend SET created_at = ? WHERE decision_id = ?",
+                     (iso(now() - timedelta(hours=25)), paid["decision_id"]))  # paid more than a day ago
+        assert await world.spent() == "0.00"
+        r = await world.provider.transfer(world.treasury["id"], world.agent["address"], "0.05", purpose="refund",
+                                          reference={"flow_id": paid["flow_id"]})
+        assert r["execution_status"] == "executed" and await world.spent() == "0.00"  # not -0.05
+        again = await world.pay("0.05")  # a payment refunded within the day still gets its budget back
+        assert await world.spent() == "0.05"
+        await world.provider.transfer(world.treasury["id"], world.agent["address"], "0.05", purpose="refund",
+                                      reference={"flow_id": again["flow_id"]})
+        assert await world.spent() == "0.00"
+    run(go())
+
+
+def test_the_tool_definitions_are_compared_again_after_a_while(world, monkeypatch):
+    """Once per process would miss a definition the server changes later. A passing comparison is repeated after
+    TOOL_PINS_RECHECK_SEC; a failed one stays until a person restarts the guard."""
+    from agent_market.guard import service
+    from hspkit.policy import Check
+
+    g, answers, asked = world.emb.guard, [True, True, False, True], []
+
+    def compare(tools, pins):
+        asked.append(len(asked))
+        return (Check(code="TOOL_PINS", name="Tool definitions", ok=answers[len(asked) - 1], detail="compared",
+                      severity="info"),)
+
+    class Client:
+        async def list_tools(self):
+            return []
+
+    monkeypatch.setattr(service, "check_tools", compare)
+    monkeypatch.setattr(type(g.rail), "is_qa", property(lambda self: True))
+
+    async def go():
+        assert (await g._tool_checks(Client()))[0].ok and len(asked) == 1
+        assert (await g._tool_checks(Client()))[0].ok and len(asked) == 1  # within the interval: not asked again
+        g._tools_checked_at -= service.TOOL_PINS_RECHECK_SEC + 1
+        assert (await g._tool_checks(Client()))[0].ok and len(asked) == 2
+        g._tools_checked_at -= service.TOOL_PINS_RECHECK_SEC + 1
+        bad = (await g._tool_checks(Client()))[0]  # the server changed a definition
+        assert not bad.ok and bad.severity == "block" and len(asked) == 3
+        g._tools_checked_at -= service.TOOL_PINS_RECHECK_SEC + 1
+        assert not (await g._tool_checks(Client()))[0].ok and len(asked) == 3  # stays, however long ago
+
+        # two payments comparing at the same moment: the one that saw the changed definitions is not overwritten
+        g._tools_check, order = None, []
+
+        class Slow:
+            def __init__(self, ok: bool, wait: float):
+                self.ok, self.wait = ok, wait
+
+            async def list_tools(self):
+                await asyncio.sleep(self.wait)
+                order.append(self.ok)
+                return [self.ok]
+
+        monkeypatch.setattr(service, "check_tools", lambda tools, pins: (
+            Check(code="TOOL_PINS", name="Tool definitions", ok=tools[0], detail="compared", severity="info"),))
+        g._tools_check = Check(code="TOOL_PINS", name="Tool definitions", ok=True, detail="compared", severity="info")
+        g._tools_checked_at -= service.TOOL_PINS_RECHECK_SEC + 1
+        await asyncio.gather(g._tool_checks(Slow(False, 0.01)), g._tool_checks(Slow(True, 0.03)))
+        assert order == [False, True] and not g._tools_check.ok
+    run(go())
+
+
+def test_a_payment_hsp_no_longer_answers_about_is_closed_on_what_the_chain_shows(world):
+    """HSP QA refuses every question about an order once its time is over, for paid and unpaid orders alike. An
+    unconfirmed payment is then decided by what became of its signature on the chain, and the wallet is not held
+    for ever."""
+    g = world.emb.guard
+
+    async def go():
+        # 1) the money moved, HSP's answer was lost, and then HSP goes silent about the order
+        world.fake.inject["submit_payment"] = "drop"
+        d = await world.pay()
+        assert d["execution_status"] == "unconfirmed"
+        world.fake.timed_out.add(d["flow_id"])
+        for _ in range(3):
+            await g.reconcile()
+        done = await world.cg.get_decision(d["decision_id"])
+        assert done["execution_status"] == "executed" and done["pay_outcome"] == "settled"
+        assert done["payment"]["confirmed_by"] == "chain" and "no longer answers" in done["payment"]["note"]
+        assert spend_status(g, d["decision_id"]) == "committed" and await world.spent() == "0.05"
+        ok = await world.pay("0.04")  # the wallet is not held by an order nobody will ever hear about again
+        assert ok["execution_status"] == "executed" and await world.spent() == "0.09"
+
+        # 2) nothing moved: open while the signature could still be used, closed and released once it is dead
+        world.settle_on_chain = False
+        world.fake.inject["submit_payment"] = "drop"
+        d2 = await world.pay("0.03")
+        assert d2["execution_status"] == "unconfirmed"
+        world.fake.timed_out.add(d2["flow_id"])
+        for _ in range(2):
+            await g.reconcile()
+        assert (await world.cg.get_decision(d2["decision_id"]))["execution_status"] == "unconfirmed"
+        assert spend_status(g, d2["decision_id"]) == "reserved"
+        expire_signatures(g)
+        for _ in range(2):
+            await g.reconcile()
+        gone = await world.cg.get_decision(d2["decision_id"])
+        assert gone["execution_status"] == "failed" and "nothing was paid" in gone["error"]
+        assert spend_status(g, d2["decision_id"]) == "released" and await world.spent() == "0.09"
+    run(go())
+
+
+def test_the_signed_authorization_of_a_transfer_is_not_handed_out(world):
+    g, node = world.emb.guard, world.node
+
+    async def go():
+        await world.provider.set_policy(world.treasury["id"], {"allowed_recipients": [SELLER]})
+        node.refuse_next = "insufficient funds for gas * price + value"  # signed, then refused by the node
+        with pytest.raises(GuardError) as e:
+            await world.provider.transfer(world.treasury["id"], SELLER, "0.01", purpose="payout",
+                                          reference={"batch_id": "b-held"})
+        d = e.value.body
+        assert d["execution_status"] == "failed" and d["signature"] == "held by the guard"
+        kept = g.db.scalar("SELECT signature FROM decisions WHERE id = ?", (d["decision_id"],))
+        assert kept.startswith("0x") and len(kept) == 132  # the guard's own record still has it
+        listed = await world.provider.get_decision(d["decision_id"])
+        assert listed["signature"] == "held by the guard"
+    run(go())
+
+
+def test_a_refund_after_the_orders_time_is_checked_on_the_chain(world):
+    """HSP answers nothing about an order once its time is over, and a refund is often decided later than that (a
+    bad review). It is then checked against the payment transaction: that much must have moved from the refund's
+    recipient to the treasury, and no payment is refunded twice, whichever way each refund was checked."""
+    node = world.node
+
+    def why(e) -> str:
+        return next(v["detail"] for v in e.value.decision["violations"] if v["code"] == "REFERENCE_CHECK")
+
+    async def go():
+        pg, tid, payer, treasury = world.provider, world.treasury["id"], world.agent["address"], world.treasury["address"]
+        paid = await world.pay("0.06")
+        flow, tx = paid["flow_id"], paid["tx_hash"]
+        node.record_transfer(tx, payer, treasury, 60_000)  # HSP's settlement, as the chain shows it afterwards
+        world.fake.timed_out.add(flow)
+
+        async def refund(to: str, amount: str, **reference):
+            return await pg.transfer(tid, to, amount, purpose="refund", reference={"flow_id": flow, **reference})
+
+        with pytest.raises(PaymentBlocked) as e:  # nothing to check on the chain
+            await refund(payer, "0.06")
+        assert "names no payment transaction" in why(e)
+        with pytest.raises(PaymentBlocked) as e:  # a transaction the chain does not know
+            await refund(payer, "0.06", tx_hash="0x" + "11" * 32)
+        assert "not a successful transaction" in why(e)
+        node.record_transfer("0x" + "22" * 32, payer, treasury, 60_000, ok=False)
+        with pytest.raises(PaymentBlocked) as e:  # one that failed
+            await refund(payer, "0.06", tx_hash="0x" + "22" * 32)
+        assert "not a successful transaction" in why(e)
+        node.record_transfer("0x" + "33" * 32, ATTACKER, treasury, 60_000)
+        with pytest.raises(PaymentBlocked) as e:  # somebody else's payment
+            await refund(payer, "0.06", tx_hash="0x" + "33" * 32)
+        assert "holds no USDC transfer from the refund's recipient" in why(e)
+        with pytest.raises(PaymentBlocked) as e:  # the real payment, but the money would go to someone else
+            await refund(ATTACKER, "0.06", tx_hash=tx)
+        assert "holds no USDC transfer from the refund's recipient" in why(e)
+        with pytest.raises(PaymentBlocked) as e:  # more than it moved
+            await refund(payer, "0.07", tx_hash=tx)
+        assert "Exceeds the refundable amount" in why(e)
+
+        odd = "0x" + "44" * 32
+        node.record_transfer(odd, payer, treasury, 60_000)
+        node.receipts[odd]["logs"][0]["address"] = "0x" + "ab" * 20  # another token's Transfer does not count
+        with pytest.raises(PaymentBlocked) as e:
+            await refund(payer, "0.06", tx_hash=odd)
+        assert "holds no USDC transfer from the refund's recipient" in why(e)
+        node.receipts[odd]["logs"][0].update(address=node.token, data="0x")  # a log that cannot be read
+        with pytest.raises(PaymentBlocked) as e:
+            await refund(payer, "0.06", tx_hash=odd)
+        assert "could not be read" in why(e)
+        node.receipts[odd].pop("blockNumber")  # …and a receipt that does not say where it is
+        with pytest.raises(PaymentBlocked) as e:
+            await refund(payer, "0.06", tx_hash=odd)
+        assert "is final could not be read" in why(e)
+
+        node.final_lag = 50  # the payment's block is not final yet: the chain could still take it back
+        with pytest.raises(PaymentBlocked) as e:
+            await refund(payer, "0.06", tx_hash=tx)
+        assert "not in a finalized block yet" in why(e)
+        node.final_lag = 0
+
+        held = node.token_balance(payer)
+        r = await refund(payer, "0.06", tx_hash=tx)
+        assert r["execution_status"] == "executed" and node.token_balance(payer) == held + 60_000
+        assert r["context"]["reference"]["payment_tx"] == tx.lower()
+        ok = next(c for c in r["checks"] if c["code"] == "REFERENCE_CHECK")
+        assert ok["ok"] and "checked on the payment chain instead" in ok["detail"]
+        with pytest.raises(PaymentBlocked) as e:  # once
+            await refund(payer, "0.01", tx_hash=tx)
+        assert "Exceeds the refundable amount" in why(e)
+        other_flow, _ = await world.order("0.06")  # the same transaction named under another order HSP is silent about
+        world.fake.timed_out.add(other_flow)
+        with pytest.raises(PaymentBlocked) as e:
+            await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": other_flow, "tx_hash": tx})
+        assert "Exceeds the refundable amount" in why(e) and node.token_balance(payer) == held + 60_000
+
+        # a payment refunded while HSP still answered is remembered by its transaction too
+        paid2 = await world.pay("0.05")
+        r2 = await pg.transfer(tid, payer, "0.05", purpose="refund",  # (the tag is the guard's, not the caller's)
+                               reference={"flow_id": paid2["flow_id"], "payment_tx": "0x" + "99" * 32})
+        assert r2["execution_status"] == "executed" and r2["context"]["reference"]["payment_tx"] == paid2["tx_hash"].lower()
+        node.record_transfer(paid2["tx_hash"], payer, treasury, 50_000)
+        late = {"flow_id": other_flow, "tx_hash": paid2["tx_hash"]}
+        with pytest.raises(PaymentBlocked) as e:
+            await pg.transfer(tid, payer, "0.05", purpose="refund", reference=dict(late))
+        assert "Exceeds the refundable amount" in why(e)
+
+        # a refund kept without its payment transaction (sent by an earlier version, or HSP named none) may have been
+        # for this very payment under another order: with one to the same address, the refund is left to a person
+        g = world.emb.guard
+        ctx = json.loads(g.db.one("SELECT context FROM decisions WHERE id = ?", (r2["decision_id"],))["context"])
+        del ctx["reference"]["payment_tx"]
+        g.db.update("decisions", "id", r2["decision_id"], {"context": dumps(ctx)})
+        held = node.token_balance(payer)
+        with pytest.raises(PaymentBlocked) as e:
+            await pg.transfer(tid, payer, "0.05", purpose="refund", reference=dict(late))
+        assert "kept without its payment transaction" in why(e) and node.token_balance(payer) == held
     run(go())
 
 

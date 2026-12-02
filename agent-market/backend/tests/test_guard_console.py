@@ -91,6 +91,11 @@ def test_guard_overview_and_human_controls(stack):
     # null clears an optional limit, invalid values are rejected, reset restores the demo default
     assert c.put("/api/v1/me/policy", json={"require_approval_over_usd": None}).json()["policy"]["require_approval_over_usd"] is None
     assert c.put("/api/v1/me/policy", json={"daily_limit_usd": "-1"}).status_code == 400
+    # how much a quote may add to the price is the owner's setting too ($0.50 unless set)
+    assert ov["default_policy"]["max_quote_fee_usd"] == "0.50"
+    assert c.put("/api/v1/me/policy", json={"max_quote_fee_usd": "0.02"}).json()["policy"]["max_quote_fee_usd"] == "0.02"
+    assert c.put("/api/v1/me/policy", json={"max_quote_fee_usd": "-1"}).status_code == 400
+    assert c.put("/api/v1/me/policy", json={"max_quote_fee_usd": "0.50"}).status_code == 200
     assert c.put("/api/v1/me/policy", json={"velocity_max_tx": 0}).status_code == 400
     assert c.put("/api/v1/me/policy", json={}).status_code == 400
     assert c.post("/api/v1/me/guard/policy/reset").json()["policy"] == ov["default_policy"]

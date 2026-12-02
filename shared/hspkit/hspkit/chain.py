@@ -48,6 +48,21 @@ SEL_NAME = _selector("name()")
 SEL_VERSION = _selector("version()")
 SEL_DOMAIN_SEPARATOR = _selector("DOMAIN_SEPARATOR()")
 SEL_ERROR = bytes.fromhex("08c379a0")  # Error(string)
+TOPIC_TRANSFER = "0x" + keccak(text="Transfer(address,address,uint256)").hex()
+
+
+def transferred(receipt: dict[str, Any], token: str, sender: str, recipient: str) -> int:
+    """Units of ``token`` the logs of a receipt show moving from ``sender`` to ``recipient`` (ERC-20 ``Transfer``).
+    A log the node marks as removed (a reorganised block) does not count."""
+    total = 0
+    for log in receipt.get("logs") or []:
+        topics = [str(t).lower() for t in log.get("topics") or []]
+        if log.get("removed") or len(topics) != 3 or topics[0] != TOPIC_TRANSFER:
+            continue
+        if (str(log.get("address") or "").lower() == token.lower() and "0x" + topics[1][-40:] == sender.lower()
+                and "0x" + topics[2][-40:] == recipient.lower()):
+            total += int(str(log.get("data") or "0x0"), 16)
+    return total
 SEL_PANIC = bytes.fromhex("4e487b71")  # Panic(uint256)
 TWA_TYPES = ["address", "address", "uint256", "uint256", "uint256", "bytes32", "uint8", "bytes32", "bytes32"]
 TESTNET_CHAIN_IDS = frozenset(t.chain_id for t in TOKENS if t.testnet)
@@ -264,6 +279,26 @@ class Chain:
 
     async def block_number(self) -> int:
         return int(await self.rpc("eth_blockNumber"), 16)
+
+    async def latest_block(self) -> tuple[int, int]:
+        """Number and timestamp of the newest block this node knows. A node that lags behind answers about an older
+        chain, and behind one address there may be several nodes: what is concluded from this block is read at
+        this block number, not at "latest" again."""
+        out = await self.rpc("eth_getBlockByNumber", ["latest", False])
+        number, stamp = (str(out.get(k) or "") for k in ("number", "timestamp")) if isinstance(out, dict) else ("", "")
+        if not (number.startswith("0x") and stamp.startswith("0x")):
+            raise ChainError("The node names no newest block")
+        try:
+            return int(number, 16), int(stamp, 16)
+        except ValueError:
+            raise ChainError("The node's newest block cannot be read") from None
+
+    async def finalized_block(self) -> int:
+        """The newest block the chain will not take back."""
+        out = await self.rpc("eth_getBlockByNumber", ["finalized", False])
+        if not isinstance(out, dict) or out.get("number") is None:
+            raise ChainError("The node names no finalized block")
+        return int(str(out["number"]), 16)
 
     async def native_balance(self, address: str) -> int:
         return int(await self.rpc("eth_getBalance", [to_checksum_address(address), "latest"]), 16)

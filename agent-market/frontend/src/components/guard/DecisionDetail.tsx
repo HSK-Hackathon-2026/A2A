@@ -86,6 +86,8 @@ function StateBanner({ d, onNavigate }: { d: GuardDecision; onNavigate?: () => v
   const summary = d.summary || null;
 
   const transfer = d.kind === "transfer";
+  // HSP stops answering about an order once its time is over: such a payment is closed on what the chain shows
+  const chainConfirmed = (d.payment as { confirmed_by?: string } | null | undefined)?.confirmed_by === "chain";
   if (isBlocked(d)) {
     const vs = blockingViolations(d);
     const all = vs.length ? vs : violationsOf(d);
@@ -165,7 +167,9 @@ function StateBanner({ d, onNavigate }: { d: GuardDecision; onNavigate?: () => v
       d.execution_status === "executed"
         ? transfer
           ? "Sent — included on chain"
-          : "Paid — HSP confirmed the payment on chain"
+          : chainConfirmed
+            ? "Paid — the chain shows the signed transfer (HSP no longer answers about this order)"
+            : "Paid — HSP confirmed the payment on chain"
         : d.signature || d.mandate_hash
           ? "Checks passed — signed with the custodied key and submitted"
           : "Checks passed";
@@ -507,7 +511,11 @@ export function DecisionDetail({ decision: d, onNavigate }: { decision: GuardDec
                 )}
                 {d.signature && (
                   <KV label="Signature">
-                    <Hash value={d.signature} label="Signature" head={10} tail={6} />
+                    {/^0x[0-9a-fA-F]+$/.test(d.signature) ? (
+                      <Hash value={d.signature} label="Signature" head={10} tail={6} />
+                    ) : (
+                      <span className="muted">{d.signature}</span>
+                    )}
                   </KV>
                 )}
                 <KV label="Signing wallet">

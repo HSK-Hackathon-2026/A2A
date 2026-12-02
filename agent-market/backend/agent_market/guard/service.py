@@ -21,6 +21,7 @@ import asyncio
 import inspect
 import logging
 import secrets
+import time
 import weakref
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -30,9 +31,9 @@ from typing import Any
 
 from hspkit.auto_pay import chain_reasons
 from hspkit.canonical import fmt_amount, to_decimal, to_units
-from hspkit.chain import ChainError, GasKey, SendUnknown
+from hspkit.chain import ChainError, GasKey, SendUnknown, transferred
 from hspkit.db import dumps, loads
-from hspkit.hsp_mcp import HspMcpError
+from hspkit.hsp_mcp import PAYMENT_TIMEOUT, HspMcpError
 from hspkit.hsp_mcp_checks import HSP_QA_TOOL_PINS, VALIDITY_SLACK_SEC, Expected, check_order, check_tools
 from hspkit.hsp_mcp_pay import CLOCK_MARGIN_SEC, PayResult, pay_order, track_payment
 from hspkit.hsp_status import SUCCESS_STATES, confirmed_states, status_rank
@@ -73,6 +74,7 @@ ITEM_INT = ("seller_reviews", "seller_onchain_reviews", "seller_onchain_claimed"
 ACTIVE_TRANSFER = ("executing", "awaiting_approval", "unconfirmed", "executed", "manual")
 _OLD_DEFAULT_NETWORKS = ["hashkey-testnet"]  # the sandbox-era default every stored policy got
 _OLD_DEFAULT_VALIDITY = 300
+TOOL_PINS_RECHECK_SEC = 600  # a passing comparison of the QA server's tool definitions is made again after this
 
 
 def _decide(checks: list[Check], allowed: str) -> Decision:
@@ -155,7 +157,9 @@ class Guard:
         # one-live-signature rule (asyncio locks belong to the loop they were first awaited on)
         self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = \
             weakref.WeakKeyDictionary()
-        self._tools_check: Check | None = None  # tool definitions of the QA server, compared once per process
+        # tool definitions of the QA server against the reviewed ones (see _tool_checks)
+        self._tools_check: Check | None = None
+        self._tools_checked_at = 0.0
         # decisions a request of this process is executing right now; any other "executing" decision was left by a
         # run that died (crash, cancelled request) and is finished by reconcile
         self._inflight: set[str] = set()
@@ -186,13 +190,16 @@ class Guard:
 
     def _migrate_policies(self) -> None:
         """Policies stored by the sandbox-era guard: its default network and its five-minute signature bound would
-        refuse every payment of the HSP testnet rail."""
+        refuse every payment of the HSP testnet rail. The signature bound is raised once per database (``PRAGMA
+        user_version``): five minutes an owner sets afterwards cannot be told from the old default by its value,
+        and it is theirs."""
+        once = int(self.db.scalar("PRAGMA user_version") or 0) < 1
         for w in self.db.query("SELECT id, policy FROM wallets"):
             pol = loads(w["policy"]) or {}
             changed = False
             if pol.get("allowed_networks") == _OLD_DEFAULT_NETWORKS and self.rail.token.network not in _OLD_DEFAULT_NETWORKS:
                 pol["allowed_networks"], changed = [self.rail.token.network], True
-            if pol.get("max_signature_validity_sec") == _OLD_DEFAULT_VALIDITY:
+            if once and pol.get("max_signature_validity_sec") == _OLD_DEFAULT_VALIDITY:
                 pol["max_signature_validity_sec"], changed = SpendPolicy().max_signature_validity_sec, True
             if changed:
                 try:
@@ -200,6 +207,8 @@ class Guard:
                                                              "updated_at": iso_now()})
                 except ValueError:
                     log.warning("stored policy of wallet %s could not be migrated", w["id"])
+        if once:
+            self.db.execute("PRAGMA user_version = 1")
 
     # ================================================================ projects
     def bootstrap_project(self, name: str, admin: bool = False) -> str:
@@ -251,8 +260,11 @@ class Guard:
 
     def wallet_view(self, w: dict[str, Any]) -> dict[str, Any]:
         spent_24h = self._spent(w["id"], 24 * 3600)
+        policy = loads(w["policy"]) or {}
+        # stored before the field existed: shown with the value the payment checks use for it
+        policy.setdefault("max_quote_fee_usd", SpendPolicy.model_fields["max_quote_fee_usd"].default)
         return {"id": w["id"], "project": w["project"], "label": w["label"], "kind": w["kind"], "owner": w["owner"],
-                "address": w["address"], "frozen": bool(w["frozen"]), "policy": loads(w["policy"]),
+                "address": w["address"], "frozen": bool(w["frozen"]), "policy": policy,
                 "spent_24h_usd": fmt_amount(spent_24h),
                 "signed_24h_usd": fmt_amount(self.signatures.spent_24h(w["address"])),
                 "signature_wait_sec": self.signatures.seconds_left(w["address"]),
@@ -513,19 +525,26 @@ class Guard:
 
     def _expected_for(self, w: dict[str, Any], exp: dict[str, str], tok: Token) -> Expected:
         return Expected(merchant_name=exp["merchant_name"], pay_to=exp["pay_to"], amount_usd=exp["amount_usd"],
-                        payer=w["address"], chain_id=tok.chain_id, token=tok.contract)
+                        payer=w["address"], chain_id=tok.chain_id, token=tok.contract,
+                        max_fee_usd=self._policy(w).max_quote_fee_usd)
 
     async def _tool_checks(self, client: Any) -> list[Check]:
-        """On the QA server the tool definitions are compared with the reviewed ones once per process."""
+        """On the QA server the tool definitions are compared with the reviewed ones: at the first payment of the
+        process, and again at a payment that comes more than ``TOOL_PINS_RECHECK_SEC`` after the last passing
+        comparison (a definition the server changes later is noticed without a restart). A failed comparison stays:
+        payments stop until a person has looked and restarted the guard."""
         if not self.rail.is_qa:
             return []
-        if self._tools_check is None:
+        old = (self._tools_check is not None and self._tools_check.ok
+               and time.monotonic() - self._tools_checked_at > TOOL_PINS_RECHECK_SEC)
+        if self._tools_check is None or old:
             (pinned,) = check_tools(await client.list_tools(), HSP_QA_TOOL_PINS)
             if not pinned.ok:
                 pinned = pinned.model_copy(update={
                     "severity": "block",
                     "detail": pinned.detail + ". Payments stop until a person reviews the new definitions"})
-            self._tools_check = pinned
+            if self._tools_check is None or self._tools_check.ok:  # another payment's failed comparison stays
+                self._tools_check, self._tools_checked_at = pinned, time.monotonic()
         return [self._tools_check]
 
     async def evaluate_payment(self, w: dict[str, Any], flow_id: str, expected: Any, scope_id: str | None,
@@ -623,6 +642,10 @@ class Guard:
             raise GuardHttpError(404, "decision not found")
         for k in ("checks", "violations", "context", "items", "payment", "expected"):
             d[k] = loads(d.get(k), None)
+        if d.get("signature"):
+            # a treasury transfer's signed authorization can move the money until it expires, whatever became of the
+            # decision (one that was never sent is still signed): it stays in the guard's file and is not handed out
+            d["signature"] = "held by the guard"
         d["decision_id"] = d["id"]
         d["channel"] = channel_of(d.get("agent"))
         d["channel_label"] = channel_label(d["channel"])
@@ -724,8 +747,8 @@ class Guard:
             if notes:
                 return False
             # The budget holds what the wallet signs. HSP's quote is a little more than the agreed price on every
-            # payment (its dollar-to-token rate, and a fee when it charges one; check_quote lets it be up to
-            # Expected.max_fee_usd more), and that is what leaves the wallet. The limits were weighed against the
+            # payment (its dollar-to-token rate, and a fee when it charges one; check_quote lets it be up to the
+            # policy's max_quote_fee_usd more), and that is what leaves the wallet. The limits were weighed against the
             # agreed price; the totals the next payments are weighed against count the signed amount. Written at
             # every signing step, so a second, lower quote does not leave the first one's amount held
             agreed = to_decimal(d["amount_usd"])
@@ -1012,10 +1035,15 @@ class Guard:
             flow_id = ref.get("flow_id")
             if not flow_id:
                 return False, "A refund needs the original payment's flow_id"
+            ref.pop("payment_tx", None)  # the guard's own note of what it verified, never the caller's word
             try:
                 async with self.rail.client() as client:
                     q = await client.query_payment(self.rail.merchant, flow_id=str(flow_id))
             except HspMcpError as e:
+                if e.kind == "tool" and e.code == PAYMENT_TIMEOUT:
+                    # HSP answers nothing about an order once its time is over, paid or not. A refund decided later
+                    # (a bad-review dispute) is then checked against the payment transaction itself
+                    return await self._check_refund_on_chain(w, to, amount, ref, exclude)
                 return False, f"The original payment {flow_id} could not be looked up at HSP ({e})"
             pay = q.get("payment") if isinstance(q.get("payment"), dict) else {}
             if q.get("status") not in SUCCESS_STATES:
@@ -1029,16 +1057,13 @@ class Guard:
                 paid = to_decimal(pay.get("usd_amount") or pay.get("order_amount") or 0)
             except (InvalidOperation, ValueError, ArithmeticError):
                 return False, "The original payment's amount cannot be read"
-            # every refund of this payment that moved money or still may: sent without a receipt yet, waiting for a
-            # person, being sent, or left to an operator
-            marks = ",".join("?" for _ in ACTIVE_TRANSFER)
-            refunded = sum((to_decimal(r["amount_usd"]) for r in self.db.query(
-                f"SELECT amount_usd FROM decisions WHERE kind = 'transfer' AND purpose = 'refund' AND flow_id = ? "
-                f"AND execution_status IN ({marks}) AND id != ?", (str(flow_id), *ACTIVE_TRANSFER, exclude or ""))),
-                start=Decimal(0))
+            tx = str(pay.get("tx_signature") or "").lower()
+            refunded = self._refunded(str(flow_id), tx, exclude)
             if to_decimal(amount) > paid - refunded:
                 return False, (f"Exceeds the refundable amount: paid ${fmt_amount(paid)}, "
                                f"already refunded or being refunded ${fmt_amount(refunded)}")
+            if tx:  # kept with the decision: a later refund checked on the chain counts this one by its transaction
+                ref["payment_tx"] = tx
             return True, f"Verified original payment {flow_id} (paid ${fmt_amount(paid)}) → refund to the payer"
         if purpose in ("settlement", "payout"):
             batch = ref.get("batch_id") or ref.get("id")
@@ -1057,6 +1082,81 @@ class Guard:
             return await self._run_transfer(did, w)
         finally:
             self._inflight.discard(did)
+
+    def _refunded(self, flow_id: str, payment_tx: str, exclude: str | None) -> Decimal:
+        """Every refund of this payment that moved money or still may (sent without a receipt yet, waiting for a
+        person, being sent, left to an operator): asked for under the order's flow id, or checked against the same
+        payment transaction."""
+        marks = ",".join("?" for _ in ACTIVE_TRANSFER)
+        total = Decimal(0)
+        for r in self.db.query(
+                f"SELECT amount_usd, flow_id, context FROM decisions WHERE kind = 'transfer' AND purpose = 'refund' "
+                f"AND execution_status IN ({marks}) AND id != ?", (*ACTIVE_TRANSFER, exclude or "")):
+            kept = str(((loads(r["context"], {}) or {}).get("reference") or {}).get("payment_tx") or "").lower()
+            if r["flow_id"] == flow_id or (payment_tx and kept == payment_tx):
+                total += to_decimal(r["amount_usd"])
+        return total
+
+    def _untagged_refunds(self, wallet_id: str, to: str, flow_id: str, exclude: str | None) -> list[str]:
+        """Refunds this wallet sent to this address (or still may) under another order, kept without their payment
+        transaction: sent by a version that did not keep it, or checked when HSP named none."""
+        marks = ",".join("?" for _ in ACTIVE_TRANSFER)
+        return [r["id"] for r in self.db.query(
+            f"SELECT id, flow_id, context FROM decisions WHERE kind = 'transfer' AND purpose = 'refund' "
+            f"AND wallet_id = ? AND lower(pay_to) = ? AND execution_status IN ({marks}) AND id != ?",
+            (wallet_id, to.lower(), *ACTIVE_TRANSFER, exclude or ""))
+            if r["flow_id"] != flow_id
+            and not ((loads(r["context"], {}) or {}).get("reference") or {}).get("payment_tx")]
+
+    async def _check_refund_on_chain(self, w: dict[str, Any], to: str, amount: str, ref: dict[str, Any],
+                                     exclude: str | None) -> tuple[bool, str]:
+        """The refund check when HSP no longer answers about the order. HSP was the one who could say which payment
+        belonged to which order; what is left is the payment transaction the caller names, and the chain says what
+        it did. The refund is allowed when that transaction moved at least this much of the rail's token from the
+        refund's recipient to this wallet in a finalized block, and no more than that has been refunded for it (by
+        flow id or by transaction). So money only ever goes back to the address it came from, out of the wallet it
+        came into. An earlier refund to the same address that was kept without its payment transaction may have
+        been for this very payment under another order: with one on record the refund is left to a person."""
+        flow_id, tx = str(ref.get("flow_id")), str(ref.get("tx_hash") or "").lower()
+        why = f"HSP no longer answers about order {flow_id} (its time is over)"
+        if not (tx.startswith("0x") and len(tx) == 66 and all(c in "0123456789abcdef" for c in tx[2:])):
+            return False, f"{why}, and the request names no payment transaction to check on the chain"
+        chain, tok = self.rail.chain(), self.rail.token
+        if chain is None:
+            return False, f"{why}, and no node for the payment chain is configured"
+        try:
+            receipt = await chain.receipt(tx)
+        except ChainError as e:
+            return False, f"{why}, and the payment transaction could not be read from the chain ({e})"
+        if not isinstance(receipt, dict) or str(receipt.get("status")) not in ("0x1", "1"):
+            return False, f"{why}, and {tx} is not a successful transaction on the payment chain"
+        try:
+            block, final = int(str(receipt.get("blockNumber")), 16), await chain.finalized_block()
+        except (ChainError, ValueError) as e:
+            return False, f"{why}, and whether the payment transaction is final could not be read from the chain ({e})"
+        if block > final:
+            return False, (f"{why}, and the payment transaction {tx} is not in a finalized block yet: the chain could "
+                           "still take it back (ask again in a few minutes)")
+        try:
+            units = transferred(receipt, tok.contract, to, w["address"])
+        except (ValueError, TypeError, AttributeError):
+            return False, f"{why}, and the logs of transaction {tx} could not be read"
+        if units <= 0:
+            return False, (f"{why}, and transaction {tx} holds no {tok.coin} transfer from the refund's recipient to "
+                           "this wallet")
+        loose = self._untagged_refunds(w["id"], to, flow_id, exclude)
+        if loose:
+            return False, (f"{why}, and an earlier refund to this address ({', '.join(loose[:3])}) was kept without "
+                           "its payment transaction: whether it was for this payment cannot be told, so this refund "
+                           "is left to a person")
+        paid = Decimal(units) / (Decimal(10) ** tok.decimals)
+        refunded = self._refunded(flow_id, tx, exclude)
+        if to_decimal(amount) > paid - refunded:
+            return False, (f"Exceeds the refundable amount: transaction {tx} moved ${fmt_amount(paid)}, "
+                           f"already refunded or being refunded ${fmt_amount(refunded)}")
+        ref["payment_tx"] = tx
+        return True, (f"{why}: checked on the payment chain instead. Transaction {tx} moved ${fmt_amount(paid)} from "
+                      "the payer to this wallet → refund to the payer")
 
     async def _run_transfer(self, did: str, w: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         d = self.decision_view(did)
@@ -1122,13 +1222,28 @@ class Guard:
             return None
         auth = record.get("authorization") or {}
         try:
-            used = await chain.authorization_used(record["token"], auth["from"], auth["nonce"])
-            dead = int(auth["validBefore"]) + CLOCK_MARGIN_SEC < int(now().timestamp())
+            used, dead = await self._used_and_dead(chain, record["token"], auth)
         except (ChainError, KeyError, ValueError, TypeError):
             return None  # cannot tell: stays unconfirmed, reconcile asks again
         if used:
             return "moved"
         return "reverted" if dead else "reverted_live"
+
+    async def _used_and_dead(self, chain: Any, token: str, auth: dict[str, Any]) -> tuple[bool, bool]:
+        """Whether the chain shows the authorization used, and whether nobody can use it any more: past
+        ``validBefore`` by this clock (with the margin) and by a block the node itself holds. A node that lags
+        behind calls an authorization unused that a newer block has used, so "dead and unused" is concluded only
+        at a block whose time is past the deadline, and "used" is read at that same block: no later block can use
+        the authorization, and a node that does not hold the block yet gives an error, not an older answer.
+        (A reorganisation that replaces that block is not covered.)"""
+        valid_before, at = int(auth["validBefore"]), "latest"  # a record without one is never called dead
+        dead = valid_before + CLOCK_MARGIN_SEC < int(now().timestamp())
+        if dead:
+            number, stamp = await chain.latest_block()
+            dead = stamp > valid_before
+            at = hex(number) if dead else "latest"
+        used = await chain.authorization_used(token, auth["from"], auth["nonce"], at)
+        return used, dead and not used
 
     def _finish_transfer(self, did: str, w: dict[str, Any], outcome: str | None) -> tuple[int, dict[str, Any]]:
         """``outcome``: included | moved (the authorization was used by another transaction) | reverted_live
@@ -1183,9 +1298,12 @@ class Guard:
                            (flow_id, payer))
         if not orig:
             return  # the payer is an external wallet, nothing to credit
+        # dated like the payment it gives back, so the two leave the daily and monthly windows together: dated now,
+        # the credit would outlive the payment in the window and make room above the limit for as long
+        paid_at = self.db.scalar("SELECT created_at FROM spend WHERE decision_id = ?", (orig["id"],))
         self.db.insert("spend", {"wallet_id": orig["wallet_id"], "decision_id": f"{refund_did}:credit",
                                  "scope_id": orig["scope_id"], "amount_usd": "-" + fmt_amount(amount),
-                                 "status": "committed", "created_at": iso_now()})
+                                 "status": "committed", "created_at": paid_at or iso_now()})
         ctx = loads(orig["context"], {}) or {}
         ctx.setdefault("refunds", []).append({"amount_usd": fmt_amount(amount), "tx_hash": tx_hash,
                                               "decision_id": refund_did, "at": iso_now()})
@@ -1240,6 +1358,10 @@ class Guard:
                     res = await track_payment(client, self._expected_for(w, exp, tok), d["flow_id"],
                                               wait_for=confirmed_states(self._level(d.get("wait_for"))),
                                               timeout=0, poll=0)
+            except HspMcpError as e:
+                if e.kind == "tool":  # HSP is there and refuses to answer about this order: the chain decides
+                    await self._close_unanswered_payment(d, w, e)
+                continue  # anything else: HSP not reachable now, ask again next round
             except Exception:  # noqa: BLE001 - HSP not reachable now: ask again next round
                 continue
             upd: dict[str, Any] = {"payment": dumps(_payment(res)), "pay_outcome": res.outcome, "updated_at": iso_now()}
@@ -1267,6 +1389,32 @@ class Guard:
                 upd.update(execution_status="failed",
                            error="Not confirmed by HSP, and the signature expired unused on chain: nothing was paid")
             self.db.update("decisions", "id", d["id"], upd)
+
+    async def _close_unanswered_payment(self, d: dict[str, Any], w: dict[str, Any], refusal: HspMcpError) -> None:
+        """HSP QA stops answering about an order once its time is over ("gateway code 10003: payment timeout", for
+        paid and unpaid orders alike), so no later round will hear how this payment ended. What could move the
+        money is the wallet's signature, and the chain says what became of it:
+
+        - used in a block the chain will not take back → exactly the signed transfer happened: the payment is
+          recorded as made, its budget committed, and the wallet is no longer held (PAYMENT_UNRESOLVED);
+        - past its deadline and unused → nothing was paid: closed, budget released;
+        - still usable, or the chain cannot be asked now → left open and asked again."""
+        unused = await self._unused_on_chain(self.signatures.for_decision(d["id"]))
+        sigs = self.signatures.for_decision(d["id"])  # read again: the question above may have marked one as used
+        note = f"HSP no longer answers about this order ({refusal})"
+        if unused is True:
+            self._spend(w["id"], d["id"], d.get("scope_id"), d["amount_usd"], "released")
+            self.db.update("decisions", "id", d["id"], {
+                "execution_status": "failed", "updated_at": iso_now(),
+                "error": f"{note}, and the signature expired unused on chain: nothing was paid"})
+        elif unused is False and sigs and any(s["authorization_seen"] == "finalized" for s in sigs):
+            self.signatures.settle_spent(d["id"])
+            self._spend(w["id"], d["id"], d.get("scope_id"), d["amount_usd"], "committed")
+            self.db.update("decisions", "id", d["id"], {
+                "execution_status": "executed", "result": "allow", "pay_outcome": "settled", "error": None,
+                "payment": dumps({**(d.get("payment") or {}), "confirmed_by": "chain", "note": (
+                    f"{note}; the chain shows the wallet's signed authorization used in a finalized block")}),
+                "updated_at": iso_now()})
 
     async def _reconcile_signatures(self) -> None:
         view = self.rail.chain_view()
@@ -1308,12 +1456,14 @@ class Guard:
                 rec = await chain.receipt(d["tx_hash"]) if d.get("tx_hash") else None
                 if rec:
                     outcome = await self._transfer_outcome(chain, record, str(rec.get("status")) in ("0x1", "1"))
-                elif await chain.authorization_used(record["token"], auth["from"], auth["nonce"]):
-                    outcome = "moved"  # included under another hash (e.g. sent by someone else): the money moved
-                elif int(auth.get("validBefore") or 0) + CLOCK_MARGIN_SEC < int(now().timestamp()):
-                    outcome = "expired"  # never included, and it can never move money now
-            except ChainError:
-                continue
+                else:
+                    used, dead = await self._used_and_dead(chain, record["token"], auth)
+                    if used:
+                        outcome = "moved"  # included under another hash (e.g. sent by someone else): the money moved
+                    elif dead:
+                        outcome = "expired"  # never included, and it can never move money now
+            except (ChainError, KeyError, ValueError, TypeError):
+                continue  # no answer, or one that cannot be read: asked again next round
             if outcome == "reverted_live" and record.get("receipt") == "reverted":
                 continue  # already recorded as reverted and held; asked again until the authorization is dead
             if outcome is not None:

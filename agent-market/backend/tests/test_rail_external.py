@@ -105,6 +105,26 @@ def test_a_failed_run_is_queued_for_the_operator_not_refunded(stack):
     assert admin.post("/api/v1/admin/rail/inv_nope/refunded").status_code == 404
 
 
+def test_a_refund_on_its_way_cannot_be_marked_as_sent_by_hand(stack):
+    """While an automatic refund is being sent the call says "failed" and its refund "sending". Marking it as sent by
+    hand then would refund twice, so that is refused until no automatic transfer for it can still arrive."""
+    from hspkit.db import dumps
+    from hspkit.util import iso, now
+
+    flow, res = paid_call(13)
+    assert res.status_code == 502
+    market, admin, inv = STATE["market"], STATE["admin"], flow["invocation_id"]
+    mark = f"/api/v1/admin/rail/{inv}/refunded"
+    for state in ({"status": "sending", "amount": "0.01", "reason": "agent_failed"}, None):  # None: never written
+        market.db.update("invocations", "id", inv, {"refund": dumps(state) if state else None, "completed_at": iso(now())})
+        early = admin.post(mark, json={"tx_hash": "0x" + "cd" * 32})
+        assert early.status_code == 409 and early.json()["error"] == "not_a_manual_refund"
+    from datetime import timedelta
+    market.db.update("invocations", "id", inv, {"completed_at": iso(now() - timedelta(minutes=21))})
+    late = admin.post(mark, json={"tx_hash": "0x" + "cd" * 32})  # the sender is long gone: the operator's now
+    assert late.status_code == 200 and late.json()["refund"]["manual"] is True
+
+
 def test_a_funded_sale_with_a_bad_review_is_refunded_by_hand(stack):
     """The operator moved a sale's money to the treasury ("funded"), then the buyer complains. The market still
     cannot send it back (the guard's refund must come from the receiving address), so the operator refunds by hand
