@@ -68,8 +68,8 @@ class AttestPending(AttestError):
     or the connection failed after sending. It may still be mined: never send it again before looking at
     ``tx_hash``."""
 
-    def __init__(self, tx_hash: str, why: str = "영수증을 받지 못했습니다"):
-        super().__init__(f"{why}(처리 중일 수 있음): {tx_hash}")
+    def __init__(self, tx_hash: str, why: str = "No receipt in time"):
+        super().__init__(f"{why} (the transaction may still go through): {tx_hash}")
         self.tx_hash = tx_hash
 
 
@@ -127,7 +127,7 @@ class ReviewAttester:
         try:
             return decode([out], bytes.fromhex(str(raw)[2:]))[0]
         except Exception as e:  # noqa: BLE001  (an empty or short answer: not the contract we expect)
-            raise AttestError(f"{signature}: 체인의 답을 읽지 못했습니다") from e
+            raise AttestError(f"{signature}: the chain's answer could not be read") from e
 
     async def _review_of(self, http: httpx.AsyncClient, ref: str) -> str:
         return "0x" + (await self._read(http, self.resolver, "reviewOf(bytes32)", ["bytes32"], [payment_ref(ref)], "bytes32")).hex()
@@ -149,7 +149,8 @@ class ReviewAttester:
             return
         got = await self._read(http, EAS_ADDRESS, "getDomainSeparator()", [], [], "bytes32")
         if got != eas_domain(self.chain_id):
-            raise AttestError("이 체인의 EAS 서명 도메인이 예상과 다릅니다. 리뷰 서명을 만들지 않습니다")
+            raise AttestError("The EAS signing domain on this chain is not the expected one. "
+                              "No review signature is made")
         self._domain_ok = True
 
     async def ticket(self, *, ref: str, payment_tx: str, payment_chain_id: int, seller: str, payer: str,
@@ -166,7 +167,7 @@ class ReviewAttester:
         async with self._client() as http:
             await self._check_domain(http)
             if not await self._read(http, self.resolver, "isGate(address)", ["address"], [gate], "bool"):
-                raise AttestError("이 키는 리졸버에 등록된 보증 키가 아닙니다")
+                raise AttestError("This key is not registered as a gate on the resolver")
             nonce = int(await self._read(http, EAS_ADDRESS, "getNonce(address)", ["address"],
                                          [to_checksum_address(payer)], "uint256"))
         data = review_data(facts, voucher)
@@ -183,11 +184,11 @@ class ReviewAttester:
         raw = bytes.fromhex(data.removeprefix("0x"))
         review = decode_review(raw)
         if review["payment_ref"] != "0x" + payment_ref(ref).hex() or review["payer"].lower() != payer.lower():
-            raise ValueError("서명할 리뷰가 이 결제의 것이 아닙니다")
+            raise ValueError("The review to sign does not belong to this payment")
         digest = attest_digest(chain_id=self.chain_id, attester=payer, schema=self.schema_uid,
                                recipient=review["seller"], data=raw, nonce=nonce, deadline=deadline)
         if signer_of(digest, parse_signature(signature)).lower() != payer.lower():
-            raise ValueError("결제한 지갑의 서명이 아닙니다")
+            raise ValueError("The signature is not from the paying wallet")
         return {**review, "raw": raw}
 
     async def receipt_ok(self, tx_hash: str) -> bool | None:
@@ -203,13 +204,13 @@ class ReviewAttester:
         has not shown the transaction yet, so asking again may give another answer."""
         url = self.payment_rpcs.get(int(payment_chain_id))
         if not url:
-            return False, f"체인 {payment_chain_id} 의 RPC 가 없어 결제 거래를 확인하지 못했습니다", False
+            return False, f"No RPC for chain {payment_chain_id}, so the payment transaction could not be checked", False
         async with self._client() as http:
             receipt = await self._rpc(http, "eth_getTransactionReceipt", [payment_tx], url)
         if not receipt:
-            return False, f"체인 {payment_chain_id} 에 그 결제 거래가 없습니다", True
+            return False, f"The payment transaction is not on chain {payment_chain_id}", True
         if int(receipt["status"], 16) != 1:
-            return False, "결제 거래가 실패한 거래입니다", False
+            return False, "The payment transaction failed", False
         want_from, want_to, want_token = payer.lower(), (pay_to or "").lower(), (token or "").lower()
         for log in receipt.get("logs") or []:
             topics = log.get("topics") or []
@@ -218,7 +219,7 @@ class ReviewAttester:
                     and (not want_token or str(log.get("address") or "").lower() == want_token)
                     and int(log.get("data") or "0x0", 16) > 0):
                 return True, "", False
-        return False, "결제 거래에 지불자가 결제 토큰을 보낸 기록이 없습니다", False
+        return False, "The payment transaction shows no transfer of the payment token from the payer", False
 
     async def _send(self, http: httpx.AsyncClient, to: str, calldata: str,
                     on_sent: Callable[[str], Any] | None = None) -> str:
@@ -245,13 +246,13 @@ class ReviewAttester:
         except AttestError as e:
             if e.rejected and "known" not in str(e).lower():  # "already known" means the node does have it
                 raise
-            raise AttestPending(tx_hash, "보낸 뒤 응답을 받지 못했습니다") from e
+            raise AttestPending(tx_hash, "No reply after sending") from e
         waited = 0.0
         while True:
             try:
                 receipt = await self._rpc(http, "eth_getTransactionReceipt", [tx_hash])
             except AttestError as e:
-                raise AttestPending(tx_hash, "영수증을 조회하지 못했습니다") from e
+                raise AttestPending(tx_hash, "The receipt could not be fetched") from e
             if receipt:
                 break
             if waited >= self._receipt_wait:
@@ -259,7 +260,7 @@ class ReviewAttester:
             await asyncio.sleep(self._poll)
             waited += self._poll
         if int(receipt["status"], 16) != 1:
-            raise AttestError(f"거래가 실패했습니다: {tx_hash}")
+            raise AttestError(f"The transaction failed: {tx_hash}")
         return tx_hash
 
     async def attest(self, *, ref: str, data: str, signature: str, payer: str, nonce: int, deadline: int,
@@ -275,22 +276,22 @@ class ReviewAttester:
         async with self._lock, self._client() as http:
             existing = await self._review_of(http, ref)
             if existing == VOIDED_UID:
-                raise AttestError("이 결제의 리뷰는 체인에서 무효 처리됐고 다시 쓸 수 없습니다")
+                raise AttestError("The review of this payment was voided on-chain and cannot be written again")
             if existing != ZERO_UID:
                 return {"uid": existing, "tx_hash": ""}
             if deadline <= now:
-                raise AttestStale("구매자 서명의 기한이 지났습니다. 다시 서명해야 합니다")
+                raise AttestStale("The buyer's signature is past its deadline. The buyer has to sign again")
             turn = int(await self._read(http, EAS_ADDRESS, "getNonce(address)", ["address"],
                                         [to_checksum_address(payer)], "uint256"))
             if turn != nonce:
-                raise AttestStale("구매자가 서명한 순번이 이미 지났습니다. 다시 서명해야 합니다")
+                raise AttestStale("The EAS nonce the buyer signed for has already passed. The buyer has to sign again")
             tx_hash = await self._send(http, EAS_ADDRESS, calldata, on_sent)
             try:
                 uid = await self._review_of(http, ref)
             except AttestError as e:  # mined; only the read-back failed
-                raise AttestPending(tx_hash, "기록을 다시 읽지 못했습니다") from e
+                raise AttestPending(tx_hash, "The record could not be read back") from e
             if uid in (ZERO_UID, VOIDED_UID):
-                raise AttestError(f"거래는 처리됐지만 리졸버에 리뷰가 없습니다: {tx_hash}")
+                raise AttestError(f"The transaction went through, but the resolver has no review: {tx_hash}")
             return {"uid": uid, "tx_hash": tx_hash}
 
     async def void(self, ref: str, on_sent: Callable[[str], Any] | None = None, *, close: bool = False) -> dict[str, str]:
@@ -302,12 +303,12 @@ class ReviewAttester:
             if existing == VOIDED_UID:
                 return {"tx_hash": ""}
             if existing == ZERO_UID and not close:
-                raise AttestError("체인에 이 결제의 리뷰가 없습니다")
+                raise AttestError("This payment has no review on-chain")
             tx_hash = await self._send(http, self.resolver, void_calldata(ref), on_sent)
             try:
                 state = await self._review_of(http, ref)
             except AttestError as e:
-                raise AttestPending(tx_hash, "기록을 다시 읽지 못했습니다") from e
+                raise AttestPending(tx_hash, "The record could not be read back") from e
             if state != VOIDED_UID:
-                raise AttestError(f"거래는 처리됐지만 리뷰가 무효 처리되지 않았습니다: {tx_hash}")
+                raise AttestError(f"The transaction went through, but the review was not voided: {tx_hash}")
             return {"tx_hash": tx_hash}

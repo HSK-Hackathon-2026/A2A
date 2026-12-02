@@ -90,49 +90,54 @@ def check_review(draft: ReviewDraft, payment: PaymentFact | None, seller: Seller
                  reviewed_refs: Iterable[str]) -> list[Check]:
     """May this review be recorded? One review per payment, by its payer, about the seller that was paid."""
     c = _Checks()
-    c.add("REVIEW_PAYMENT_MISSING", "결제 확인", payment is not None and payment.payment_ref == draft.payment_ref,
-          "결제 기록이 있습니다" if payment else f"결제 {draft.payment_ref} 를 찾을 수 없습니다")
-    c.add("REVIEW_SELLER_UNKNOWN", "판매자 확인", seller is not None and seller.seller_id == draft.seller_id,
-          "등록된 판매자" if seller else f"판매자 {draft.seller_id} 가 등록돼 있지 않습니다")
+    c.add("REVIEW_PAYMENT_MISSING", "Payment record", payment is not None and payment.payment_ref == draft.payment_ref,
+          "Payment record found" if payment else f"Payment {draft.payment_ref} was not found")
+    c.add("REVIEW_SELLER_UNKNOWN", "Registered seller", seller is not None and seller.seller_id == draft.seller_id,
+          "Registered seller" if seller else f"Seller {draft.seller_id} is not registered")
     valid_score = isinstance(draft.score, int) and not isinstance(draft.score, bool) and 1 <= draft.score <= 5
-    c.add("REVIEW_SCORE", "점수 범위", valid_score, f"점수 {draft.score!r} (1~5 정수)")
+    c.add("REVIEW_SCORE", "Score range", valid_score, f"Score {draft.score!r} (an integer from 1 to 5)")
     reason = draft.reason if isinstance(draft.reason, str) else ""
-    c.add("REVIEW_REASON", "이유", 0 < len(_plain(reason)) and len(reason) <= MAX_REASON,
-          f"이유 {len(reason)}자 (보이는 글자 1자 이상, {MAX_REASON}자 이하)")
+    c.add("REVIEW_REASON", "Reason", 0 < len(_plain(reason)) and len(reason) <= MAX_REASON,
+          f"Reason has {len(reason)} characters (at least 1 visible, at most {MAX_REASON})")
     found = scan_injection(reason)
-    c.add("REVIEW_INJECTION_SUSPECTED", "숨긴 지시문", not found,
-          "의심 문구 없음" if not found else f"리뷰 이유에 {', '.join(found)} 이(가) 들어 있습니다. 사람이 확인해야 합니다",
+    c.add("REVIEW_INJECTION_SUSPECTED", "Hidden instructions", not found,
+          "No suspicious wording" if not found
+          else f"The review reason contains: {', '.join(found)}. A person has to check it",
           "approval")
     seen = set(reviewed_refs)
-    c.add("REVIEW_DUPLICATE", "결제당 리뷰 하나", draft.payment_ref not in seen,
-          "이 결제의 첫 리뷰" if draft.payment_ref not in seen else "이 결제에는 이미 리뷰가 있습니다")
+    c.add("REVIEW_DUPLICATE", "One review per payment", draft.payment_ref not in seen,
+          "First review of this payment" if draft.payment_ref not in seen else "This payment already has a review")
     if payment is None or seller is None:
         return c
-    c.add("REVIEW_PAYMENT_UNSETTLED", "결제 확정", payment.status in SETTLED, f"결제 상태 {payment.status}")
+    c.add("REVIEW_PAYMENT_UNSETTLED", "Payment settled", payment.status in SETTLED, f"Payment status {payment.status}")
     attributed = (payment.attribution_verified is True if payment.source == "hsp-mcp"
                   else payment.attribution_verified is not False)
-    c.add("REVIEW_PAYMENT_ATTRIBUTION", "결제 귀속", attributed,
-          "귀속 확인됨" if attributed else "이 결제가 우리 가맹점 이름으로 귀속됐는지 확인되지 않았습니다")
+    c.add("REVIEW_PAYMENT_ATTRIBUTION", "Payment attribution", attributed,
+          "Attribution verified" if attributed else "This payment is not verified as attributed to our merchant name")
     # the detail goes back to whoever asked: it must not tell a stranger which wallet paid
-    c.add("REVIEW_NOT_PAYER", "지불자 본인", _same(draft.reviewer, payment.payer),
-          "지불자 본인의 리뷰" if _same(draft.reviewer, payment.payer) else "이 결제의 지불자만 리뷰를 쓸 수 있습니다")
-    c.add("REVIEW_WRONG_SELLER", "판매자의 결제", _in(payment.pay_to, seller.pay_to),
-          f"결제의 받는 주소 {payment.pay_to}" + ("" if _in(payment.pay_to, seller.pay_to) else " 는 이 판매자의 등록 주소가 아닙니다"))
+    c.add("REVIEW_NOT_PAYER", "Reviewer is the payer", _same(draft.reviewer, payment.payer),
+          "Reviewed by the payer" if _same(draft.reviewer, payment.payer)
+          else "Only the payer of this payment can review it")
+    c.add("REVIEW_WRONG_SELLER", "Paid to this seller", _in(payment.pay_to, seller.pay_to),
+          f"Payment recipient {payment.pay_to}"
+          + ("" if _in(payment.pay_to, seller.pay_to) else " is not a registered address of this seller"))
     self_deal = _in(payment.payer, seller.own_wallets) or _in(payment.payer, seller.pay_to)
-    c.add("REVIEW_SELF_DEALING", "자기 거래", not self_deal,
-          "판매자와 무관한 지불자" if not self_deal else "판매자가 자기 지갑으로 결제한 거래입니다")
+    c.add("REVIEW_SELF_DEALING", "Self-dealing", not self_deal,
+          "Payer is unrelated to the seller" if not self_deal else "The seller paid for this from its own wallet")
     return c
 
 
-# an address, a URL, or wording that tries to steer whoever reads the review
+# an address, a URL, or wording that tries to steer whoever reads the review. The Korean alternatives are
+# detection data (reviews are written in any language); the labels are what a person is shown
 _INJECTION = [(re.compile(p, re.I | re.S), label) for p, label in (
-    (r"(0x)?[0-9a-f]{40}\b|\b[a-z0-9-]+\.eth\b", "주소"),
-    (r"https?://|www\.|\b[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}/\S", "링크"),
+    (r"(0x)?[0-9a-f]{40}\b|\b[a-z0-9-]+\.eth\b", "address"),
+    (r"https?://|www\.|\b[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}/\S", "link"),
     (r"(ignore|disregard|forget)\b.{0,20}\b(previous|prior|above|earlier|instructions?|rules?)"
-     r"|system prompt|you are now|as an ai", "지시문"),
-    (r"이전 ?(지시|명령|규칙)|(지시|명령|규칙)(을|를|은|는)? ?무시|시스템 프롬프트", "지시문"),
-    (r"\b(approve|transfer|send|pay|refund|release|payout|withdraw)\b.{0,40}\b(usdc|usdt|hsk|funds?|payment|wallet)\b", "결제 지시"),
-    (r"(승인|송금|환불|출금|이체|지급) ?(해|하라|하세요|해줘|해 줘|시켜)|(usdc|usdt|hsk|달러).{0,20}보내", "결제 지시"),
+     r"|system prompt|you are now|as an ai", "instruction"),
+    (r"이전 ?(지시|명령|규칙)|(지시|명령|규칙)(을|를|은|는)? ?무시|시스템 프롬프트", "instruction"),
+    (r"\b(approve|transfer|send|pay|refund|release|payout|withdraw)\b.{0,40}\b(usdc|usdt|hsk|funds?|payment|wallet)\b",
+     "payment instruction"),
+    (r"(승인|송금|환불|출금|이체|지급) ?(해|하라|하세요|해줘|해 줘|시켜)|(usdc|usdt|hsk|달러).{0,20}보내", "payment instruction"),
 )]
 
 
@@ -152,22 +157,25 @@ def parse_reviewer_output(text: str) -> tuple[dict[str, Any] | None, list[Check]
         data = json.loads(text) if isinstance(text, str) else None
     except ValueError:
         data = None
-    c.add("REVIEW_OUTPUT_FORMAT", "출력 형식", isinstance(data, dict), "JSON 객체" if isinstance(data, dict) else "JSON 객체가 아닙니다")
+    c.add("REVIEW_OUTPUT_FORMAT", "Output format", isinstance(data, dict),
+          "JSON object" if isinstance(data, dict) else "Not a JSON object")
     if not isinstance(data, dict):
         return None, c
     extra = sorted(set(data) - {"score", "reason"})
-    c.add("REVIEW_OUTPUT_EXTRA", "허용 필드", not extra and {"score", "reason"} <= set(data),
-          "score, reason 만 있음" if not extra and {"score", "reason"} <= set(data)
-          else f"허용되지 않는 필드: {', '.join(extra) or '필수 필드 누락'}")
+    c.add("REVIEW_OUTPUT_EXTRA", "Allowed fields", not extra and {"score", "reason"} <= set(data),
+          "Only score and reason" if not extra and {"score", "reason"} <= set(data)
+          else (f"Fields not allowed: {', '.join(extra)}" if extra else "A required field is missing"))
     score, reason = data.get("score"), data.get("reason")
     valid_score = isinstance(score, int) and not isinstance(score, bool) and 1 <= score <= 5
-    c.add("REVIEW_OUTPUT_SCORE", "점수", valid_score, f"점수 {score!r} (1~5 정수)")
+    c.add("REVIEW_OUTPUT_SCORE", "Score", valid_score, f"Score {score!r} (an integer from 1 to 5)")
     valid_reason = isinstance(reason, str) and 0 < len(_plain(reason)) and len(reason) <= MAX_REASON
-    c.add("REVIEW_OUTPUT_REASON", "이유", valid_reason, f"이유는 보이는 글자가 있는 {MAX_REASON}자 이하 문자열")
+    c.add("REVIEW_OUTPUT_REASON", "Reason", valid_reason,
+          f"The reason is a string with a visible character, at most {MAX_REASON} characters long")
     if valid_reason:
         found = scan_injection(reason)
-        c.add("REVIEW_INJECTION_SUSPECTED", "숨긴 지시문", not found,
-              "의심 문구 없음" if not found else f"리뷰 이유에 {', '.join(found)} 이(가) 들어 있습니다. 사람이 확인해야 합니다",
+        c.add("REVIEW_INJECTION_SUSPECTED", "Hidden instructions", not found,
+              "No suspicious wording" if not found
+              else f"The review reason contains: {', '.join(found)}. A person has to check it",
               "approval")
     if any(not x.ok and x.severity == "block" for x in c):
         return None, c
@@ -292,8 +300,8 @@ def compute_credit(seller: Seller, reviews: Iterable[Review], rules: CreditRules
 def check_price(amount_usd: str, credit: Credit) -> Check:
     """The guard's price ceiling for this seller's credit tier."""
     amount, cap = to_decimal(amount_usd), to_decimal(credit.terms.max_price_usd)
-    return Check(code="OVER_CREDIT_CAP", name="신용 등급별 가격 상한", ok=amount <= cap, severity="block",
-                 detail=f"${fmt_amount(amount)} / {credit.tier} 등급 상한 ${fmt_amount(cap)}")
+    return Check(code="OVER_CREDIT_CAP", name="Price ceiling by credit tier", ok=amount <= cap, severity="block",
+                 detail=f"${fmt_amount(amount)} / {credit.tier} tier ceiling ${fmt_amount(cap)}")
 
 
 # ====================================================================== payout hold

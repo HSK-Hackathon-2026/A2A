@@ -36,7 +36,7 @@ def test_deadline_written_before_signing_blocks_every_later_order_of_that_payer(
 def test_only_the_payment_run_itself_clears_the_note_made_before_signing(runner):
     deadline = int(time.time()) + 3600
     runner.note_signing("flow-a", PAYER, deadline)
-    runner.save(PayResult("failed", "서명하지 못했습니다", flow_id="flow-a"), PAYER, paid_through=True)
+    runner.save(PayResult("failed", "Could not sign", flow_id="flow-a"), PAYER, paid_through=True)
     assert runner.live_signature(PAYER) is None  # the run ended in order and the wallet never signed
 
     runner.note_signing("flow-b", PAYER, deadline)  # ... and this run dies; the signature may be with the server
@@ -48,7 +48,7 @@ def test_only_the_payment_run_itself_clears_the_note_made_before_signing(runner)
 def test_settled_payment_still_holds_the_payer_until_the_signature_is_dead(runner):
     deadline = int(time.time()) + 3600
     runner.note_signing("flow-c", PAYER, deadline)
-    runner.save(PayResult("unknown", "제출 응답 없음", flow_id="flow-c", signed_until=deadline), PAYER, paid_through=True)
+    runner.save(PayResult("unknown", "No response to submit_payment", flow_id="flow-c", signed_until=deadline), PAYER, paid_through=True)
     assert runner.live_signature(PAYER) == deadline  # submitted or not, that signature is out there
     runner.save(PayResult("settled", "", flow_id="flow-c", status="payment-successful"))  # a later --track
     assert runner.live_signature(PAYER) == deadline  # "settled" is the server's word; the deadline is ours
@@ -61,7 +61,7 @@ def test_another_wallet_cannot_write_into_a_flows_record(runner):
     deadline = int(time.time()) + 3600
     runner.note_signing("flow-d", OTHER, deadline)  # OTHER signed for this order and its run died
     with pytest.raises(SystemExit):  # PAYER is pointed at the same order: even a declined dry run must not save
-        runner.save(PayResult("declined", "서명 전 승인이 거절되었습니다", flow_id="flow-d"), PAYER, paid_through=True)
+        runner.save(PayResult("declined", "Approval before signing was declined", flow_id="flow-d"), PAYER, paid_through=True)
     with pytest.raises(SystemExit):
         runner.note_signing("flow-d", PAYER, deadline + 60)
     assert runner.read_record(runner.record_path("flow-d"))["payer"] == OTHER

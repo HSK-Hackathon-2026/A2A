@@ -45,16 +45,16 @@ def test_signature_helper_compares_in_constant_time_and_still_works():
 
 def test_a_seller_cannot_register_the_gateway_as_its_endpoint(stack):
     provider = login(stack["market"].url, "provider", "provider1234")
-    body = {"kind": "http", "name": "Inside Job", "category": "테스트", "endpoint": f"{stack['gw'].url}/healthz",
+    body = {"kind": "http", "name": "Inside Job", "category": "Test", "endpoint": f"{stack['gw'].url}/healthz",
             "pricing": {"model": "per_call", "price": "0.01"}, "sample_input": {"x": 1}}
     r = provider.post("/api/v1/agents", json=body)
-    assert r.status_code == 400 and "사설 주소" in r.text  # refused before the health check goes out
+    assert r.status_code == 400 and "private addresses" in r.text  # refused before the health check goes out
 
 
 def test_a_calls_record_is_for_its_buyer_and_the_operator(stack):
     base = stack["market"].url
     demo, provider, admin = login(base), login(base, "provider", "provider1234"), login(base, "admin", "admin1234")
-    res = demo.post("/api/v1/me/calls", json={"agent_id": "word-stats", "input": {"text": "가 나 다"}, "wait": True}).json()
+    res = demo.post("/api/v1/me/calls", json={"agent_id": "word-stats", "input": {"text": "a b c"}, "wait": True}).json()
     assert res["status"] == "succeeded", res
     url = f"/api/v1/invocations/{res['invocation_id']}"
     assert demo.get(url).status_code == 200 and admin.get(url).json()["id"] == res["invocation_id"]

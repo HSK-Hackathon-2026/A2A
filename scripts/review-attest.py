@@ -90,22 +90,24 @@ class Chain:
             try:  # an error in the reply is not proof that nothing went out (a gateway in front of the node)
                 there = self.rpc("eth_getTransactionByHash", [tx_hash])
             except Exception:  # noqa: BLE001
-                sys.exit(f"{WARN} 거래 {tx_hash} 가 나갔는지 확인하지 못했습니다: {e}\n  다시 실행하면 이 거래의 결과부터 확인합니다")
+                sys.exit(f"{WARN} Could not find out whether transaction {tx_hash} went out: {e}\n"
+                         f"  Run again and the outcome of this transaction is checked first")
             if "known" not in str(e).lower() and not there:  # "already known": it does have it
                 if on_sent is not None:
                     on_sent(None)  # refused: nothing is out, so nothing is left to wait for
-                sys.exit(f"{BAD} 노드가 거래를 받지 않았습니다: {e}")
+                sys.exit(f"{BAD} The node did not take the transaction: {e}")
         except Exception as e:  # noqa: BLE001  (sent or not is unknown from here)
-            sys.exit(f"{WARN} 거래 {tx_hash} 를 보내는 중 답을 받지 못했습니다: {e}\n  나갔을 수 있습니다. 다시 실행하면 이 거래의 결과부터 확인합니다")
-        print(f"  보냄 {tx_hash}")
+            sys.exit(f"{WARN} No reply while sending transaction {tx_hash}: {e}\n"
+                     f"  It may have gone out. Run again and the outcome of this transaction is checked first")
+        print(f"  sent {tx_hash}")
         for _ in range(90):
             receipt = self.rpc("eth_getTransactionReceipt", [tx_hash])
             if receipt:
                 if int(receipt["status"], 16) != 1:
-                    raise RuntimeError(f"거래가 실패했습니다: {tx_hash}")
+                    raise RuntimeError(f"The transaction failed: {tx_hash}")
                 return receipt
             time.sleep(2)
-        raise RuntimeError(f"영수증을 받지 못했습니다(아직 처리 중일 수 있음): {tx_hash}")
+        raise RuntimeError(f"No receipt in time (the transaction may still go through): {tx_hash}")
 
 
 ASSUME_YES = False  # --yes: testnet only
@@ -115,13 +117,13 @@ def confirm(chain: Chain, what: str) -> bool:
     """On mainnet only the network name typed back in a terminal lets a transaction go out. On a testnet --yes
     stands in for that: the gas there is worth nothing, and tests have to run with nobody at the keyboard."""
     if ASSUME_YES and not chain.spec.get("mainnet"):
-        print(f"  {what} 보냅니다 (--yes, {chain.name})")
+        print(f"  Sending {what} (--yes, {chain.name})")
         return True
     if not sys.stdin.isatty():
-        print(f"{BAD} {what} → 터미널이 아니라서 보내지 않습니다")
+        print(f"{BAD} Not sending {what}: this is not a terminal")
         return False
     try:
-        return input(f"{what} 보내려면 네트워크 이름 {chain.name} 을 입력하세요: ").strip() == chain.name
+        return input(f"To send {what}, type the network name {chain.name}: ").strip() == chain.name
     except EOFError:
         return False
 
@@ -133,7 +135,7 @@ def deployment_file(chain: Chain) -> Path:
 def load_deployment(chain: Chain) -> dict[str, Any]:
     path = deployment_file(chain)
     if not path.exists():
-        sys.exit(f"{BAD} 아직 배포 기록이 없습니다: {path}  (먼저 deploy)")
+        sys.exit(f"{BAD} No deployment record yet: {path}  (run deploy first)")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -141,9 +143,9 @@ def creation_code(owner: str, attester: str) -> str:
     if shutil.which("forge"):  # never deploy a build that is older than the source
         built = subprocess.run(["forge", "build", "--offline"], cwd=ROOT / "contracts", capture_output=True, text=True)
         if built.returncode != 0:
-            sys.exit(f"{BAD} forge build 실패:\n{built.stderr[-800:]}")
+            sys.exit(f"{BAD} forge build failed:\n{built.stderr[-800:]}")
     if not ARTIFACT.exists():
-        sys.exit(f"{BAD} 컴파일 결과가 없습니다. 먼저 (cd contracts && forge build) 를 실행하세요")
+        sys.exit(f"{BAD} No compiled contract. Run (cd contracts && forge build) first")
     bytecode = json.loads(ARTIFACT.read_text(encoding="utf-8"))["bytecode"]["object"]
     return bytecode + encode(["address", "address", "address"], [EAS_ADDRESS, owner, attester]).hex()
 
@@ -159,7 +161,7 @@ def relayer_addresses() -> set[str]:
             try:
                 found.add(Account.from_key(json.loads(path.read_text(encoding="utf-8"))["key"]).address)
             except (OSError, ValueError, KeyError, TypeError):
-                sys.exit(f"{BAD} relayer 키 파일을 읽을 수 없어 비교하지 못했습니다: {path}")
+                sys.exit(f"{BAD} The relayer key file cannot be read, so the keys could not be compared: {path}")
     return found
 
 
@@ -168,15 +170,15 @@ def signing_key(key_file: str | None, mainnet: bool) -> str:
     if key_file:
         path = Path(key_file)
         if not path.exists():
-            sys.exit(f"{BAD} 키 파일이 없습니다: {path}")
+            sys.exit(f"{BAD} Key file not found: {path}")
         key = json.loads(path.read_text(encoding="utf-8"))["key"]
         if mainnet and Account.from_key(key).address in relayer_addresses():
-            sys.exit(f"{BAD} 이 키는 게이트웨이 relayer(테스트용) 키와 같습니다. 메인넷에서는 전용 키를 쓰세요")
+            sys.exit(f"{BAD} This key is the gateway relayer's (test) key. Use a dedicated key on mainnet")
         return key
     if mainnet:
-        sys.exit(f"{BAD} 메인넷에서는 게이트웨이 relayer 키를 쓰지 않습니다. --key-file 로 전용 키를 지정하세요")
+        sys.exit(f"{BAD} The gateway relayer key is not used on mainnet. Name a dedicated key with --key-file")
     if not relayer_key_file().exists():
-        sys.exit(f"{BAD} 키 파일이 없습니다: {relayer_key_file()}")
+        sys.exit(f"{BAD} Key file not found: {relayer_key_file()}")
     return load_relayer_key(create=False)
 
 
@@ -191,7 +193,8 @@ def verify_deployment(chain: Chain, resolver: str, owner: str, gate: str) -> str
     expected = schema_uid(REVIEW_SCHEMA, resolver)
     if (schema != REVIEW_SCHEMA or not is_gate or version != RESOLVER_VERSION or to_checksum_address(eas) != to_checksum_address(EAS_ADDRESS)
             or to_checksum_address(got_owner) != to_checksum_address(owner) or "0x" + uid.hex() != expected):
-        sys.exit(f"{BAD} 배포된 컨트랙트가 기대와 다릅니다 (schema/eas/owner/gate/version/schemaUid). 이 주소를 쓰지 마세요: {resolver}")
+        sys.exit(f"{BAD} The deployed contract is not the expected one (schema/eas/owner/gate/version/schemaUid). "
+                 f"Do not use this address: {resolver}")
     return expected
 
 
@@ -214,10 +217,10 @@ def resume_deployment(chain: Chain, path: Path, record: dict[str, Any]) -> dict[
     tx = record.get("deploy_tx")
     receipt = chain.rpc("eth_getTransactionReceipt", [tx]) if tx else None
     if not receipt:
-        sys.exit(f"{WARN} 앞서 보낸 배포 거래 {tx} 가 아직 처리되지 않았습니다. 새로 배포하지 않습니다.\n"
-                 f"  잠시 뒤 다시 실행하세요. 계속 이 상태면 탐색기에서 확인한 뒤 기록 파일을 옮기세요: {path}")
+        sys.exit(f"{WARN} The deployment transaction sent earlier ({tx}) has not been processed yet. Nothing new is deployed.\n"
+                 f"  Run again in a moment. If it stays like this, check it in the explorer, then move the record file away: {path}")
     if int(receipt["status"], 16) != 1:
-        sys.exit(f"{BAD} 앞서 보낸 배포 거래가 실패했습니다: {tx}\n  기록 파일을 옮긴 뒤 다시 배포하세요: {path}")
+        sys.exit(f"{BAD} The deployment transaction sent earlier failed: {tx}\n  Move the record file away and deploy again: {path}")
     return finish_deployment(chain, path, record, receipt)
 
 
@@ -234,11 +237,11 @@ def main() -> int:
     a = ap.parse_args()
     chain = Chain(a.network)
     if a.yes and chain.spec.get("mainnet"):
-        sys.exit(f"{BAD} --yes 는 테스트넷에서만 씁니다. 메인넷은 네트워크 이름을 직접 입력해야 나갑니다")
+        sys.exit(f"{BAD} --yes is for testnets only. On mainnet nothing goes out until the network name is typed in")
     global ASSUME_YES
     ASSUME_YES = a.yes
     if chain.spec.get("mainnet") and not a.allow_mainnet and a.command == "deploy":
-        sys.exit(f"{BAD} 메인넷은 --allow-mainnet 을 붙여야 합니다. 실제 HSK 가 가스로 나갑니다")
+        sys.exit(f"{BAD} Mainnet needs --allow-mainnet. Real HSK is spent on gas")
 
     if a.command == "show":
         d = load_deployment(chain)
@@ -247,10 +250,10 @@ def main() -> int:
         if seller:
             (count,) = chain.call(d["resolver"], "reviewCount(address)", ["address"], [seller], ["uint64"])
             (avg,) = chain.call(d["resolver"], "averageTimes100(address)", ["address"], [seller], ["uint256"])
-            print(f"  판매자 {seller}: 리뷰 {count}개, 평균 {avg / 100:.2f}")
+            print(f"  seller {seller}: reviews {count}, average {avg / 100:.2f}")
         if a.ref:
             (uid,) = chain.call(d["resolver"], "reviewOf(bytes32)", ["bytes32"], [payment_ref(a.ref)], ["bytes32"])
-            print(f"  결제 {a.ref}: 보증서 0x{uid.hex()}" + ("  (무효 처리됨)" if int.from_bytes(uid, "big") == 1 else ""))
+            print(f"  payment {a.ref}: attestation 0x{uid.hex()}" + ("  (voided)" if int.from_bytes(uid, "big") == 1 else ""))
         return 0
 
     mainnet = bool(chain.spec.get("mainnet"))
@@ -258,29 +261,30 @@ def main() -> int:
     me = Account.from_key(key).address
     owner = to_checksum_address(a.owner) if a.owner else me
     if mainnet and a.command in ("plan", "deploy") and owner == me:
-        sys.exit(f"{BAD} 메인넷에서는 --owner 로 서명 키와 다른 주소를 지정하세요 (소유자 키와 보증 키를 분리)")
+        sys.exit(f"{BAD} On mainnet, name an address other than the signing key with --owner (the owner key and the gate key "
+                 f"are kept apart)")
     balance = int(chain.rpc("eth_getBalance", [me, "latest"]), 16)
-    print(f"{chain.name} (chain {chain.spec['chain_id']})  서명 주소 {me}  잔액 {balance / 1e18:.6f} HSK")
+    print(f"{chain.name} (chain {chain.spec['chain_id']})  signer {me}  balance {balance / 1e18:.6f} HSK")
 
     if a.command in ("plan", "deploy"):
         path = deployment_file(chain)
         record = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
         if record and record.get("register_tx"):
-            sys.exit(f"{WARN} 이미 배포돼 있습니다: {record['resolver']} (기록 {path}). 새로 배포하려면 그 파일을 옮기세요")
+            sys.exit(f"{WARN} Already deployed: {record['resolver']} (record {path}). To deploy anew, move that file away")
         if record and not record.get("resolver") and not record.get("deploy_tx"):
             record = None  # an earlier run was refused by the node before anything went out
         if record and not record.get("resolver"):
             record = resume_deployment(chain, path, record)
-        print(f"  소유자 {owner}" + ("  (서명 키와 같음: 테스트넷에서만 권장)" if owner == me else ""))
+        print(f"  owner {owner}" + ("  (same as the signing key: recommended on testnets only)" if owner == me else ""))
         if record is None:
             code = creation_code(owner, me)
             gas, price = chain.estimate(me, None, code)
             need = gas * 12 // 10 * price
-            print(f"  배포 예상 가스 {gas:,} × {price / 1e9:.4f} gwei ≈ {need / 1e18:.6f} HSK (스키마 등록은 그보다 훨씬 적음)")
+            print(f"  estimated deployment gas {gas:,} × {price / 1e9:.4f} gwei ≈ {need / 1e18:.6f} HSK (registering the schema takes far less)")
             if a.command == "plan":
-                print(f"  {OK if balance > need * 2 else WARN} 잔액 {'충분' if balance > need * 2 else '부족: faucet 에서 HSK 를 받으세요'}")
+                print(f"  {OK if balance > need * 2 else WARN} the balance {'is enough' if balance > need * 2 else 'is too low: get HSK from the faucet'}")
                 return 0
-            if not confirm(chain, "컨트랙트 배포 거래를"):
+            if not confirm(chain, "the contract deployment transaction"):
                 return 1
             pending = {"network": chain.name, "chain_id": chain.spec["chain_id"], "resolver": None, "schema_uid": None,
                        "schema": REVIEW_SCHEMA, "eas": EAS_ADDRESS, "owner": owner, "gate": me,
@@ -292,7 +296,7 @@ def main() -> int:
 
             record = finish_deployment(chain, path, pending, chain.send(key, None, code, on_sent=sent))
         elif a.command == "plan":
-            print(f"  {WARN} 컨트랙트는 배포됐고 스키마 등록이 남았습니다: {record['resolver']}. deploy 를 다시 실행하면 이어서 합니다")
+            print(f"  {WARN} The contract is deployed and the schema is still to be registered: {record['resolver']}. Run deploy again to go on")
             return 0
         resolver, uid = record["resolver"], record["schema_uid"]
         (found,) = chain.call(SCHEMA_REGISTRY_ADDRESS, "getSchema(bytes32)", ["bytes32"], [bytes.fromhex(uid[2:])],
@@ -300,11 +304,11 @@ def main() -> int:
         if "0x" + found[0].hex() == uid:  # someone (or an earlier run) already registered exactly this schema
             record["register_tx"] = "already-registered"
         else:
-            if not confirm(chain, "스키마 등록 거래를"):
+            if not confirm(chain, "the schema registration transaction"):
                 return 1
             record["register_tx"] = chain.send(key, SCHEMA_REGISTRY_ADDRESS, register_calldata(resolver))["transactionHash"]
         write_record(path, record)
-        print(f"{OK} 스키마 {uid}\n  기록 {path}\n  {chain.spec['explorer']}/address/{resolver}")
+        print(f"{OK} schema {uid}\n  record {path}\n  {chain.spec['explorer']}/address/{resolver}")
         return 0
 
 

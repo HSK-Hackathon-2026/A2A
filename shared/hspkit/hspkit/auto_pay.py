@@ -57,9 +57,9 @@ def _money(value: Any, name: str) -> Decimal:
     try:
         d = Decimal(str(value))
     except (InvalidOperation, ValueError) as e:
-        raise PolicyError(f"{name}: 금액이 아닙니다") from e
+        raise PolicyError(f"{name}: not an amount") from e
     if not d.is_finite() or d <= 0:
-        raise PolicyError(f"{name}: 0 보다 큰 금액이어야 합니다")
+        raise PolicyError(f"{name}: must be an amount greater than 0")
     return d
 
 
@@ -68,49 +68,50 @@ def load_policy(path: str | Path) -> AutoPolicy:
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        raise PolicyError(f"정책 파일을 읽지 못했습니다: {path} ({e})") from e
+        raise PolicyError(f"Could not read the policy file: {path} ({e})") from e
     known = {"max_usd", "daily_usd", "payees", "merchants", "rpcs", "chain_checks", "min_tier", "min_score",
              "min_reviews", "new_seller_max_usd", "payer", "servers", "review_rpc", "review_resolver",
              "min_onchain_reviews"}
     try:  # whoever can write this file sets the limits: it must be the owner's alone
         if os.name == "posix" and os.stat(path).st_mode & 0o022:
-            raise PolicyError(f"정책 파일을 다른 사용자가 쓸 수 있습니다(chmod go-w 필요): {path}")
+            raise PolicyError(f"The policy file is writable by other users (chmod go-w needed): {path}")
     except OSError as e:
-        raise PolicyError(f"정책 파일을 읽지 못했습니다: {path} ({e})") from e
+        raise PolicyError(f"Could not read the policy file: {path} ({e})") from e
     if not isinstance(raw, dict) or set(raw) - known:
-        raise PolicyError(f"정책 파일에 모르는 항목이 있습니다: {sorted(set(raw) - known) if isinstance(raw, dict) else raw!r}")
+        raise PolicyError(f"The policy file has unknown keys: {sorted(set(raw) - known) if isinstance(raw, dict) else raw!r}")
     for need in ("max_usd", "daily_usd", "payees", "merchants", "payer"):
         if need not in raw:
-            raise PolicyError(f"정책 파일에 {need} 가 없습니다")
+            raise PolicyError(f"The policy file is missing {need}")
     payees, merchants = raw["payees"], raw["merchants"]
     if (not isinstance(payees, list) or not payees or not all(isinstance(p, str) and _is_address(p) for p in payees)
             or not isinstance(merchants, list) or not merchants or not all(isinstance(m, str) and m for m in merchants)):
-        raise PolicyError("payees 는 주소 목록, merchants 는 팀 이름 목록이어야 합니다(비어 있으면 안 됩니다)")
+        raise PolicyError("payees must be a list of addresses and merchants a list of team names (neither may be empty)")
     for p in payees:
         why = screen_address(p, ())
         if why:
-            raise PolicyError(f"payees 의 {p}: {why}")
+            raise PolicyError(f"payees entry {p}: {why}")
     tier = raw.get("min_tier", "NEW")
     if tier not in TIERS:
-        raise PolicyError(f"min_tier 는 {', '.join(TIERS)} 중 하나입니다")
+        raise PolicyError(f"min_tier must be one of {', '.join(TIERS)}")
     rpcs = raw.get("rpcs", {})
     if not isinstance(rpcs, dict) or not all(str(k).isdigit() and _node_url(v) for k, v in rpcs.items()):
-        raise PolicyError('rpcs 는 {"체인 번호": "https://…"} 모양이어야 합니다(https 만, 이 기기의 노드는 http 도)')
+        raise PolicyError('rpcs must look like {"chain id": "https://…"} (https only; http is accepted for a node on '
+                          'this machine)')
     if not _is_address(raw["payer"]):
-        raise PolicyError("payer 는 이 정책이 적용되는 지갑 주소입니다")
+        raise PolicyError("payer must be the address of the wallet this policy applies to")
     servers, review_rpc, resolver = raw.get("servers", []), raw.get("review_rpc"), raw.get("review_resolver")
     if not isinstance(servers, list) or not all(isinstance(u, str) and u.startswith("https://") for u in servers):
-        raise PolicyError("servers 는 https 주소 목록입니다")
+        raise PolicyError("servers must be a list of https URLs")
     if (review_rpc is None) != (resolver is None) or (review_rpc is not None and not (_node_url(review_rpc) and _is_address(resolver))):
-        raise PolicyError("review_rpc 와 review_resolver 는 함께, 노드 주소와 컨트랙트 주소로 적습니다")
+        raise PolicyError("review_rpc and review_resolver must be given together, as a node URL and a contract address")
     if not isinstance(raw.get("min_onchain_reviews", 0), int) or raw.get("min_onchain_reviews", 0) < 0:
-        raise PolicyError("min_onchain_reviews 는 0 이상의 정수입니다")
+        raise PolicyError("min_onchain_reviews must be an integer of 0 or more")
     checks = raw.get("chain_checks", True)
     if not isinstance(checks, bool) or not isinstance(raw.get("min_reviews", 3), int):
-        raise PolicyError("chain_checks 는 true/false, min_reviews 는 정수입니다")
+        raise PolicyError("chain_checks must be true or false, and min_reviews an integer")
     max_usd, daily = _money(raw["max_usd"], "max_usd"), _money(raw["daily_usd"], "daily_usd")
     if daily < max_usd:
-        raise PolicyError("daily_usd 가 max_usd 보다 작습니다")
+        raise PolicyError("daily_usd is smaller than max_usd")
     return AutoPolicy(
         max_usd=max_usd, daily_usd=daily, payees=frozenset(p.lower() for p in payees), merchants=frozenset(merchants),
         rpcs={int(k): v for k, v in rpcs.items()}, chain_checks=checks, min_tier=tier,
@@ -136,43 +137,44 @@ def screen_address(address: Any, known: Iterable[str]) -> str | None:
     the same first and last characters as a trusted one but is another address is the mark of address poisoning:
     people (and agents) compare the ends, and the attacker makes the ends match."""
     if not _is_address(address):
-        return "주소가 아닙니다"
+        return "not an address"
     a = address.lower()
     n = int(a, 16)
     if n == 0:
-        return "0 주소입니다(보낸 돈은 사라집니다)"
+        return "the zero address (money sent there is lost)"
     if n == 0xDEAD or a == "0x" + "dead" * 10:  # before the range check below: 0x…dEaD is a small number too
-        return "소각 주소입니다"
+        return "a burn address"
     if n < 0x10000:
-        return "시스템 예약 주소(precompile)입니다"
+        return "a reserved system address (precompile)"
     for k in known:
         kl = k.lower()
         if kl != a and kl[:6] == a[:6] and kl[-4:] == a[-4:]:
-            return f"허용된 주소 {k[:6]}…{k[-4:]} 와 앞뒤만 같은 다른 주소입니다(주소 포이즈닝 의심)"
+            return (f"a different address that matches the allowed address {k[:6]}…{k[-4:]} only at both ends "
+                    "(suspected address poisoning)")
     return None
 
 
 def seller_ok(policy: AutoPolicy, credit: dict[str, Any] | None, price_usd: Any) -> str | None:
     """Why this seller is not bought from at this price, or None. ``credit`` is the market's view of the seller
     (tier, counted reviews, average); a seller the market itself runs has no tier and is taken as trusted."""
-    price = _money(price_usd, "가격")
+    price = _money(price_usd, "price")
     if price > policy.max_usd:
-        return f"가격 {price} 달러가 한 번에 낼 수 있는 {policy.max_usd} 달러를 넘습니다"
+        return f"Price ${price} is over the per-payment limit of ${policy.max_usd}"
     if not credit or credit.get("exempt"):
         return None
     tier = credit.get("tier")
     if tier not in TIERS:
-        return f"판매자 등급을 알 수 없습니다({tier!r})"
+        return f"Unknown seller tier ({tier!r})"
     if tier == "RESTRICTED" or TIERS.index(tier) < TIERS.index(policy.min_tier):
-        return f"판매자 등급이 {tier} 입니다(정책: {policy.min_tier} 이상)"
+        return f"Seller tier is {tier} (policy: {policy.min_tier} or higher)"
     try:
         counted, average = int(credit.get("counted") or 0), Decimal(str(credit.get("average") or 0))
     except (InvalidOperation, ValueError):
-        return "판매자의 리뷰 수치를 읽을 수 없습니다"
+        return "The seller's review figures cannot be read"
     if policy.min_score is not None and counted >= policy.min_reviews and average < policy.min_score:
-        return f"판매자 평균 {average} 점이 정책의 {policy.min_score} 점보다 낮습니다(리뷰 {counted}건)"
+        return f"Seller average {average} is below the policy minimum {policy.min_score} (reviews: {counted})"
     if counted == 0 and policy.new_seller_max_usd is not None and price > policy.new_seller_max_usd:
-        return f"리뷰가 없는 판매자에게는 {policy.new_seller_max_usd} 달러까지만 냅니다(가격 {price})"
+        return f"A seller with no reviews is paid at most ${policy.new_seller_max_usd} (price ${price})"
     return None
 
 
@@ -181,33 +183,33 @@ def decide(policy: AutoPolicy, step: str, facts: dict[str, Any], spent_24h: Deci
     ``facts`` is what a person would be shown; every value in it comes from the object that will be signed.
     ``spent_24h``: what this wallet already signed for in the last 24 hours."""
     if facts.get("warnings"):
-        return "대조에 경고가 있습니다: " + "; ".join(map(str, facts["warnings"]))
+        return "The checks raised warnings: " + "; ".join(map(str, facts["warnings"]))
     if str(facts.get("payer") or "").lower() != policy.payer:
-        return f"이 정책은 지갑 {policy.payer} 의 것입니다(내는 주소 {facts.get('payer')})"
+        return f"This policy belongs to wallet {policy.payer} (payer address {facts.get('payer')})"
     if facts.get("merchant_name") not in policy.merchants:
-        return f"정책에 없는 팀 이름입니다: {facts.get('merchant_name')!r}"
+        return f"Team name not in the policy: {facts.get('merchant_name')!r}"
     pay_to = str(facts.get("pay_to") or "")
     why = screen_address(pay_to, policy.payees)
     if why:
-        return f"받는 주소 {pay_to}: {why}"
+        return f"Recipient address {pay_to}: {why}"
     if pay_to.lower() not in policy.payees:
-        return f"정책에 없는 받는 주소입니다: {pay_to}"
+        return f"Recipient address not in the policy: {pay_to}"
     signed_to = facts.get("signed_to")
     if facts.get("protocol") == "eip3009" and str(signed_to or "").lower() != pay_to.lower():
-        return f"서명에 들어가는 주소({signed_to})가 받는 주소와 다릅니다"
+        return f"The address in the signature ({signed_to}) differs from the recipient address"
     try:
         moved = Decimal(str(facts["token_amount"]).split()[0])
         asked = Decimal(str(facts["amount_usd"]))
     except (KeyError, InvalidOperation, IndexError):
-        return "금액을 읽을 수 없습니다"
+        return "The amount cannot be read"
     if not moved.is_finite() or moved <= 0 or max(moved, asked) > policy.max_usd:
-        return f"금액 {max(moved, asked)} 이 한 번에 낼 수 있는 {policy.max_usd} 달러를 넘습니다"
+        return f"Amount ${max(moved, asked)} is over the per-payment limit of ${policy.max_usd}"
     if spent_24h + moved > policy.daily_usd:
-        return f"24시간 한도 {policy.daily_usd} 달러를 넘습니다(이미 {spent_24h}, 이번 {moved})"
+        return f"Over the 24 h limit of ${policy.daily_usd} (already ${spent_24h}, this payment ${moved})"
     if step == "submit" and facts.get("final_verified") is not True:
-        return "제출할 내용이 서명한 내용과 같다는 확인이 없습니다"
+        return "No confirmation that the payload to submit matches what was signed"
     if step not in ("sign", "submit"):
-        return f"모르는 단계입니다: {step!r}"
+        return f"Unknown step: {step!r}"
     return None
 
 
@@ -301,33 +303,34 @@ async def chain_reasons(view: ChainView, facts: dict[str, Any]) -> list[str]:
     token, payer, pay_to = str(facts.get("token_address") or ""), str(facts.get("payer") or ""), str(facts.get("pay_to") or "")
     out: list[str] = []
     if await view.chain_id() != facts.get("chain_id"):
-        return [f"이 노드는 결제 체인({facts.get('chain_id')})의 노드가 아니거나 응답하지 않습니다"]
+        return [f"This node is not a node of the payment chain ({facts.get('chain_id')}), or it does not answer"]
     if facts.get("protocol") == "eip3009":
         ours, theirs = domain_separator(facts.get("domain") or {}), await view.token_domain(token)
         if ours is None or theirs is None:
-            out.append("토큰 컨트랙트의 서명 도메인을 체인에서 확인하지 못했습니다")
+            out.append("The token contract's signing domain could not be checked on chain")
         elif ours != theirs:
-            out.append("체인의 토큰 컨트랙트가 우리가 서명하려는 도메인과 다릅니다(다른 컨트랙트이거나 다른 체인)")
+            out.append("The token contract on chain differs from the domain about to be signed (another contract or "
+                       "another chain)")
         used = await view.authorization_used(token, payer, str(facts.get("nonce") or ""))
         if used is None:
-            out.append("이 서명 번호(nonce)가 쓰였는지 체인에서 확인하지 못했습니다")
+            out.append("Whether this signature's nonce was used could not be checked on chain")
         elif used:
-            out.append("이 서명 번호(nonce)는 이미 쓰였습니다(재사용된 견적)")
-    for who, address in (("받는 주소", pay_to), ("내는 주소", payer)):
+            out.append("This signature's nonce has already been used (a reused quote)")
+    for who, address in (("recipient address", pay_to), ("payer address", payer)):
         frozen = await view.blacklisted(token, address)
         if frozen is None:
-            out.append(f"{who}가 토큰 발행사의 동결 목록에 있는지 확인하지 못했습니다")
+            out.append(f"Whether the {who} is on the token issuer's freeze list could not be checked")
         elif frozen:
-            out.append(f"{who} {address} 는 토큰 발행사가 동결한 주소입니다")
+            out.append(f"The {who} {address} is frozen by the token issuer")
     have = await view.balance(token, payer)
     try:
         need = int(str(facts.get("token_total_raw")))
     except ValueError:
         need = -1
     if have is None or need < 0:
-        out.append("내는 지갑의 잔액을 체인에서 확인하지 못했습니다")
+        out.append("The paying wallet's balance could not be checked on chain")
     elif have < need:
-        out.append(f"내는 지갑의 잔액이 모자랍니다({have} < {need})")
+        out.append(f"The paying wallet's balance is too low ({have} < {need})")
     return out
 
 
@@ -338,21 +341,22 @@ def seller_chain_reason(policy: AutoPolicy, record: tuple[int, Decimal] | None, 
     many of the seller's reviews the market says it has recorded there."""
     if record is None:
         if policy.chain_checks:
-            return ("판매자의 리뷰 기록을 체인에서 읽지 못했습니다(노드가 답하지 않거나, 정책의 리뷰 컨트랙트가 구매자 서명 "
-                    "방식(2.0.0)이 아닙니다)")
+            return ("The seller's review record could not be read from the chain (the node does not answer, or the "
+                    "policy's review contract is not the buyer-signed version 2.0.0)")
         # the owner chose to go on without the chain: the seller is then treated as one nobody has reviewed
         if policy.min_onchain_reviews > 0 and policy.new_seller_max_usd is not None \
-                and _money(price_usd, "가격") > policy.new_seller_max_usd:
-            return (f"체인의 리뷰 기록을 읽지 못한 판매자에게는 {policy.new_seller_max_usd} 달러까지만 냅니다"
-                    f"(정책: 체인 리뷰 {policy.min_onchain_reviews}건부터 일반 한도)")
+                and _money(price_usd, "price") > policy.new_seller_max_usd:
+            return ("A seller whose on-chain review record cannot be read is paid at most "
+                    f"${policy.new_seller_max_usd} (policy: the normal limit applies once on-chain reviews reach "
+                    f"{policy.min_onchain_reviews})")
         return None
     count, average = record
     if count < claimed_onchain:
-        return f"마켓은 리뷰 {claimed_onchain}건을 체인에 기록했다고 하는데 체인에는 {count}건뿐입니다"
+        return f"The market reports more reviews recorded on chain ({claimed_onchain}) than the chain holds ({count})"
     if policy.min_score is not None and count >= policy.min_reviews and average < policy.min_score:
-        return f"체인에 기록된 평균 {average} 점이 정책의 {policy.min_score} 점보다 낮습니다(리뷰 {count}건)"
+        return f"The on-chain average {average} is below the policy minimum {policy.min_score} (reviews: {count})"
     if count < policy.min_onchain_reviews and policy.new_seller_max_usd is not None \
-            and _money(price_usd, "가격") > policy.new_seller_max_usd:
-        return (f"체인에 기록된 리뷰가 {count}건인 판매자에게는 {policy.new_seller_max_usd} 달러까지만 냅니다"
-                f"(정책: {policy.min_onchain_reviews}건부터 일반 한도)")
+            and _money(price_usd, "price") > policy.new_seller_max_usd:
+        return (f"A seller with fewer than {policy.min_onchain_reviews} on-chain reviews is paid at most "
+                f"${policy.new_seller_max_usd} (on-chain reviews: {count})")
     return None

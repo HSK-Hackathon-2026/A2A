@@ -1,8 +1,8 @@
-"""[시연용] 비싼 신규 판매자 — 리뷰가 하나도 없는데 호출당 2달러를 받으려 한다.
+"""[demo] An expensive new seller — it has no reviews at all, yet asks $2 per call.
 
-등급별 가격 상한(신규 1달러)이 결제 전에 막는 것을 보여 주려고 만든 예시다.
+Made to show the price ceiling by credit tier ($1 for a NEW seller) stopping it before any payment.
 """
 
 
 def run(input):
-    return {"report": "프리미엄 보고서: " + str(input.get("topic", ""))[:80]}
+    return {"report": "Premium report: " + str(input.get("topic", ""))[:80]}

@@ -53,14 +53,14 @@ class FakeAttester:
 
     def signed_by_payer(self, *, signature, **kw):
         if signature != GOOD_SIG:
-            raise ValueError("결제한 지갑의 서명이 아닙니다")
+            raise ValueError("The signature is not from the paying wallet")
         return {}
 
     async def attest(self, *, on_sent=None, **kw):
         if self.fail:
             raise AttestError(self.fail)
         if self.stale:
-            raise AttestStale("구매자가 서명한 순번이 이미 지났습니다. 다시 서명해야 합니다")
+            raise AttestStale("The EAS nonce the buyer signed for has already passed. The buyer has to sign again")
         assert kw["signature"] == GOOD_SIG and kw["data"].startswith("0x") and kw["now"] > 0
         ref = kw["ref"]
         if self.state.get(ref, ZERO_UID) != ZERO_UID:
@@ -77,7 +77,7 @@ class FakeAttester:
             return {"tx_hash": ""}
         if self.state.get(ref, ZERO_UID) == ZERO_UID:
             if not close:
-                raise AttestError("체인에 이 결제의 리뷰가 없습니다")
+                raise AttestError("This payment has no review on-chain")
             self.closed.append(ref)
         self.revoked.append(ref)
         tx = "0x" + "f" * 60 + f"{len(self.revoked):04x}"
@@ -105,7 +105,7 @@ def sign(review_id: str, signature: str = GOOD_SIG) -> dict:
     return t.json()
 
 
-def paid_review(score: int = 5, reason: str = "입력을 그대로 돌려줬다", signed: bool = True, external: bool = True,
+def paid_review(score: int = 5, reason: str = "It returned the input as it was", signed: bool = True, external: bool = True,
                 **extra) -> dict:
     """A review of a fresh paid call. When reviews go on-chain and this one stands, the buyer signs it too."""
     demo = STATE["demo"]
@@ -158,7 +158,7 @@ def test_without_an_attester_reviews_stay_in_the_market(stack):
     base = stack["market"].url
     provider = login(base, "provider", "provider1234")
     STATE.update(demo=login(base), admin=login(base, "admin", "admin1234"), provider=provider)
-    r = provider.post("/api/v1/agents", json={"kind": "python", "name": "Attest Echo", "category": "테스트", "code": CODE,
+    r = provider.post("/api/v1/agents", json={"kind": "python", "name": "Attest Echo", "category": "Test", "code": CODE,
                                               "pricing": {"model": "per_call", "price": "0.05"}, "sample_input": {"x": 1}})
     assert r.status_code == 201, r.text
     STATE["echo"] = r.json()["agent"]["id"]
@@ -186,12 +186,12 @@ def test_a_payment_the_chain_has_not_seen_is_not_written(stack):
     assert kept.status_code == 409 and kept.json()["error"] == "custody_wallet" and fake.tickets == []
     rep.custody = before
     STATE["first_payer"] = outside(STATE["first"])
-    fake.settled = (False, "체인 133 에 그 결제 거래가 없습니다", True)  # not there yet: the node may be behind
+    fake.settled = (False, "The payment transaction is not on chain 133", True)  # not there yet: the node may be behind
     refused = demo.post(f"/api/v1/me/reviews/{first}/ticket")  # the market does not vouch for a payment it cannot find
     assert refused.status_code == 409 and refused.json()["error"] == "payment_not_found" and fake.tickets == []
     fake.settled = (True, "", False)
     assert demo.post(f"/api/v1/me/reviews/{first}/ticket").status_code == 200
-    fake.settled = (False, "체인 133 에 그 결제 거래가 없습니다", True)  # asked again before sending: gone from the node's view
+    fake.settled = (False, "The payment transaction is not on chain 133", True)  # asked again before sending: gone from the node's view
     assert demo.post(f"/api/v1/me/reviews/{first}/signature", json={"signature": GOOD_SIG}).status_code == 200
     assert onchain(first, retry=False)["status"] == "waiting" and row(stack, first)["looks"] == 1
     assert onchain(first, retry=False)["looks"] == 1  # asked again by the clock, not by how often a sweep runs
@@ -199,8 +199,8 @@ def test_a_payment_the_chain_has_not_seen_is_not_written(stack):
     for n in range(2, LATER_LOOKS):
         assert onchain(first, retry=False)["status"] == "waiting" and row(stack, first)["looks"] == n
     out = onchain(first, retry=False)  # still not there: a simulated settlement has nothing to point at
-    assert out["status"] == "skipped" and "없습니다" in out["error"] and fake.attested == []
-    fake.settled = (False, "결제 거래가 실패한 거래입니다", False)  # a definite answer is not asked for twice
+    assert out["status"] == "skipped" and "not on chain 133" in out["error"] and fake.attested == []
+    fake.settled = (False, "The payment transaction failed", False)  # a definite answer is not asked for twice
     assert onchain(first, retry=True)["status"] == "skipped" and row(stack, first)["looks"] == 0
     listed = STATE["demo"].get(f"/api/v1/agents/{STATE['echo']}/reviews").json()["reviews"]
     assert listed[0]["onchain"]["status"] == "skipped" and "error" not in listed[0]["onchain"]  # reasons: operator only
@@ -256,7 +256,7 @@ def test_only_the_buyer_signs_and_a_signature_that_went_stale_is_asked_for_again
     fake.stale = True  # by the time it is carried, the wallet's turn in EAS has moved on
     assert demo.post(f"/api/v1/me/reviews/{rid}/signature", json=good).status_code == 200
     out = settle(rid, {"unsigned"})
-    assert len(fake.attested) == sent and row(stack, rid)["buyer_sig"] is None and "다시 서명" in out["error"]
+    assert len(fake.attested) == sent and row(stack, rid)["buyer_sig"] is None and "sign again" in out["error"]
     fake.stale = False
     sign(rid)  # a new ticket, a new signature
     assert settle(rid, {"recorded"})["status"] == "recorded" and len(fake.attested) == sent + 1
@@ -401,7 +401,7 @@ def test_a_withdrawn_review_is_revoked_whatever_the_row_says(stack):
     assert onchain(legacy["id"], retry=False)["status"] == "legacy"  # not claimed as a record of the contract in use
     assert admin.post(f"/api/v1/admin/reviews/{legacy['id']}/drop").status_code == 200
     out = settle(legacy["id"], {"revoke_stuck"})  # not "never recorded": the operator is told it cannot be voided here
-    assert "이전 방식" in out["error"] and legacy["invocation_id"] not in fake.revoked
+    assert "earlier contract" in out["error"] and legacy["invocation_id"] not in fake.revoked
 
     lost = paid_review(score=5)  # a revoke whose reply is lost is looked for, not sent again
     settle(lost["id"], {"recorded"})
@@ -413,10 +413,10 @@ def test_a_withdrawn_review_is_revoked_whatever_the_row_says(stack):
 
 def test_two_providers_cannot_share_a_payout_address(stack):
     theirs = STATE["provider"].get("/api/v1/auth/me").json()["user"]["wallet_address"]
-    body = {"kind": "python", "name": "Borrowed Address", "category": "테스트", "code": CODE, "sample_input": {"x": 1},
+    body = {"kind": "python", "name": "Borrowed Address", "category": "Test", "code": CODE, "sample_input": {"x": 1},
             "pricing": {"model": "per_call", "price": "0.05"}, "payout_address": theirs.upper().replace("0X", "0x")}
     r = STATE["demo"].post("/api/v1/agents", json=body)  # reviews are recorded on-chain under this address
-    assert r.status_code == 400 and "정산 주소" in r.text
+    assert r.status_code == 400 and "payout address" in r.text
     assert STATE["provider"].post("/api/v1/agents", json={**body, "name": "Own Address"}).status_code == 201
 
 

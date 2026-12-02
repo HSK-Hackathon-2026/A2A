@@ -1,18 +1,19 @@
-"""서명 내용 해설 — EIP-712 서명 요청이 무엇을 허락하는지 풀어 쓴다.
+"""Signature explainer — spells out what an EIP-712 signature request allows.
 
-입력
-  typed_data       서명 요청 하나 {domain, primaryType, message, ...}   또는
-  items            서명 요청 여러 개 (묶음 감사)
-  now              (선택) 기준 시각, 유닉스 초. 없으면 지금
-  decimals         (선택) 토큰 소수 자릿수. 기본 6 (USDC)
-  known_spenders   (선택) 믿는 spender 주소 목록
-  expected_to, expected_amount  (선택) 내가 보내려던 받는 주소와 금액. 금액은 토큰 최소 단위의 정수
-                   (1 USDC = "1000000"). 다르면 위험으로 표시
-출력 (요청마다)
+Input
+  typed_data       one signature request {domain, primaryType, message, ...}   or
+  items            several signature requests (batch audit)
+  now              (optional) reference time in Unix seconds. Defaults to the current time
+  decimals         (optional) token decimals. Default 6 (USDC)
+  known_spenders   (optional) spender addresses you trust
+  expected_to, expected_amount  (optional) the recipient address and the amount you meant to send. The amount is
+                   an integer in the token's smallest unit (1 USDC = "1000000"). A difference is flagged as danger
+Output (per request)
   kind, summary, payer, receiver, token, amount, amount_units, valid_from, valid_until, seconds_left,
   chain_id, risks [{code, level, detail}], verdict (ok | caution | danger)
 
-입력만 보고 판정한다(네트워크 없음). 모르는 서명 유형은 "위험"으로 본다: 무엇을 허락하는지 알 수 없기 때문이다.
+The verdict comes from the input alone (no network). An unknown signature type is "danger": there is no telling
+what it allows.
 """
 import time
 from datetime import UTC, datetime
@@ -47,7 +48,7 @@ def _when(ts):
     if ts is None or ts <= 0:
         return None
     if ts >= 10 ** 11:
-        return "기한 없음에 가까움"
+        return "effectively never"
     return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -55,7 +56,7 @@ def _human(units, decimals):
     if units is None:
         return None
     if units >= UNLIMITED:
-        return "무제한"
+        return "unlimited"
     return format(Decimal(units) / (Decimal(10) ** decimals), "f")
 
 
@@ -65,33 +66,33 @@ def _read(td):
     contract = _addr(domain.get("verifyingContract"))
     if primary in ("TransferWithAuthorization", "ReceiveWithAuthorization"):
         return ("EIP-3009 " + primary, _addr(msg.get("from")), _addr(msg.get("to")), contract, _int(msg.get("value")),
-                _int(msg.get("validAfter")), _int(msg.get("validBefore")), "받는 주소")
+                _int(msg.get("validAfter")), _int(msg.get("validBefore")), "recipient address")
     if primary == "Permit":
         return ("EIP-2612 Permit", _addr(msg.get("owner")), _addr(msg.get("spender")), contract, _int(msg.get("value")),
-                None, _int(msg.get("deadline")), "꺼내 갈 수 있는 주소")
+                None, _int(msg.get("deadline")), "spender address")
     if primary in ("PermitTransferFrom", "PermitWitnessTransferFrom"):
         permitted = msg.get("permitted") or {}
         return ("Permit2 " + primary, None, _addr(msg.get("spender")), _addr(permitted.get("token")),
-                _int(permitted.get("amount")), None, _int(msg.get("deadline")), "꺼내 갈 수 있는 주소")
+                _int(permitted.get("amount")), None, _int(msg.get("deadline")), "spender address")
     if primary == "PermitSingle":
         details = msg.get("details") or {}
         return ("Permit2 PermitSingle", None, _addr(msg.get("spender")), _addr(details.get("token")),
-                _int(details.get("amount")), None, _int(details.get("expiration")), "꺼내 갈 수 있는 주소")
+                _int(details.get("amount")), None, _int(details.get("expiration")), "spender address")
     return None
 
 
 def explain(td, now, decimals, known, expected_to, expected_amount):
     if not isinstance(td, dict):
-        return {"kind": "unknown", "summary": "서명 요청이 JSON 객체가 아닙니다", "verdict": "danger",
-                "risks": [{"code": "NOT_TYPED_DATA", "level": "danger", "detail": "읽을 수 없는 요청입니다"}]}
+        return {"kind": "unknown", "summary": "The signature request is not a JSON object", "verdict": "danger",
+                "risks": [{"code": "NOT_TYPED_DATA", "level": "danger", "detail": "The request cannot be read"}]}
     domain = td.get("domain") or {}
     read = _read(td)
     chain_id = _int(domain.get("chainId"))
     if read is None:
         return {"kind": "unknown", "primary_type": td.get("primaryType"), "chain_id": chain_id, "verdict": "danger",
-                "summary": "알 수 없는 서명 유형입니다. 무엇을 허락하는지 확인할 수 없으니 서명하지 마세요",
+                "summary": "Unknown signature type. What it allows cannot be checked, so do not sign it",
                 "risks": [{"code": "UNKNOWN_TYPE", "level": "danger",
-                           "detail": "지원 유형: EIP-3009, EIP-2612 Permit, Permit2"}]}
+                           "detail": "Supported types: EIP-3009, EIP-2612 Permit, Permit2"}]}
     kind, payer, receiver, token, units, valid_from, valid_until, role = read
     risks = []
 
@@ -99,45 +100,49 @@ def explain(td, now, decimals, known, expected_to, expected_amount):
         risks.append({"code": code, "level": level, "detail": detail})
 
     if kind.startswith("Permit2") and _addr(domain.get("verifyingContract")) != PERMIT2:
-        risk("FAKE_PERMIT2", "danger", "Permit2 유형인데 검증 컨트랙트가 공식 Permit2 주소가 아닙니다")
+        risk("FAKE_PERMIT2", "danger",
+             "The type is Permit2, but the verifying contract is not the official Permit2 address")
     if receiver is None:
-        risk("NO_RECEIVER", "danger", role + "가 없거나 주소 형식이 아닙니다")
+        risk("NO_RECEIVER", "danger", "The " + role + " is missing or is not an address")
     elif int(receiver, 16) == 0:
-        risk("ZERO_RECEIVER", "danger", role + "가 0 주소입니다")
+        risk("ZERO_RECEIVER", "danger", "The " + role + " is the zero address")
     if units is None or units < 0:
-        risk("NO_AMOUNT", "danger", "금액을 읽을 수 없습니다")
+        risk("NO_AMOUNT", "danger", "The amount cannot be read")
         units = None
     elif units >= UNLIMITED:
-        risk("UNLIMITED_AMOUNT", "danger", "금액이 사실상 무제한입니다. 이 토큰 전부를 꺼내 갈 수 있습니다")
+        risk("UNLIMITED_AMOUNT", "danger", "The amount is effectively unlimited. All of this token can be withdrawn")
     if valid_until is None or valid_until < 0:
-        risk("NO_DEADLINE", "danger", "만료 시각이 없습니다")
+        risk("NO_DEADLINE", "danger", "There is no expiry time")
         valid_until = None
     else:
         left = valid_until - now
         if valid_until >= MILLIS:  # max values, or milliseconds where seconds belong: either way it never ends
-            risk("VERY_LONG_VALIDITY", "danger", "만료 시각이 사실상 없습니다(아주 먼 미래)")
+            risk("VERY_LONG_VALIDITY", "danger", "There is effectively no expiry time (it is in the far future)")
         elif left <= 0:
-            risk("EXPIRED", "info", "이미 만료된 요청입니다")
+            risk("EXPIRED", "info", "The request has already expired")
         elif left > MONTH:
-            risk("VERY_LONG_VALIDITY", "danger", "유효 기간이 30일을 넘습니다. 서명이 오래 살아 있습니다")
+            risk("VERY_LONG_VALIDITY", "danger",
+                 "Valid for more than 30 days. The signature stays usable for a long time")
         elif left > HOUR:
-            risk("LONG_VALIDITY", "caution", "유효 기간이 1시간을 넘습니다")
+            risk("LONG_VALIDITY", "caution", "Valid for more than 1 hour")
     if valid_from is not None and valid_from > now:
-        risk("NOT_YET_VALID", "info", "아직 쓸 수 없는 요청입니다(시작 시각이 나중)")
+        risk("NOT_YET_VALID", "info", "The request cannot be used yet (it starts later)")
     if kind != "EIP-3009 TransferWithAuthorization" and kind != "EIP-3009 ReceiveWithAuthorization":
         if receiver is not None and receiver not in known:
-            risk("UNKNOWN_SPENDER", "caution", "믿는 목록에 없는 주소가 토큰을 꺼내 갈 권한을 받습니다")
+            risk("UNKNOWN_SPENDER", "caution",
+                 "An address that is not on the trusted list gets the right to withdraw tokens")
     elif expected_to is None and expected_amount is None:
-        risk("NOT_COMPARED", "info", "보내려던 주소·금액(expected_to, expected_amount)을 주지 않아 대조하지 않았습니다")
+        risk("NOT_COMPARED", "info",
+             "Not compared: the address and amount you meant to send (expected_to, expected_amount) were not given")
     if expected_to is not None and receiver != expected_to:
-        risk("RECEIVER_MISMATCH", "danger", "보내려던 주소와 다릅니다")
+        risk("RECEIVER_MISMATCH", "danger", "Differs from the address you meant to send to")
     if expected_amount is not None and units != expected_amount:
-        risk("AMOUNT_MISMATCH", "danger", "보내려던 금액과 다릅니다")
+        risk("AMOUNT_MISMATCH", "danger", "Differs from the amount you meant to send")
     levels = {r["level"] for r in risks}
     verdict = "danger" if "danger" in levels else "caution" if "caution" in levels else "ok"
     amount = _human(units, decimals)
     until = _when(valid_until)
-    summary = "{kind}: {amount} 토큰({token})을 {role} {receiver} 에게, {until} 까지".format(
+    summary = "{kind}: {amount} tokens ({token}) to {role} {receiver}, expires {until}".format(
         kind=kind, amount=amount or "?", token=token or "?", role=role, receiver=receiver or "?", until=until or "?")
     return {"kind": kind, "summary": summary, "payer": payer, "receiver": receiver, "receiver_role": role,
             "token": token, "amount": amount, "amount_units": None if units is None else str(units),
@@ -155,24 +160,24 @@ def _bad(detail):
 def run(input):
     now = int(time.time()) if input.get("now") is None else _int(input.get("now"))
     if now is None or not 0 < now < MILLIS:
-        return _bad("now 는 유닉스 초입니다(밀리초가 아님)")
+        return _bad("now must be in Unix seconds (not milliseconds)")
     decimals = _int(input.get("decimals"))
     decimals = 6 if decimals is None or not 0 <= decimals <= 36 else decimals
     spenders = input.get("known_spenders") or []
     if not isinstance(spenders, list):
-        return _bad("known_spenders 는 주소 배열입니다")
+        return _bad("known_spenders must be an array of addresses")
     known = {a for a in (_addr(x) for x in spenders) if a}
     expected_to, expected_amount = _addr(input.get("expected_to")), _int(input.get("expected_amount"))
     if input.get("expected_to") is not None and expected_to is None:
-        return _bad("expected_to 가 주소 형식이 아닙니다")
+        return _bad("expected_to is not an address")
     if input.get("expected_amount") is not None and (expected_amount is None or expected_amount < 0):
-        return _bad("expected_amount 는 토큰 최소 단위의 정수입니다(1 USDC = 1000000)")
+        return _bad("expected_amount must be an integer in the token's smallest unit (1 USDC = 1000000)")
     items = input.get("items")
     if items is not None and input.get("typed_data") is not None:
-        return _bad("typed_data 와 items 중 하나만 보내세요")
+        return _bad("Send either typed_data or items, not both")
     if items is not None:
         if not isinstance(items, list) or not 0 < len(items) <= MAX_ITEMS:
-            return _bad(f"items 는 1~{MAX_ITEMS}건의 배열입니다")
+            return _bad(f"items must be an array of 1 to {MAX_ITEMS} requests")
         results = [explain(td, now, decimals, known, expected_to, expected_amount) for td in items]
         worst = "danger" if any(r["verdict"] == "danger" for r in results) else \
             "caution" if any(r["verdict"] == "caution" for r in results) else "ok"

@@ -110,8 +110,8 @@ def deploy() -> dict:
     code = json.loads(ARTIFACT.read_text(encoding="utf-8"))["bytecode"]["object"]
     receipt = send(GATE_KEY, None, code + encode(["address", "address", "address"], [EAS_ADDRESS, OWNER, GATE]).hex(), gas=3_000_000)
     resolver = to_checksum_address(receipt["contractAddress"])
-    gas_used["컨트랙트 배포"] = int(receipt["gasUsed"], 16)
-    gas_used["스키마 등록"] = int(send(GATE_KEY, SCHEMA_REGISTRY_ADDRESS, register_calldata(resolver), gas=600_000)["gasUsed"], 16)
+    gas_used["deploy contract"] = int(receipt["gasUsed"], 16)
+    gas_used["register schema"] = int(send(GATE_KEY, SCHEMA_REGISTRY_ADDRESS, register_calldata(resolver), gas=600_000)["gasUsed"], 16)
     return {"network": "fork", "chain_id": CHAIN, "resolver": resolver, "schema_uid": schema_uid(REVIEW_SCHEMA, resolver),
             "resolver_version": RESOLVER_VERSION, "register_tx": "fork"}
 
@@ -149,7 +149,7 @@ async def main():
     check("the payment is found on-chain as the payer's transfer to the treasury", ok, pay_tx[:18] + "…")
     check("another payer's claim on that transaction is refused", not (await at.payment_settled(pay_tx, CHAIN, SELLER, TREASURY, WRAPPED))[0])
     review = dict(ref="inv_forkcheck01", payment_tx=pay_tx, payment_chain_id=CHAIN, seller=SELLER, payer=PAYER,
-                  amount_usd="1.10", score=4, reason="묶음 감사가 위험한 서명을 골라냈다")
+                  amount_usd="1.10", score=4, reason="The batch audit picked out the dangerous signature")
 
     # 2. the gate vouches; the buyer checks the ticket and signs
     ticket = await at.ticket(**review, now=time.time())
@@ -184,7 +184,7 @@ async def main():
     out = await at.attest(**signed, signature=signature, now=time.time(), on_sent=announced.append)
     check("review written, uid read back from the resolver", out["uid"] not in (ZERO_UID, VOIDED_UID) and announced == [out["tx_hash"]],
           f"uid {out['uid'][:18]}…")
-    gas_used["리뷰 기록"] = int(rpc("eth_getTransactionReceipt", [out["tx_hash"]])["gasUsed"], 16)
+    gas_used["write review"] = int(rpc("eth_getTransactionReceipt", [out["tx_hash"]])["gasUsed"], 16)
     (att,) = call(EAS_ADDRESS, "getAttestation(bytes32)", ["bytes32"], [bytes.fromhex(out["uid"][2:])],
                   ["(bytes32,bytes32,uint64,uint64,uint64,bytes32,address,address,bool,bytes)"])
     fields = decode_review(att[9])
@@ -220,7 +220,7 @@ async def main():
 
     # 7. the operator withdraws the review: voided on the resolver, still in EAS, the payment stays closed
     rv = await at.void(review["ref"])
-    gas_used["리뷰 무효 처리"] = int(rpc("eth_getTransactionReceipt", [rv["tx_hash"]])["gasUsed"], 16)
+    gas_used["void review"] = int(rpc("eth_getTransactionReceipt", [rv["tx_hash"]])["gasUsed"], 16)
     check("voided", await at.review_state(review["ref"]) == VOIDED_UID and bool(rv["tx_hash"]), rv["tx_hash"][:18] + "…")
     check("counts go back", call(resolver, "reviewCount(address)", ["address"], [SELLER], ["uint64"])[0] == 0)
     check("the buyer's own revoke through EAS is refused", refused(
@@ -249,7 +249,7 @@ if __name__ == "__main__":
     spec = REVIEW_NETWORKS[ap.parse_args().network]
     CHAIN = spec["chain_id"]
     if not ARTIFACT.exists():
-        sys.exit("contracts/out 이 없습니다. contracts/ 에서 forge build 를 먼저 실행하세요")
+        sys.exit("contracts/out is missing. Run forge build in contracts/ first")
     public_before = rpc("eth_getTransactionCount", [GATE, "latest"], spec["rpc"]), rpc("eth_getTransactionCount", [PAYER, "latest"], spec["rpc"])
     anvil = subprocess.Popen(["anvil", "--fork-url", spec["rpc"], "--port", str(PORT), "--silent"], stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
@@ -266,9 +266,9 @@ if __name__ == "__main__":
         check("the public chain was not touched", public_before == (
             rpc("eth_getTransactionCount", [GATE, "latest"], spec["rpc"]), rpc("eth_getTransactionCount", [PAYER, "latest"], spec["rpc"])),
             "the test keys sent nothing there during this run")
-        print(f"\n 가스 (공개 체인의 지금 가스 가격 {price / 1e9:g} gwei 기준)")
+        print(f"\n Gas (at the public chain's current gas price, {price / 1e9:g} gwei)")
         for name, used in gas_used.items():
-            print(f"   {name:<10} {used:>9,} gas  ≈ {used * price / 1e18:.4f} HSK")
+            print(f"   {name:<16} {used:>9,} gas  ≈ {used * price / 1e18:.4f} HSK")
         print("all checks passed")
     finally:
         anvil.terminate()

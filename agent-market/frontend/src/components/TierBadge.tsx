@@ -1,14 +1,15 @@
 // Seller credit tier (reviews of paid calls → per-call price ceiling and payout hold).
+import { formatDuration } from "../lib/format";
 import type { CreditTier } from "../types";
 import { Badge, cx } from "./ui";
 
 const TIERS: Record<CreditTier, { label: string; help: string }> = {
-  PLATFORM: { label: "플랫폼 운영", help: "마켓이 직접 운영하는 판매자 — 등급 규칙이 적용되지 않습니다" },
-  NEW: { label: "신규", help: "리뷰가 아직 충분히 쌓이지 않은 판매자" },
-  BRONZE: { label: "브론즈", help: "여러 구매자에게서 좋은 리뷰를 받기 시작한 판매자" },
-  SILVER: { label: "실버", help: "꾸준히 좋은 리뷰를 받은 판매자" },
-  GOLD: { label: "골드", help: "오랫동안 많은 구매자에게 좋은 리뷰를 받은 판매자" },
-  RESTRICTED: { label: "제한", help: "여러 구매자에게서 나쁜 리뷰가 쌓여 가격 상한이 낮아진 판매자" },
+  PLATFORM: { label: "Platform-run", help: "run by the market itself, so tier rules do not apply" },
+  NEW: { label: "New", help: "not enough reviews yet" },
+  BRONZE: { label: "Bronze", help: "starting to get good reviews from several buyers" },
+  SILVER: { label: "Silver", help: "steadily good reviews" },
+  GOLD: { label: "Gold", help: "good reviews from many buyers over a long time" },
+  RESTRICTED: { label: "Restricted", help: "bad reviews from several buyers lowered the price ceiling" },
 };
 
 export function tierLabel(tier: string | null | undefined): string {
@@ -16,13 +17,13 @@ export function tierLabel(tier: string | null | undefined): string {
   return TIERS[tier.toUpperCase() as CreditTier]?.label ?? tier;
 }
 
-/** Payout hold of a tier: 0 h → paid at the next settlement. */
+/** Payout hold of a tier as a value on its own: 0 h → paid at the next settlement. */
 export function holdText(hours: number | null | undefined): string {
   if (hours === null || hours === undefined) return "—";
-  return hours > 0 ? `${hours}시간` : "없음";
+  return hours > 0 ? formatDuration(hours * 3600) : "None";
 }
 
-/** `seeded`: the tier rests on seeded demo history — marked with a small muted "시연" tag. */
+/** `seeded`: the tier rests on seeded demo history — marked with a small muted "demo" tag. */
 export function TierBadge({
   tier,
   seeded,
@@ -39,10 +40,10 @@ export function TierBadge({
     <Badge
       dot
       className={cx("tier-badge", `tier-${key.toLowerCase()}`, className)}
-      title={`판매자 신용 등급: ${info?.label ?? tier}${info ? ` — ${info.help}` : ""}${seeded ? " (시연용 이력으로 만든 등급)" : ""}`}
+      title={`Seller credit tier: ${info?.label ?? tier}${info ? ` — ${info.help}` : ""}${seeded ? " (built from seeded demo history)" : ""}`}
     >
       {info?.label ?? tier}
-      {seeded && <span className="badge-sub">시연</span>}
+      {seeded && <span className="badge-sub">demo</span>}
     </Badge>
   );
 }

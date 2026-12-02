@@ -181,6 +181,8 @@ def test_an_honest_agent_still_runs():
     code = (EXAMPLES / "format_convert.py").read_text(encoding="utf-8")  # uses io.StringIO and csv
     out = run(code, op="csv_to_json", text="a,b\n1,2")
     assert out["ok"] and out["result"]["rows"] == [{"a": "1", "b": "2"}], out
+    # Hangul on purpose (language data): the example counts Hangul syllables as words, and the text has to cross
+    # the sandbox pipe intact
     out = run((EXAMPLES / "word_stats.py").read_text(encoding="utf-8"), text="가 나 다")
     assert out["ok"] and out["result"]["words"] == 3
 

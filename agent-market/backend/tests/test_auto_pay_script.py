@@ -75,14 +75,14 @@ def test_it_pays_with_nobody_at_the_keyboard(rig):
 def test_above_the_owners_limit_nothing_is_signed(rig, capsys):
     assert rig.run(amount="0.06") == 1
     assert rig.fake.signatures == [] and rig.records() == []
-    assert "한 번에 낼 수 있는 0.05 달러를 넘습니다" in capsys.readouterr().out  # refused for this reason, not another
+    assert "per-payment limit of $0.05" in capsys.readouterr().out  # refused for this reason, not another
 
 
 def test_the_chains_answer_can_stop_it_before_the_signature(rig, capsys):
     rig.node.frozen = {PAYEE.lower()}  # the token's issuer froze the receiving address
     capsys.readouterr()
     assert rig.run() == 1 and rig.fake.signatures == []
-    assert "동결한 주소" in capsys.readouterr().out
+    assert "frozen by the token issuer" in capsys.readouterr().out
     rig.node.frozen, rig.node.domain = set(), {**DOMAIN, "name": "USD Coin"}  # not the token contract we sign for
     assert rig.run() == 1 and rig.fake.signatures == []
     rig.node.domain, rig.node.down = DOMAIN, True  # nobody to ask: not a pass
@@ -125,7 +125,7 @@ def test_a_payment_whose_result_is_not_known_still_waits_for_an_answer_the_chain
         rig.node.spend(rig.payer, record["nonce"], final=False)  # spent in a block that may still be taken back
         with pytest.raises(SystemExit) as stop:
             rig.run()
-        assert "아직" in str(stop.value) and len(rig.fake.signatures) == 1  # its signature still counts as out
+        assert "still valid" in str(stop.value) and len(rig.fake.signatures) == 1  # its signature still counts as out
         assert not json.loads(path.read_text(encoding="utf-8")).get("authorization_used")
 
 
@@ -156,7 +156,7 @@ def test_a_spent_seen_before_finality_stops_counting_when_the_payment_is_no_long
     path.write_text(json.dumps({**first, "outcome": "failed"}), encoding="utf-8")
     with pytest.raises(SystemExit) as stop:
         rig.run()
-    assert "아직" in str(stop.value) and len(rig.fake.signatures) == 2
+    assert "still valid" in str(stop.value) and len(rig.fake.signatures) == 2
     assert "authorization_used" not in json.loads(path.read_text(encoding="utf-8"))  # the provisional mark is gone
 
 
@@ -229,4 +229,4 @@ def test_a_spent_signature_without_a_known_result_stops_the_next_purchase(rig):
     rig.node.spend(rig.payer, record["nonce"])  # ...and the chain shows the money moved
     with pytest.raises(SystemExit) as stop:
         rig.run()  # buying again would pay twice: look at the first order instead
-    assert "새로 결제하지 않습니다" in str(stop.value) and len(rig.fake.signatures) == 1
+    assert "no new payment is made" in str(stop.value) and len(rig.fake.signatures) == 1

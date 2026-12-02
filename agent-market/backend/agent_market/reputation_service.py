@@ -274,29 +274,30 @@ class Reputation:
         one): a voucher lets the buyer put the review on-chain without the market, so none is given earlier."""
         at = self.attester
         if at is None:
-            return 409, {"error": "onchain_off", "message": "리뷰 체인 기록이 꺼져 있습니다"}
+            return 409, {"error": "onchain_off", "message": "On-chain review records are off"}
         async with self._attesting:  # never while a row is being sent
             r = self.db.one("SELECT * FROM reviews WHERE id = ?", (review_id,))
             if not r or r["user_id"] != user["id"]:
-                return 404, {"error": "not_found", "message": "내 리뷰가 아닙니다"}
+                return 404, {"error": "not_found", "message": "This is not your review"}
             if r["status"] != "recorded":
-                return 409, {"error": "review_not_recorded", "message": "기록된 리뷰만 체인에 올릴 수 있습니다"}
+                return 409, {"error": "review_not_recorded", "message": "Only a recorded review can be put on-chain"}
             a = self.db.one("SELECT * FROM review_attestations WHERE review_id = ?", (review_id,))
             if not a:
-                return 409, {"error": "no_payment_tx", "message": "이 결제에는 체인에서 찾을 결제 거래가 없습니다"}
+                return 409, {"error": "no_payment_tx", "message": "This payment has no payment transaction to look up on-chain"}
             if a["status"] not in ("unsigned", "failed", "skipped"):  # waiting: signed, about to be carried
-                return 409, {"error": "already_out", "message": "이미 체인에 보냈거나 기록된 리뷰입니다", "status": a["status"]}
+                return 409, {"error": "already_out", "status": a["status"],
+                             "message": "This review has already been sent to the chain or recorded on it"}
             if (self.db.one("SELECT 1 AS x FROM users WHERE lower(wallet_address) = ?", (r["payer"].lower(),))
                     or (self.custody is not None and self.custody(r["payer"]))):
                 # the market keeps this wallet's key, so it could sign as the buyer too: one party, not two
-                return 409, {"error": "custody_wallet", "message": "마켓이 키를 보관하는 지갑으로 낸 결제의 리뷰는 체인에 "
-                             "올리지 않습니다. 그 지갑의 서명은 마켓 혼자서도 만들 수 있기 때문입니다"}
+                return 409, {"error": "custody_wallet", "message": "Reviews of payments made from a wallet whose key the market "
+                             "holds are not put on-chain. The market could make that wallet's signature on its own"}
             busy = self._wallet_busy(r["payer"], review_id)
             if busy:
                 return 409, busy
             provider = self._provider(r["provider_id"])
             if not provider:
-                return 409, {"error": "no_seller", "message": "판매자 기록이 없습니다"}
+                return 409, {"error": "no_seller", "message": "There is no record of the seller"}
             try:
                 state = await at.review_state(r["invocation_id"])
                 if state != ZERO_UID:
@@ -304,7 +305,7 @@ class Reputation:
                     # itself), or the payment was closed: write down what the chain says, vouch for nothing new
                     self._set(review_id, error=None, looks=0,
                               **({"status": "revoked"} if state == VOIDED_UID else {"status": "recorded", "uid": state}))
-                    return 409, {"error": "already_out", "message": "이미 체인에 있는 리뷰입니다", "status": "recorded"
+                    return 409, {"error": "already_out", "message": "This review is already on-chain", "status": "recorded"
                                  if state != VOIDED_UID else "revoked"}
                 ok, why, _later = await at.payment_settled(a["payment_tx"], int(a["payment_chain_id"]), r["payer"],
                                                            a["pay_to"], a["token"])
@@ -332,21 +333,22 @@ class Reputation:
             "WHERE lower(r.payer) = ? AND a.review_id != ? AND r.status = 'recorded' AND a.status IN ('waiting', 'pending')",
             (payer.lower(), review_id))
         return {"error": "wallet_busy", "review_id": other["review_id"],
-                "message": "이 지갑의 다른 리뷰가 체인에 올라가는 중입니다. 올라간 뒤 다시 요청하세요"} if other else None
+                "message": "Another review from this wallet is on its way to the chain. Ask again once it is "
+                           "recorded"} if other else None
 
     async def sign(self, user: dict[str, Any], review_id: str, signature: Any) -> tuple[int, dict[str, Any]]:
         """Take the buyer's signature over the ticket. It is checked here against the paying wallet, so a wrong
         one never costs a transaction; the sweep then carries the review to the chain."""
         at = self.attester
         if at is None:
-            return 409, {"error": "onchain_off", "message": "리뷰 체인 기록이 꺼져 있습니다"}
+            return 409, {"error": "onchain_off", "message": "On-chain review records are off"}
         async with self._attesting:
             r = self.db.one("SELECT * FROM reviews WHERE id = ?", (review_id,))
             if not r or r["user_id"] != user["id"]:
-                return 404, {"error": "not_found", "message": "내 리뷰가 아닙니다"}
+                return 404, {"error": "not_found", "message": "This is not your review"}
             a = self.db.one("SELECT * FROM review_attestations WHERE review_id = ?", (review_id,))
             if r["status"] != "recorded" or not a or not a["data"] or a["status"] != "unsigned":
-                return 409, {"error": "no_ticket", "message": "서명할 리뷰가 없습니다. 먼저 ticket 을 받으세요"}
+                return 409, {"error": "no_ticket", "message": "There is no review to sign. Get a ticket first"}
             busy = self._wallet_busy(r["payer"], review_id)
             if busy:  # two tickets were out for this wallet at once: the other one was signed first
                 return 409, busy
@@ -450,10 +452,10 @@ class Reputation:
         if done:
             self._set(rid, error=None, looks=0, **({"status": "revoked"} if revoking else {"status": "recorded", "uid": state}))
         elif mined is False:  # it was reverted
-            self._fail(a, f"거래가 실패했습니다: {tx}")
+            self._fail(a, f"The transaction failed: {tx}")
         elif int(a["looks"] or 0) + 1 >= PENDING_LOOKS:
             self._set(rid, status="revoke_stuck" if revoking else "stuck", looks=0,
-                      error=f"보낸 거래가 처리되지 않았습니다: {tx}. 확인한 뒤 다시 시도하세요")
+                      error=f"The transaction that was sent has not gone through: {tx}. Check it, then try again")
         else:
             self._set(rid, looks=int(a["looks"] or 0) + 1)
 
@@ -470,10 +472,10 @@ class Reputation:
             elif state == ZERO_UID and not a["data"] and (a["uid"] or a["tx_hash"]):
                 # written before reviews were signed by the buyer, under the earlier contract: this one cannot void it
                 self._set(rid, status="revoke_stuck", looks=0,
-                          error="이전 방식의 컨트랙트에 기록된 리뷰입니다. 지금 컨트랙트에서는 무효 처리할 수 없습니다")
+                          error="This review was recorded under the earlier contract. The current contract cannot void it")
             elif state == ZERO_UID and not a["data"]:
                 # no voucher was ever given for this review, so nothing of it can reach the chain
-                self._set(rid, status="skipped", error="버린 리뷰입니다. 체인에 기록되지 않았습니다", looks=0)
+                self._set(rid, status="skipped", error="This review was dropped. It was not recorded on-chain", looks=0)
             else:
                 # the chain has the review, or it may still get it: a voucher is out, and with it perhaps the
                 # buyer's signature or a transaction of ours whose fate is not known. Void it, or close the
@@ -484,7 +486,7 @@ class Reputation:
             return
         provider = self._provider(a["provider_id"])
         if not provider:
-            self._set(rid, status="skipped", error="판매자 기록이 없습니다")
+            self._set(rid, status="skipped", error="There is no record of the seller")
             return
         ok, why, later = await at.payment_settled(a["payment_tx"], int(a["payment_chain_id"]), a["payer"],
                                                   a["pay_to"], a["token"])
@@ -592,12 +594,12 @@ class Reputation:
         ``Market.release_disputed``, which holds the lock refunds and settlements run under."""
         entry = self.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (invocation_id,))
         if not entry or not self.bad_review(invocation_id):
-            return 404, {"error": "no_dispute", "message": "나쁜 리뷰로 보류된 결제가 아닙니다"}
+            return 404, {"error": "no_dispute", "message": "This payment is not held back by a bad review"}
         d = self.dispute(invocation_id)
         if d and d["decision"] == "release":
             return 200, d
         if entry["status"] not in ("unsettled", "rail") or (d and d["status"] != "blocked"):
             # a refund was sent, or may have been: the money cannot go to the seller as well
-            return 409, {"error": "refund_in_progress", "message": "환불이 진행됐거나 결과를 확인해야 하는 결제입니다",
-                         "dispute": d}
+            return 409, {"error": "refund_in_progress", "dispute": d,
+                         "message": "A refund of this payment was sent, or its outcome still has to be checked"}
         return 200, self.note_dispute(invocation_id, "release", "done", by=by, error=None)

@@ -170,7 +170,7 @@ def attester(node: FakeNode, **kw) -> ReviewAttester:
 
 def review(ref: str = "inv_1", **kw) -> dict:
     return {"ref": ref, "payment_tx": PAY_TX, "payment_chain_id": 133, "seller": SELLER, "payer": PAYER,
-            "amount_usd": "0.05", "score": 5, "reason": "좋았다", **kw}
+            "amount_usd": "0.05", "score": 5, "reason": "It was good", **kw}
 
 
 def run(coro):
@@ -277,10 +277,10 @@ def test_data_that_belongs_to_another_payment_or_payer_is_refused(node):
     at = attester(node)
     t = ticket(at)  # inv_1, paid by PAYER
     node.calls.clear()
-    with pytest.raises(AttestError, match="이 결제의 것이 아닙니다"):
+    with pytest.raises(AttestError, match="does not belong to this payment"):
         run(at.attest(**carry(t, ref="inv_2")))
     other_payer = Account.from_key(OTHER_KEY).address
-    with pytest.raises(AttestError, match="이 결제의 것이 아닙니다"):
+    with pytest.raises(AttestError, match="does not belong to this payment"):
         run(at.attest(**{**carry(t, key=OTHER_KEY), "payer": other_payer}))  # a real signature, but of someone else's review
     with pytest.raises(AttestError):
         run(at.attest(**{**carry(t), "data": "0x1234"}))
@@ -315,7 +315,7 @@ def test_a_voided_payment_cannot_be_reviewed_again(node):
     at = attester(node)
     t = ticket(at)
     assert run(at.void("inv_1", close=True))["tx_hash"] == node.sent[0]  # closed before any review was written
-    with pytest.raises(AttestError, match="다시 쓸 수 없습니다"):
+    with pytest.raises(AttestError, match="cannot be written again"):
         run(at.attest(**carry(t)))
     assert len(node.sent) == 1 and run(at.review_state("inv_1")) == VOIDED_UID
 
@@ -333,7 +333,7 @@ def test_a_failed_transaction_is_not_a_recorded_review(node):
     node.status = "0x0"
     at = attester(node)
     t = ticket(at)
-    with pytest.raises(AttestError, match="실패"):
+    with pytest.raises(AttestError, match="The transaction failed"):
         run(at.attest(**carry(t)))
     assert run(at.review_uid("inv_1")) is None and run(at.receipt_ok(node.sent[0])) is False
 
@@ -361,7 +361,7 @@ def test_the_review_is_sent_to_eas_and_the_void_to_the_resolver(node):
 
 def test_void_takes_the_review_out_of_the_count_and_closes_the_payment_for_good(node):
     at = attester(node)
-    with pytest.raises(AttestError, match="리뷰가 없습니다"):
+    with pytest.raises(AttestError, match="no review on-chain"):
         run(at.void("inv_1"))  # never reviewed, and not asked to close
     assert node.sent == []
     t = ticket(at)
@@ -371,7 +371,7 @@ def test_void_takes_the_review_out_of_the_count_and_closes_the_payment_for_good(
     assert run(at.review_uid("inv_1")) is None
     assert run(at.void("inv_1")) == {"tx_hash": ""} and len(node.sent) == 2  # already voided: nothing sent
     assert run(at.void("inv_1", close=True)) == {"tx_hash": ""} and len(node.sent) == 2
-    with pytest.raises(AttestError, match="다시 쓸 수 없습니다"):
+    with pytest.raises(AttestError, match="cannot be written again"):
         run(at.attest(**carry(t)))
     assert len(node.sent) == 2
 
@@ -395,7 +395,7 @@ def test_a_ticket_is_refused_when_the_key_is_not_a_registered_gate(node):
     node.gates.clear()
     reads: list[int] = []
     at = attester(node, key=lambda: reads.append(1) or KEY)
-    with pytest.raises(AttestError, match="보증 키"):
+    with pytest.raises(AttestError, match="not registered as a gate"):
         run(at.ticket(**review(), now=NOW))
     assert node.sent == []
 
@@ -403,7 +403,7 @@ def test_a_ticket_is_refused_when_the_key_is_not_a_registered_gate(node):
 def test_a_ticket_is_refused_when_eas_signs_under_another_domain(node):
     node.domain = b"\x01" * 32
     at = attester(node)
-    with pytest.raises(AttestError, match="도메인"):
+    with pytest.raises(AttestError, match="signing domain"):
         run(at.ticket(**review(), now=NOW))
     assert not any(m in ("getNonce", "isGate") for _, m in node.calls) and node.sent == []
     node.domain = eas_domain(133)  # once the chain agrees, the same attester gives a ticket
@@ -414,13 +414,14 @@ def test_payment_must_be_a_successful_transfer_of_the_token_from_the_payer_on_it
     at = attester(node, payment_rpcs={11155111: OTHER})
     settled = lambda *a: run(at.payment_settled(*a))  # noqa: E731
     usdc = "0x" + "e5" * 20
-    assert settled(PAY_TX, 1, PAYER) == (False, "체인 1 의 RPC 가 없어 결제 거래를 확인하지 못했습니다", False)
+    no_rpc = "No RPC for chain 1, so the payment transaction could not be checked"
+    assert settled(PAY_TX, 1, PAYER) == (False, no_rpc, False)
     ok, why, later = settled(PAY_TX, 133, PAYER)
-    assert not ok and "없습니다" in why and later  # not there (yet): a simulated hash, or a node that is behind
+    assert not ok and "not on chain 133" in why and later  # not there (yet): a simulated hash, or a node that is behind
     log = {"address": usdc, "topics": [TRANSFER_TOPIC, topic(PAYER), topic(TREASURY)],
            "data": "0x" + encode(["uint256"], [50_000]).hex()}
     node.receipts[PAY_TX] = {"status": "0x0", "logs": [log]}
-    assert settled(PAY_TX, 133, PAYER)[1:] == ("결제 거래가 실패한 거래입니다", False)
+    assert settled(PAY_TX, 133, PAYER)[1:] == ("The payment transaction failed", False)
     node.receipts[PAY_TX] = {"status": "0x1", "logs": [{**log, "topics": [TRANSFER_TOPIC, topic(SELLER), topic(TREASURY)]}]}
     assert not settled(PAY_TX, 133, PAYER)[0]  # someone else's payment
     node.receipts[PAY_TX] = {"status": "0x1", "logs": [log]}

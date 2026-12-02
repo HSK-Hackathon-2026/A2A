@@ -233,7 +233,7 @@ class Market:
         payout = body.get("payout_address") or user.get("wallet_address")
         if payout and self.db.one("SELECT 1 FROM providers WHERE lower(payout_address) = lower(?) AND id != ?", (payout, pid)):
             # reviews are recorded on-chain under the seller's payout address: two providers must not share one
-            raise HTTPException(400, "다른 공급자가 이미 쓰는 정산 주소입니다")
+            raise HTTPException(400, "Another provider already uses this payout address")
         await self.ensure_provider(pid, prov_name if not self.db.one("SELECT 1 FROM providers WHERE name = ? AND id != ?",
                                                                       (prov_name, pid)) else f"{prov_name} ({user['username']})",
                                    owner_user_id=user["id"], payout_address=body.get("payout_address") or user.get("wallet_address"),
@@ -291,7 +291,7 @@ class Market:
             cap = self.reputation.price_check(a["provider_id"], q["base"])
             if cap is not None and not cap.ok:
                 return 403, {"error": "over_credit_cap", "code": cap.code,
-                             "message": f"판매자 신용 등급의 가격 상한을 넘는 가격입니다 ({cap.detail})",
+                             "message": f"The price is over the ceiling for the seller's credit tier ({cap.detail})",
                              "credit": self.reputation.credit_view(a["provider_id"])}, {}
         inv_id = new_id("inv")
         fee_pct = fmt_amount(to_decimal(a["fee_rate"]) * 100, 0, 2)
@@ -528,7 +528,7 @@ class Market:
             except PaymentBlocked as e:
                 rec.update({"status": "blocked", "error": e.decision.get("summary"), "decision_id": e.decision.get("decision_id")})
             except ApprovalPending as e:  # it goes out when a person approves it in the guard
-                rec.update({"status": "approval", "error": "가드에서 사람 승인을 기다립니다",
+                rec.update({"status": "approval", "error": "Waiting for human approval in the Spend Guard",
                             "decision_id": e.decision.get("decision_id")})
                 in_flight = True
             except GuardError as e:  # the guard said it failed, or said nothing: only the first is "not sent"
@@ -590,12 +590,14 @@ class Market:
             st = self.db.one("SELECT * FROM settlements WHERE id = ?", (settlement_id,))
             if not st or st["status"] not in ("approval", "unknown", "unconfirmed") or (st["status"] == "approval" and not sent):
                 # a transfer waiting for a person's approval can still go out: "not sent" cannot be asserted yet
-                return 409, {"error": "nothing_to_resolve", "message": "운영자가 직접 정리할 정산이 아닙니다"}
+                return 409, {"error": "nothing_to_resolve",
+                             "message": "This is not a settlement for the operator to resolve by hand"}
             if not sent and (st.get("tx_hash") or st["status"] == "unconfirmed"):
                 # a transaction for this payout exists: calling it "not sent" would make its entries owed again
                 # and pay the seller twice. It can only be followed, or confirmed as sent
                 return 409, {"error": "settlement_has_transaction", "settlement": st,
-                             "message": "이 정산은 거래가 이미 나갔습니다. 블록 포함을 기다리거나 sent 로 정리하세요"}
+                             "message": "A transaction for this settlement is already out. Wait for it to be included "
+                                        "in a block, or resolve it as sent"}
             if not sent and st.get("decision_id"):
                 # the guard has a record of this transfer: "not sent" is the guard's to say, not the operator's
                 assert self.rt.guard
@@ -608,7 +610,8 @@ class Market:
                     self._close_settlement(settlement_id, seen, d.get("tx_hash"))  # paid: settled. Unknown: unchanged
                     return 409, {"error": "settlement_not_refused",
                                  "settlement": self.db.one("SELECT * FROM settlements WHERE id = ?", (settlement_id,)),
-                                 "message": "가드 기록에 이 송금이 거절·실패로 나와 있지 않습니다. 나갔을 수 있어 not-sent 로 정리할 수 없습니다"}
+                                 "message": "The Spend Guard's record does not show this transfer as refused or "
+                                            "failed. It may have gone out, so it cannot be resolved as not-sent"}
             self._close_settlement(settlement_id, sent, st.get("tx_hash"))
             return 200, self.db.one("SELECT * FROM settlements WHERE id = ?", (settlement_id,))  # type: ignore[return-value]
 
@@ -618,7 +621,8 @@ class Market:
         async with self._settle_lock:
             entry = self.db.one("SELECT * FROM ledger WHERE invocation_id = ?", (invocation_id,))
             if not entry or entry["status"] != "rail":
-                return 409, {"error": "not_a_rail_earning", "message": "HSP 경로로 받은, 아직 옮기지 않은 판매 대금이 아닙니다"}
+                return 409, {"error": "not_a_rail_earning", "message": "This is not a sale received through the HSP rail "
+                             "whose money has not been moved yet"}
             self.db.update("ledger", "invocation_id", invocation_id, {"status": "unsettled"})
             return 200, {"invocation_id": invocation_id, "status": "unsettled"}
 
@@ -633,7 +637,7 @@ class Market:
                 inv["agent_id"]))
         if inv["status"] != "refunded":
             self.db.update("invocations", "id", inv["id"], {"status": "refunded", "refund": dumps(refund),
-                                                            "error": "나쁜 리뷰로 운영자가 환불"})
+                                                            "error": "Refunded by the operator after a bad review"})
         return refund
 
     async def release_disputed(self, invocation_id: str, by: str) -> tuple[int, dict[str, Any]]:
@@ -658,16 +662,17 @@ class Market:
             if (not inv or not entry or entry["status"] not in ("unsettled", "rail")
                     or not (open_refund or (sent and off_market))):
                 return 409, {"error": "nothing_to_resolve", "dispute": d,
-                             "message": "운영자가 직접 확인해 정리할 환불이 없습니다"}
+                             "message": "There is no refund for the operator to check and resolve by hand"}
             if not sent and (d.get("tx_hash") or d["status"] == "unconfirmed"):
                 # a transaction for this refund exists: it cannot be declared "not sent", only followed or confirmed
                 return 409, {"error": "refund_has_transaction", "dispute": d,
-                             "message": "이 환불은 거래가 이미 나갔습니다. 블록 포함을 기다리거나 sent 로 정리하세요"}
+                             "message": "A transaction for this refund is already out. Wait for it to be included in "
+                                        "a block, or resolve it as sent"}
             if not sent:
                 return 200, {"dispute": rep.note_dispute(invocation_id, "refund", "blocked", by=by,
-                                                         error="운영자 확인: 송금이 나가지 않았습니다")}
+                                                         error="Confirmed by the operator: the transfer did not go out")}
             d = rep.note_dispute(invocation_id, "refund", "done", by=by, amount=(d or {}).get("amount") or entry["gross"],
-                                 error="운영자 확인: 구매자가 환불받았습니다")
+                                 error="Confirmed by the operator: the buyer was refunded")
             return 200, {"dispute": d, "refund": self._finish_refund(inv, entry, d)}
 
     async def refund_disputed(self, invocation_id: str, by: str) -> tuple[int, dict[str, Any]]:
@@ -684,20 +689,23 @@ class Market:
             # a refund that is out is followed to its end even if the review was dropped meanwhile
             open_refund = bool(d and d["decision"] == "refund" and d["status"] != "blocked")
             if not inv or not entry or not (open_refund or rep.bad_review(invocation_id)):
-                return 404, {"error": "no_dispute", "message": "나쁜 리뷰로 보류된 결제가 아닙니다"}
+                return 404, {"error": "no_dispute", "message": "This payment is not held back by a bad review"}
             if d and d["decision"] == "release":
-                return 409, {"error": "released", "message": "이미 판매자에게 지급하기로 한 결제입니다", "dispute": d}
+                return 409, {"error": "released", "message": "This payment has already been released to the seller", "dispute": d}
             if entry["status"] == "refunded" or (d and d["decision"] == "refund" and d["status"] == "done"):
                 return 200, {"dispute": d, "refund": self._finish_refund(inv, entry, d or {})}
             if entry["status"] == "rail":
                 return 409, {"error": "not_refundable", "dispute": d,
-                             "message": "HSP 경로로 받은 결제는 마켓 금고에 없습니다. 운영자가 직접 환불한 뒤 sent 로 정리하세요"}
+                             "message": "A payment received through the HSP rail is not in the market's treasury. "
+                                        "Refund it by hand, then resolve it as sent"}
             if entry["status"] != "unsettled":
-                return 409, {"error": "already_settled", "message": "판매자에게 지급됐거나 지급이 진행 중인 결제입니다"}
+                return 409, {"error": "already_settled",
+                             "message": "This payment has been paid out to the seller, or its payout is in progress"}
             if open_refund:  # sending | approval | unknown | unconfirmed: a transfer may exist
                 if not d.get("decision_id"):
                     return 409, {"error": "refund_unknown", "dispute": d,
-                                 "message": "이전 환불 요청의 결과를 알 수 없습니다. 가드 기록을 확인한 뒤 sent 또는 not-sent 로 정리하세요"}
+                                 "message": "The outcome of the earlier refund request is not known. Check the Spend "
+                                            "Guard's record, then resolve it as sent or not-sent"}
                 try:
                     out = await self.rt.guard.get_decision(d["decision_id"])
                 except GuardError as e:
@@ -705,18 +713,18 @@ class Market:
             else:
                 order = await self.rt.paywalls[MERCHANT_KEY].refresh(inv["payment_id"])
                 if not order or order.get("status") != "paid":
-                    return 409, {"error": "not_refundable", "message": "환불할 수 있는 결제 상태가 아닙니다"}
+                    return 409, {"error": "not_refundable", "message": "The payment is not in a state that can be refunded"}
                 rep.note_dispute(invocation_id, "refund", "sending", by=by, amount=order["amount"], error=None,
                                  decision_id=None, tx_hash=None)
                 try:
-                    out = await self.rt.refund(MERCHANT_KEY, order, memo=f"나쁜 리뷰 환불 {invocation_id}")
+                    out = await self.rt.refund(MERCHANT_KEY, order, memo=f"Refund, bad review {invocation_id}")
                 except PaymentBlocked as e:  # policy said no: nothing was sent, the operator may try again
                     d = rep.note_dispute(invocation_id, "refund", "blocked", error=e.decision.get("summary") or str(e),
                                          decision_id=e.decision.get("decision_id"))
                     return 403, {"error": "refund_blocked", "message": d["error"], "dispute": d}
                 except ApprovalPending as e:  # it goes out when a person approves it in the guard
                     d = rep.note_dispute(invocation_id, "refund", "approval", decision_id=e.decision.get("decision_id"),
-                                         error="가드에서 사람 승인을 기다립니다")
+                                         error="Waiting for human approval in the Spend Guard")
                     return 202, {"dispute": d}
                 except ValueError as e:  # refused before anything was asked for (the order names no payer)
                     d = rep.note_dispute(invocation_id, "refund", "blocked", error=str(e))
@@ -739,14 +747,14 @@ class Market:
                 return 200, {"dispute": d, "refund": self._finish_refund(inv, entry, d)}
             if status == "executed" and seen is False:  # its transaction failed on-chain: nothing reached the buyer
                 d = rep.note_dispute(invocation_id, "refund", "blocked", tx_hash=None, decision_id=did,
-                                     error=f"환불 거래가 실패했습니다: {out.get('tx_hash')}")
+                                     error=f"The refund transaction failed: {out.get('tx_hash')}")
                 return 403, {"error": "refund_blocked", "message": d["error"], "dispute": d}
             if status == "executed":  # broadcast, not yet seen in a block: not done until the chain shows it
                 d = rep.note_dispute(invocation_id, "refund", "unconfirmed", tx_hash=out.get("tx_hash"), decision_id=did,
-                                     error="송금을 보냈지만 아직 블록에서 확인되지 않았습니다")
+                                     error="The transfer was sent but is not confirmed in a block yet")
                 return 202, {"dispute": d}
             d = rep.note_dispute(invocation_id, "refund", "approval" if out.get("approval_id") else "unknown",
-                                 decision_id=did, error=f"아직 실행되지 않았습니다 ({status})")
+                                 decision_id=did, error=f"Not executed yet ({status})")
             return 202, {"dispute": d}
 
     def stats(self) -> dict[str, Any]:

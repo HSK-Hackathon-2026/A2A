@@ -705,7 +705,7 @@ class Guard:
         except (httpx.HTTPError, ValueError) as e:
             # no answer is not a refusal: the gateway may be sending the transfer right now. The budget stays
             # reserved and the decision says "unknown", so nobody takes this for "nothing went out" and sends again
-            self.db.update("decisions", "id", did, {"execution_status": "unknown", "error": f"게이트웨이 응답 없음: {e}",
+            self.db.update("decisions", "id", did, {"execution_status": "unknown", "error": f"No answer from the gateway: {e}",
                                                     "signature": sig, "updated_at": iso_now()})
             return 502, self.decision_view(did)
         if body.get("code") != 0:

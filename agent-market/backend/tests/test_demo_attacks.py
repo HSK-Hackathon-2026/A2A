@@ -10,7 +10,7 @@ def test_every_attack_scene_is_answered_and_blocked_payments_are_never_signed():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     rows = asyncio.run(mod.run())
-    assert rows[0]["scene"] == "정상 결제" and rows[0]["outcome"] == "settled"
+    assert rows[0]["scene"] == "Normal payment" and rows[0]["outcome"] == "settled"
     assert len(rows) == 19 and all(r["ok"] for r in rows), [r for r in rows if not r["ok"]]
     blocked = [r for r in rows if r["outcome"] == "blocked"]
     assert len(blocked) == len(mod.PAYMENT_ATTACKS) and all(r["signatures"] == 0 and r["submitted"] == 0 for r in blocked)

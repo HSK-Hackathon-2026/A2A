@@ -45,16 +45,16 @@ def validate_endpoint(url: str, own_origin: str | None = None) -> str:
     if own_origin and _origin(url) == _origin(own_origin):
         ours = urlparse(own_origin).path.rstrip("/") + OWN_PATHS  # the market may be served under a path prefix
         if not u.path.startswith(ours) or ".." in u.path or "%" in u.path or "\\" in u.path:
-            raise HttpAgentError("마켓 자신의 주소는 예제 엔드포인트만 쓸 수 있습니다")
+            raise HttpAgentError("On the market's own address only the example endpoints can be used")
         return url
     try:
         found = socket.getaddrinfo(u.hostname, _origin(url)[2], type=socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError) as e:
-        raise HttpAgentError("엔드포인트 호스트를 찾을 수 없습니다") from e
+        raise HttpAgentError("The endpoint host could not be found") from e
     for info in found:
         ip = ipaddress.ip_address(info[4][0].split("%")[0])
         if not ip.is_global:
-            raise HttpAgentError("내부·사설 주소는 엔드포인트로 쓸 수 없습니다")
+            raise HttpAgentError("Internal and private addresses cannot be used as an endpoint")
     return url
 
 

@@ -71,7 +71,7 @@ def _message_for(response: httpx.Response, rpc_id: int) -> dict[str, Any]:
         if isinstance(msg, dict) and msg.get("id") == rpc_id:
             found = msg
     if found is None:
-        raise HspMcpError("HSP MCP 응답에 결과가 없습니다", detail=response.text[:300])
+        raise HspMcpError("The HSP MCP response has no result", detail=response.text[:300])
     return found
 
 
@@ -121,14 +121,14 @@ class HspMcpClient:
         try:
             r = await self._client().post(self.url, json=body, headers=headers)
         except httpx.HTTPError as e:
-            raise HspMcpError(f"HSP MCP에 연결하지 못했습니다: {e!r}", kind="transport") from e
+            raise HspMcpError(f"Could not reach HSP MCP: {e!r}", kind="transport") from e
         if r.status_code == 404 and self._session and method != "initialize" and reconnect:
             # the session expired: start a new one and send the same request once more
             self._session, self.server = None, None
             await self.connect()
             return await self._rpc(method, params, notify=notify, reconnect=False)
         if r.status_code == 403:
-            raise HspMcpError("HSP MCP가 이 출발지 IP를 거부했습니다. 허용 목록과 HSP_PROXY_URL을 확인하세요",
+            raise HspMcpError("HSP MCP refused this source IP. Check the allow list and HSP_PROXY_URL",
                               code=403, kind="http")
         if r.status_code >= 400:
             raise HspMcpError(f"HSP MCP HTTP {r.status_code}: {r.text[:200]}", code=r.status_code, kind="http")
@@ -156,24 +156,24 @@ class HspMcpClient:
         res = await self._rpc("tools/list")
         tools = res.get("tools") if isinstance(res, dict) else None
         if not isinstance(tools, list):
-            raise HspMcpError("tools/list: 응답을 해석할 수 없습니다", detail=str(res)[:300])
+            raise HspMcpError("tools/list: the response could not be read", detail=str(res)[:300])
         return tools
 
     async def call(self, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         await self.connect()
         res = await self._rpc("tools/call", {"name": tool, "arguments": arguments or {}})
         if not isinstance(res, dict):
-            raise HspMcpError(f"{tool}: 응답을 해석할 수 없습니다", tool=tool, detail=str(res)[:300])
+            raise HspMcpError(f"{tool}: the response could not be read", tool=tool, detail=str(res)[:300])
         parts = res.get("content") if isinstance(res.get("content"), list) else []
         text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("type") == "text")
         if res.get("isError"):
-            raise HspMcpError(text or f"{tool} 실패", code=_error_code(text), tool=tool, detail=res, kind="tool")
+            raise HspMcpError(text or f"{tool} failed", code=_error_code(text), tool=tool, detail=res, kind="tool")
         if isinstance(res.get("structuredContent"), dict):
             return res["structuredContent"]
         try:
             out = json.loads(text)
         except ValueError:
-            raise HspMcpError(f"{tool}: 응답을 해석할 수 없습니다", tool=tool, detail=text[:300]) from None
+            raise HspMcpError(f"{tool}: the response could not be read", tool=tool, detail=text[:300]) from None
         return out if isinstance(out, dict) else {"data": out}
 
     # ------------------------------------------------------------------ the eight tools

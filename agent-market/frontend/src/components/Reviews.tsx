@@ -12,7 +12,7 @@ const REASON_MAX = 500;
 export function Stars({ score, max = 5 }: { score: number; max?: number }) {
   const n = Math.max(0, Math.min(max, Math.round(score)));
   return (
-    <span className="stars" role="img" aria-label={`${max}점 중 ${n}점`}>
+    <span className="stars" role="img" aria-label={`Score ${n} out of ${max}`}>
       {Array.from({ length: max }, (_, i) => (
         <span key={i} className={i < n ? "star on" : "star"} aria-hidden="true">
           ★
@@ -23,9 +23,9 @@ export function Stars({ score, max = 5 }: { score: number; max?: number }) {
 }
 
 const SOURCE: Record<ReviewSource, { label: string; tone: Tone; title: string }> = {
-  human: { label: "사람", tone: "neutral", title: "결제한 사람이 직접 남긴 리뷰" },
-  agent: { label: "에이전트", tone: "info", title: "결제한 에이전트가 API 로 남긴 리뷰" },
-  seed: { label: "시연용 이력", tone: "warning", title: "시연을 위해 미리 넣어 둔 이력입니다. 실제 결제는 없었습니다." },
+  human: { label: "Human", tone: "neutral", title: "Written by the person who paid" },
+  agent: { label: "Agent", tone: "info", title: "Written over the API by the agent that paid" },
+  seed: { label: "Demo history", tone: "warning", title: "Seeded for the demo. No payment was made." },
 };
 
 export function ReviewSourceBadge({ source }: { source: string }) {
@@ -38,19 +38,19 @@ export function ReviewSourceBadge({ source }: { source: string }) {
 }
 
 const ONCHAIN: Record<OnchainStatus, { label: string; tone: Tone }> = {
-  recorded: { label: "체인 기록됨", tone: "success" },
-  unsigned: { label: "구매자 서명 대기", tone: "neutral" },
-  legacy: { label: "이전 컨트랙트 기록", tone: "neutral" },
-  waiting: { label: "기록 대기", tone: "info" },
-  pending: { label: "기록 대기", tone: "info" },
-  none: { label: "체인 기록 없음", tone: "neutral" },
-  skipped: { label: "체인 기록 없음", tone: "neutral" },
-  revoked: { label: "체인에서 무효 처리됨", tone: "warning" },
-  revoke_pending: { label: "무효 처리 대기", tone: "warning" },
-  failed: { label: "기록 실패", tone: "danger" },
-  revoke_failed: { label: "기록 실패", tone: "danger" },
-  stuck: { label: "기록 확인 필요", tone: "warning" },
-  revoke_stuck: { label: "무효 처리 확인 필요", tone: "warning" },
+  recorded: { label: "Recorded on chain", tone: "success" },
+  unsigned: { label: "Awaiting buyer signature", tone: "neutral" },
+  legacy: { label: "Earlier contract record", tone: "neutral" },
+  waiting: { label: "Recording pending", tone: "info" },
+  pending: { label: "Recording pending", tone: "info" },
+  none: { label: "Not on chain", tone: "neutral" },
+  skipped: { label: "Not on chain", tone: "neutral" },
+  revoked: { label: "Revoked on chain", tone: "warning" },
+  revoke_pending: { label: "Revocation pending", tone: "warning" },
+  failed: { label: "Recording failed", tone: "danger" },
+  revoke_failed: { label: "Recording failed", tone: "danger" },
+  stuck: { label: "Recording needs a check", tone: "warning" },
+  revoke_stuck: { label: "Revocation needs a check", tone: "warning" },
 };
 
 /** Where a review stands on-chain. Nothing when on-chain recording is off (`onchain: null`). */
@@ -67,7 +67,7 @@ export function OnchainState({ onchain }: { onchain: ReviewOnchain | null }) {
       return (
         <span className="onchain-state">
           {badge}
-          <Hash value={onchain.revoke_tx} label="취소 거래" />
+          <Hash value={onchain.revoke_tx} label="Revocation transaction" />
         </span>
       );
     }
@@ -81,7 +81,7 @@ export function OnchainState({ onchain }: { onchain: ReviewOnchain | null }) {
           href={onchain.tx_url}
           target="_blank"
           rel="noreferrer"
-          title={`${onchain.network} 탐색기에서 기록 거래 보기`}
+          title={`View the record transaction in the ${onchain.network} explorer`}
         >
           {s.label} <span aria-hidden="true">↗</span>
         </a>
@@ -90,7 +90,7 @@ export function OnchainState({ onchain }: { onchain: ReviewOnchain | null }) {
           {s.label}
         </Badge>
       )}
-      {onchain.uid && <Hash value={onchain.uid} label="리뷰 기록 UID" />}
+      {onchain.uid && <Hash value={onchain.uid} label="Review record UID" />}
     </span>
   );
 }
@@ -139,19 +139,20 @@ function ReviewResult({ review }: { review: ReviewSubmitted }) {
   const c = review.credit;
   return (
     <div className="review-form review-done">
-      <Alert tone={held ? "warning" : "success"} title={held ? "운영자 확인을 기다립니다" : "리뷰가 기록됐습니다"}>
-        {held ? "확인이 필요한 문구가 있어 운영자가 본 뒤에 기록합니다. 그 전까지 판매자 신용에는 반영되지 않습니다." : undefined}
+      <Alert tone={held ? "warning" : "success"} title={held ? "Waiting for an operator check" : "Review recorded"}>
+        {held
+          ? "Some of the wording needs a look, so the operator reads it before it is recorded. Until then it does not count toward the seller's credit."
+          : undefined}
       </Alert>
       <ul className="review-list">
         <ReviewItem review={review} />
       </ul>
       {c && (
         <p className="review-credit small">
-          판매자 등급 <TierBadge tier={c.tier} />
+          Seller tier <TierBadge tier={c.tier} />
           {!c.exempt && (
             <span className="muted">
-              {" "}
-              · 반영된 리뷰 {formatCount(c.counted)}건{c.average ? ` · 평균 ${c.average}점` : ""}
+              {`· ${formatCount(c.counted)} ${c.counted === 1 ? "review" : "reviews"} counted${c.average ? ` · average ${c.average}` : ""}`}
             </span>
           )}
         </p>
@@ -198,19 +199,19 @@ export function ReviewForm({
 
   const shown = hover || score;
   return (
-    <form className="review-form" onSubmit={submit} aria-label="호출 리뷰">
+    <form className="review-form" onSubmit={submit} aria-label="Review this call">
       <div className="review-form-head">
-        <strong>이 호출은 어땠나요?</strong>
-        <span className="muted small">결제한 호출마다 한 번 남길 수 있습니다.</span>
+        <strong>How was this call?</strong>
+        <span className="muted small">One review per paid call.</span>
       </div>
-      <div className="star-input" role="radiogroup" aria-label="점수" onMouseLeave={() => setHover(0)}>
+      <div className="star-input" role="radiogroup" aria-label="Score" onMouseLeave={() => setHover(0)}>
         {[1, 2, 3, 4, 5].map((n) => (
           <button
             key={n}
             type="button"
             role="radio"
             aria-checked={score === n}
-            aria-label={`${n}점`}
+            aria-label={`${n} out of 5`}
             className={n <= shown ? "star-btn on" : "star-btn"}
             onClick={() => setScore(n)}
             onMouseEnter={() => setHover(n)}
@@ -219,10 +220,10 @@ export function ReviewForm({
             ★
           </button>
         ))}
-        <span className="star-input-label">{score ? `${score}/5` : "점수를 고르세요"}</span>
+        <span className="star-input-label">{score ? `${score}/5` : "Pick a score"}</span>
       </div>
       <label className="sr-only" htmlFor={reasonId}>
-        리뷰 이유
+        Reason for the score
       </label>
       <textarea
         id={reasonId}
@@ -230,7 +231,7 @@ export function ReviewForm({
         maxLength={REASON_MAX}
         value={reason}
         onChange={(e) => setReason(e.target.value)}
-        placeholder="결과가 어땠는지 짧게 적어 주세요"
+        placeholder="Say briefly how the result was"
         disabled={busy}
       />
       <div className="review-form-actions">
@@ -238,11 +239,11 @@ export function ReviewForm({
           {reason.length}/{REASON_MAX}
         </span>
         <Button type="submit" size="sm" loading={busy} disabled={!ready}>
-          리뷰 남기기
+          Submit review
         </Button>
       </div>
       {error && (
-        <Alert tone="danger" title="리뷰를 남기지 못했습니다">
+        <Alert tone="danger" title="Could not submit the review">
           {error.violations.length > 0 ? (
             <ul className="review-violations">
               {error.violations.map((v, i) => (

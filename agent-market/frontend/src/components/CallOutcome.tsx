@@ -84,7 +84,7 @@ export function CallOutcome({ job }: { job: CallJob }) {
       <div className="outcome-head">
         {capRefusal ? (
           <Badge tone="danger" dot>
-            판매자 가격 상한 초과
+            Over the seller's price ceiling
           </Badge>
         ) : (
           <CallStatusBadge status={job.status} />
@@ -136,16 +136,16 @@ export function CallOutcome({ job }: { job: CallJob }) {
         </Alert>
       )}
       {capRefusal && (
-        <Alert tone="danger" title="판매자 가격 상한을 넘어 결제 전에 거절했습니다">
+        <Alert tone="danger" title="Over the seller's price ceiling, so the call was refused before payment">
           {capCredit && !capCredit.exempt && capCredit.max_price_usd ? (
             <p>
-              이 판매자는 <TierBadge tier={capCredit.tier} /> 등급이라 1회 가격 상한이 <Money value={capCredit.max_price_usd} strong /> 입니다.
-              이 호출의 판매 가격이 상한보다 높습니다.
+              This seller's tier is <TierBadge tier={capCredit.tier} />, so its price ceiling per call is{" "}
+              <Money value={capCredit.max_price_usd} strong />. The seller's price for this call is above the ceiling.
             </p>
           ) : (
-            <p>{job.error ?? "판매자 신용 등급의 가격 상한을 넘는 가격입니다"}</p>
+            <p>{job.error ?? "The price is above the ceiling of the seller's credit tier"}</p>
           )}
-          <p className="small">결제를 요청하지 않았고, 지갑 서명과 온체인 결제도 없었습니다.</p>
+          <p className="small">No payment was requested. The wallet key did not sign, and no on-chain payment was made.</p>
         </Alert>
       )}
       {!capRefusal && (job.status === "payment_failed" || job.status === "error") && (

@@ -53,7 +53,7 @@ def test_off_until_the_operator_names_the_team_and_the_address(stack):
     provider, demo = login(base, "provider", "provider1234"), login(base)
     market = stack["app"].state.market
     STATE.update(provider=provider, demo=demo, admin=login(base, "admin", "admin1234"), market=market)
-    r = provider.post("/api/v1/agents", json={"kind": "python", "name": "Rail Echo", "category": "테스트", "code": CODE,
+    r = provider.post("/api/v1/agents", json={"kind": "python", "name": "Rail Echo", "category": "Test", "code": CODE,
                                               "pricing": {"model": "per_call", "price": "1.00"}, "sample_input": {"x": 1}})
     assert r.status_code == 201, r.text
     STATE["echo"] = r.json()["agent"]["id"]
@@ -95,15 +95,15 @@ def test_a_payment_that_is_not_exactly_this_order_does_not_run_the_agent(stack):
     assert pay(flow, other_key, other) == "settled"  # someone else's wallet paid it, not the one the buyer named
     before = calls()
     r = redeem(demo, flow["invocation_id"])
-    assert r.status_code == 402 and "밝힌 지갑" in r.json()["message"] and calls() == before
+    assert r.status_code == 402 and "wallet named in the order" in r.json()["message"] and calls() == before
 
     flow = order(demo, STATE["payer"], 3).json()
     assert pay(flow, STATE["key"], STATE["payer"]) == "settled"
-    lies = [({"attribution": False}, "팀 이름"), ({"payment": {"to_pay_address": "0x" + "99" * 20}}, "받는 주소"),
-            ({"payment": {"token_address": "0x" + "77" * 20}}, "토큰"), ({"payment": {"chain": "eip155:1"}}, "토큰"),
-            ({"payment": {"usd_amount": "0.50"}}, "모자랍니다"), ({"payment": {"usd_amount": "abc"}}, "읽을 수"),
-            ({"payment": {"amount": "0.50"}}, "모자랍니다"), ({"payment": {"amount": ""}}, "읽을 수"),  # what really moved
-            ({"payment": {"tx_signature": ""}}, "거래 해시")]
+    lies = [({"attribution": False}, "team name"), ({"payment": {"to_pay_address": "0x" + "99" * 20}}, "recipient address"),
+            ({"payment": {"token_address": "0x" + "77" * 20}}, "token or chain"), ({"payment": {"chain": "eip155:1"}}, "token or chain"),
+            ({"payment": {"usd_amount": "0.50"}}, "too low"), ({"payment": {"usd_amount": "abc"}}, "cannot be read"),
+            ({"payment": {"amount": "0.50"}}, "too low"), ({"payment": {"amount": ""}}, "cannot be read"),  # what really moved
+            ({"payment": {"tx_signature": ""}}, "transaction hash")]
     for tamper, word in lies:
         fake.tamper.update(tamper)
         try:
@@ -120,9 +120,9 @@ def test_a_payment_that_is_not_exactly_this_order_does_not_run_the_agent(stack):
 def test_the_review_is_the_paying_wallets_and_names_that_payment(stack):
     demo, provider, rep = STATE["demo"], STATE["provider"], stack["app"].state.reputation
     inv = STATE["paid"]["invocation_id"]
-    stranger = provider.post("/api/v1/me/reviews", json={"invocation_id": inv, "score": 5, "reason": "좋다"})
+    stranger = provider.post("/api/v1/me/reviews", json={"invocation_id": inv, "score": 5, "reason": "Good"})
     assert stranger.status_code == 403 and "REVIEW_NOT_PAYER" in {v["code"] for v in stranger.json()["violations"]}
-    r = demo.post("/api/v1/me/reviews", json={"invocation_id": inv, "score": 5, "reason": "입력을 그대로 돌려줬다"})
+    r = demo.post("/api/v1/me/reviews", json={"invocation_id": inv, "score": 5, "reason": "It returned the input as it was"})
     assert r.status_code == 201 and r.json()["status"] == "recorded", r.text
     row = rep.db.one("SELECT payer FROM reviews WHERE invocation_id = ?", (inv,))
     assert row["payer"].lower() == STATE["payer"].lower()  # the wallet that paid, not the account's market wallet
@@ -170,13 +170,13 @@ def test_unpaid_orders_are_limited_and_never_block_the_gateway_sweep(stack):
 
 def test_ceiling_applies_and_refunds_on_this_rail_are_left_to_the_operator(stack):
     demo, provider, admin = STATE["demo"], STATE["provider"], STATE["admin"]
-    r = provider.post("/api/v1/agents", json={"kind": "python", "name": "Rail Pricey", "category": "테스트", "code": CODE,
+    r = provider.post("/api/v1/agents", json={"kind": "python", "name": "Rail Pricey", "category": "Test", "code": CODE,
                                               "pricing": {"model": "per_call", "price": "2.00"}, "sample_input": {"x": 1}})
     over = order(demo, STATE["payer"], 1, r.json()["agent"]["id"])
     assert over.status_code == 403 and over.json()["code"] == "OVER_CREDIT_CAP"  # no HSP order is opened
     flow = order(demo, STATE["payer"], 9).json()
     assert pay(flow, STATE["key"], STATE["payer"]) == "settled" and redeem(demo, flow["invocation_id"]).status_code == 200
-    bad = demo.post("/api/v1/me/reviews", json={"invocation_id": flow["invocation_id"], "score": 1, "reason": "값이 다르다"})
+    bad = demo.post("/api/v1/me/reviews", json={"invocation_id": flow["invocation_id"], "score": 1, "reason": "The value is different"})
     assert bad.status_code == 201
     assert flow["invocation_id"] in [d["invocation_id"] for d in admin.get("/api/v1/admin/disputes").json()]
     inv, market = flow["invocation_id"], STATE["market"]

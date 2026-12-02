@@ -29,7 +29,7 @@ RESOLVER, OTHER_RESOLVER = "0x" + "aa" * 20, "0x" + "bb" * 20
 SELLER = "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC"
 CHAIN, NOW = 133, 1_800_000_000.0
 MINE = {"ref": "inv_1", "payment_tx": "0x" + "ab" * 32, "payment_chain_id": 11155111, "seller": SELLER, "payer": PAYER,
-        "amount_usd": "0.05", "score": 4, "reason": "좋았다"}
+        "amount_usd": "0.05", "score": 4, "reason": "It was good"}
 
 
 def ticket(resolver: str = RESOLVER, nonce: int = 7, deadline: int = int(NOW) + 3600, **change) -> dict:
@@ -43,7 +43,7 @@ BOUGHT = {"seller": SELLER, "payment_tx": MINE["payment_tx"], "payment_chain_id"
 
 
 def ask(t: dict, **kw):
-    own = {"payer": PAYER, "invocation_id": "inv_1", "score": 4, "reason": "좋았다", "resolver": RESOLVER,
+    own = {"payer": PAYER, "invocation_id": "inv_1", "score": 4, "reason": "It was good", "resolver": RESOLVER,
            "chain_id": CHAIN, "chain_domain": eas_domain(CHAIN), "eas_nonce": 7, "now": NOW, "bought": BOUGHT}
     return review_to_sign(t, **{**own, **kw})
 
@@ -63,10 +63,10 @@ def test_the_message_is_built_from_the_buyers_values_not_the_markets():
 
 
 @pytest.mark.parametrize("change, word", [
-    ({"score": 5}, "점수"),
-    ({"reason": "최고였다"}, "글"),
-    ({"ref": "inv_2"}, "다른 결제"),
-    ({"payer": GATE}, "내 지갑이 아닙니다"),
+    ({"score": 5}, "score differs"),
+    ({"reason": "It was the best"}, "review text differs"),
+    ({"ref": "inv_2"}, "another payment"),
+    ({"payer": GATE}, "not the buyer's wallet"),
 ])
 def test_a_review_that_is_not_what_the_buyer_wrote_is_not_signed(change, word):
     digest, reasons, _ = ask(ticket(**change))
@@ -74,11 +74,11 @@ def test_a_review_that_is_not_what_the_buyer_wrote_is_not_signed(change, word):
 
 
 @pytest.mark.parametrize("change, word", [
-    ({"seller": "0x" + "22" * 20}, "살 때 본 주소"),          # the review is moved to another seller
-    ({"payment_tx": "0x" + "cd" * 32}, "결제 기록과 다릅니다"),  # …or pinned on a payment that is not the buyer's
-    ({"payment_chain_id": 999}, "결제 기록과 다릅니다"),
-    ({"amount_usd": "1000"}, "낸 것보다 큽니다"),              # …or made to weigh more than was paid
-    ({"amount_usd": "0.050401"}, "낸 것보다 큽니다"),
+    ({"seller": "0x" + "22" * 20}, "shown at purchase"),            # the review is moved to another seller
+    ({"payment_tx": "0x" + "cd" * 32}, "wallet's payment record"),  # …or pinned on a payment that is not the buyer's
+    ({"payment_chain_id": 999}, "wallet's payment record"),
+    ({"amount_usd": "1000"}, "more than was paid"),                 # …or made to weigh more than was paid
+    ({"amount_usd": "0.050401"}, "more than was paid"),
 ])
 def test_a_review_of_another_seller_or_another_payment_is_not_signed(change, word):
     """A real voucher from a real gate, every field the buyer typed in order: only its own record of the purchase
@@ -95,7 +95,7 @@ def test_no_more_than_was_paid_but_less_is_fine():
 @pytest.mark.parametrize("missing", ["seller", "payment_tx", "payment_chain_id", "paid_usd"])
 def test_a_purchase_the_buyer_has_no_record_of_is_not_reviewed_on_chain(missing):
     digest, reasons, _ = ask(ticket(), bought={k: v for k, v in BOUGHT.items() if k != missing})
-    assert digest is None and "구매 기록" in reasons[0]
+    assert digest is None and "purchase record" in reasons[0]
     for junk in ("", None, "0x12", "zero"):
         assert ask(ticket(), bought={**BOUGHT, missing: junk})[0] is None
 
@@ -107,7 +107,7 @@ def test_a_review_that_names_the_buyer_as_its_seller_is_not_signed():
 
 def test_a_ticket_for_another_review_contract_is_not_signed():
     digest, reasons, _ = ask(ticket(resolver=OTHER_RESOLVER))  # the market's own contract, not the one in the policy
-    assert digest is None and any("스키마" in r for r in reasons)
+    assert digest is None and any("schema the market presented" in r for r in reasons)
     # the same ticket with the schema field rewritten to look right: the message is still built for the policy's
     # contract, and the voucher inside no longer belongs to a gate of it
     forged = {**ticket(resolver=OTHER_RESOLVER), "schema": schema_uid(REVIEW_SCHEMA, RESOLVER)}
@@ -127,7 +127,7 @@ def test_the_turn_and_the_deadline_come_from_the_buyers_own_view():
 @pytest.mark.parametrize("silent", ["chain_id", "chain_domain", "eas_nonce"])
 def test_nothing_is_signed_when_the_buyers_node_does_not_answer(silent):
     digest, reasons, _ = ask(ticket(), **{silent: None})
-    assert digest is None and "물어볼 수 없어" in reasons[0]
+    assert digest is None and "node did not answer" in reasons[0]
 
 
 def test_nothing_is_signed_for_another_chain_or_another_eas():

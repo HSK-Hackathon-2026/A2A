@@ -15,7 +15,7 @@ def usdc(stack, address: str) -> Decimal:
     return next((Decimal(b["balance"]) for b in bal if b["coin"] == "USDC"), Decimal(0))
 
 
-def bad_call(reason: str = "입력과 다른 값이 왔다") -> dict:
+def bad_call(reason: str = "A different value came back") -> dict:
     demo = STATE["demo"]
     res = demo.post("/api/v1/me/calls", json={"agent_id": STATE["echo"], "input": {"x": len(STATE)}, "wait": True}).json()
     assert res["status"] == "succeeded", res
@@ -36,7 +36,7 @@ def test_a_bad_review_puts_its_payment_in_front_of_the_operator(stack):
     base = stack["market"].url
     provider, demo, admin = login(base, "provider", "provider1234"), login(base), login(base, "admin", "admin1234")
     STATE.update(provider=provider, demo=demo, admin=admin)
-    r = provider.post("/api/v1/agents", json={"kind": "python", "name": "Dispute Echo", "category": "테스트", "code": CODE,
+    r = provider.post("/api/v1/agents", json={"kind": "python", "name": "Dispute Echo", "category": "Test", "code": CODE,
                                               "pricing": {"model": "per_call", "price": "0.05"}, "sample_input": {"x": 1}})
     assert r.status_code == 201, r.text
     STATE["echo"] = r.json()["agent"]["id"]
@@ -95,12 +95,12 @@ def test_a_refund_the_guard_refuses_can_be_tried_again_or_released(stack):
     real, before = market.rt.refund, usdc(stack, STATE["wallet"])
 
     async def blocked(*a, **kw):
-        raise PaymentBlocked("policy", 403, {"summary": "일일 한도 초과", "decision_id": "dec_block"})
+        raise PaymentBlocked("policy", 403, {"summary": "Daily limit exceeded", "decision_id": "dec_block"})
 
     market.rt.refund = blocked
     try:
         r = decide(inv, "refund")
-        assert r.status_code == 403 and r.json()["dispute"]["status"] == "blocked" and "한도" in r.json()["message"]
+        assert r.status_code == 403 and r.json()["dispute"]["status"] == "blocked" and "Daily limit" in r.json()["message"]
         assert payouts()["disputed"][0]["refund"] == "blocked" and usdc(stack, STATE["wallet"]) == before
     finally:
         market.rt.refund = real
@@ -284,7 +284,7 @@ def test_a_badly_reviewed_payment_waits_even_at_a_seller_without_a_hold(stack):
     assert rep.payable(platform, entries) == entries  # no hold for the platform's own providers
     db.insert("reviews", {"id": "rev_plat_bad", "invocation_id": "inv_plat_bad", "agent_id": "web-search",
                           "provider_id": platform, "user_id": "u", "payer": "0x" + "42" * 20, "amount": "0.01", "score": 1,
-                          "reason": "틀렸다", "status": "recorded", "source": "human", "flags": "[]",
+                          "reason": "It was wrong", "status": "recorded", "source": "human", "flags": "[]",
                           "created_at": "2020-01-02T00:00:00Z"})
     assert rep.payable(platform, entries) == entries[:1]  # ...but a bad review still puts its payment before the operator
     rep.note_dispute("inv_plat_bad", "release", "done", by="admin")
@@ -375,7 +375,7 @@ def test_not_sent_is_the_guards_to_say_when_the_guard_has_a_record(stack):
 def test_no_answer_from_the_gateway_is_unknown_not_failed(stack):
     inv, market = bad_call()["invocation_id"], stack["app"].state.market
     real_refund, real_get = market.rt.refund, market.rt.guard.get_decision
-    state = {"decision_id": "dec_silent", "execution_status": "unknown", "error": "게이트웨이 응답 없음"}
+    state = {"decision_id": "dec_silent", "execution_status": "unknown", "error": "No answer from the gateway"}
 
     async def silent(*a, **kw):  # what the guard answers when the gateway did not answer it
         raise GuardError("guard HTTP 502", 502, dict(state))

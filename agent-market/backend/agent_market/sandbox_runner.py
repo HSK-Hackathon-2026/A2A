@@ -266,7 +266,7 @@ def check_code(code: str) -> list[str]:
                 issues.append(f"Import not allowed: from {mod} (line {node.lineno})")
             for a in node.names:
                 if a.name in BANNED_ATTRS or a.name == "*":
-                    issues.append(f"허용되지 않은 import: from {mod} import {a.name} (line {node.lineno})")
+                    issues.append(f"Import not allowed: from {mod} import {a.name} (line {node.lineno})")
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in BANNED_CALLS:
             issues.append(f"Forbidden function call: {node.func.id}() (line {node.lineno})")
         elif isinstance(node, ast.Name) and node.id in BANNED_CALLS and isinstance(node.ctx, ast.Load):
@@ -274,10 +274,10 @@ def check_code(code: str) -> list[str]:
         elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
             issues.append(f"Dunder attribute access is not allowed: .{node.attr} (line {node.lineno})")
         elif isinstance(node, ast.Attribute) and node.attr in BANNED_ATTRS:
-            issues.append(f"금지된 속성 접근: .{node.attr} (line {node.lineno})")
+            issues.append(f"Forbidden attribute access: .{node.attr} (line {node.lineno})")
         elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "__" in node.value and "{" in node.value:
             # "{0.__class__…}".format(x) walks attributes from inside a string, where the checks above cannot look
-            issues.append(f"던더 이름이 든 서식 문자열 금지 (line {node.lineno})")
+            issues.append(f"Format strings that contain dunder names are not allowed (line {node.lineno})")
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             pass
     if not has_run:

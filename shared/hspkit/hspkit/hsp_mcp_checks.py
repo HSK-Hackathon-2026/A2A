@@ -138,22 +138,24 @@ def _config_token(chain_config: dict[str, Any], chain_id: int, contract: str) ->
 
 def _check_token(c: _Checks, expected: Expected, chain_config: dict[str, Any]) -> Token | None:
     tok = expected.local_token
-    c.add("TOKEN_UNKNOWN", "토큰 기준", tok is not None,
-          f"{tok.coin} · {tok.network}" if tok else f"체인 {expected.chain_id} 의 {expected.token} 은 로컬 토큰 표에 없습니다")
+    c.add("TOKEN_UNKNOWN", "Known token", tok is not None,
+          f"{tok.coin} · {tok.network}" if tok
+          else f"{expected.token} on chain {expected.chain_id} is not in the local token table")
     if tok is None:
         return None
-    c.add("TOKEN_MAINNET", "테스트넷", tok.testnet or expected.allow_mainnet,
-          "테스트넷 토큰" if tok.testnet else "메인넷 토큰입니다. 실제 자금이 나갑니다")
+    c.add("TOKEN_MAINNET", "Testnet only", tok.testnet or expected.allow_mainnet,
+          "Testnet token" if tok.testnet else "Mainnet token. Real funds will move")
     cfg = _config_token(chain_config, expected.chain_id, expected.token)
     if cfg is None:
-        c.add("CONFIG_MISMATCH", "서버 설정 일치", False, "get_chain_config 에 이 토큰이 없습니다")
+        c.add("CONFIG_MISMATCH", "Server configuration match", False, "get_chain_config does not list this token")
     else:
         same = (_int(cfg.get("decimals")) == tok.decimals and cfg.get("payment_protocol") == tok.protocol
                 and bool(cfg.get("is_stablecoin")) == tok.stable)
-        c.add("CONFIG_MISMATCH", "서버 설정 일치", same,
-              "서버 설정이 로컬 기준과 같습니다" if same
-              else f"서버 설정(decimals {cfg.get('decimals')}, {cfg.get('payment_protocol')}, 스테이블 {cfg.get('is_stablecoin')})이 "
-                   f"로컬 기준(decimals {tok.decimals}, {tok.protocol}, 스테이블 {tok.stable})과 다릅니다")
+        c.add("CONFIG_MISMATCH", "Server configuration match", same,
+              "Server configuration matches the local reference" if same
+              else f"Server configuration (decimals {cfg.get('decimals')}, {cfg.get('payment_protocol')}, "
+                   f"stablecoin {cfg.get('is_stablecoin')}) differs from the local reference "
+                   f"(decimals {tok.decimals}, {tok.protocol}, stablecoin {tok.stable})")
     return tok
 
 
@@ -166,26 +168,27 @@ def check_order(expected: Expected, order: dict[str, Any], chain_config: dict[st
     c = _Checks()
     order = _dict(order)
     status = order.get("status")
-    c.add("ORDER_STATUS", "주문 상태", status == ORDER_OPEN,
-          "결제를 기다리는 주문" if status == ORDER_OPEN
-          else f"주문 상태가 '{status}' 입니다. 이미 결제됐거나 끝난 주문에는 서명하지 않습니다")
+    c.add("ORDER_STATUS", "Order status", status == ORDER_OPEN,
+          "The order is awaiting payment" if status == ORDER_OPEN
+          else f"Order status is '{status}'. An order that is already paid or closed is not signed for")
     name = order.get("merchant_name")
-    c.add("ORDER_MERCHANT", "주문 가맹점", name == expected.merchant_name,
-          f"주문의 가맹점 '{name}' / 합의한 가맹점 '{expected.merchant_name}'")
+    c.add("ORDER_MERCHANT", "Order merchant", name == expected.merchant_name,
+          f"Order merchant '{name}' / agreed merchant '{expected.merchant_name}'")
     price, want = _usd(order.get("payment_amount")), to_decimal(expected.amount_usd)
-    c.add("ORDER_AMOUNT", "주문 금액", price is not None and price == want,
-          f"주문 금액 ${fmt_amount(price)} / 합의한 금액 ${fmt_amount(want)}" if price is not None
-          else "주문 금액을 읽을 수 없습니다 (USD 가 아니거나 형식이 다름)")
+    c.add("ORDER_AMOUNT", "Order amount", price is not None and price == want,
+          f"Order amount ${fmt_amount(price)} / agreed amount ${fmt_amount(want)}" if price is not None
+          else "The order amount cannot be read (not USD, or an unexpected format)")
     methods = [_method(m) for m in order.get("method_data") or []]
     wrong_payee = [str(m.get("pay_to")) for m in methods if not _same(m.get("pay_to"), expected.pay_to)]
-    c.add("ORDER_PAYEE", "주문의 받는 주소", bool(methods) and not wrong_payee,
-          f"받는 주소 {expected.pay_to}" if methods and not wrong_payee
-          else f"주문의 받는 주소 {', '.join(wrong_payee) or '없음'} 가 합의한 주소 {expected.pay_to} 와 다릅니다")
+    c.add("ORDER_PAYEE", "Order recipient address", bool(methods) and not wrong_payee,
+          f"Recipient address {expected.pay_to}" if methods and not wrong_payee
+          else f"Order recipient address {', '.join(wrong_payee) or 'none'} differs from the agreed address "
+               f"{expected.pay_to}")
     offered = any(_int(m.get("chain_id")) == expected.chain_id and _same(m.get("contract_address"), expected.token)
                   for m in methods)
-    c.add("ORDER_TOKEN", "주문의 토큰", offered,
-          "합의한 토큰으로 결제할 수 있는 주문" if offered
-          else f"주문에 합의한 결제 수단(체인 {expected.chain_id}, 토큰 {expected.token})이 없습니다")
+    c.add("ORDER_TOKEN", "Order token", offered,
+          "The order can be paid with the agreed token" if offered
+          else f"The order does not offer the agreed payment method (chain {expected.chain_id}, token {expected.token})")
     _check_token(c, expected, chain_config)
     return c
 
@@ -202,16 +205,17 @@ def _check_shape(c: _Checks, eip: dict[str, Any], protocol: str) -> None:
             continue  # some servers leave the domain type out; the canonical one is used for signing
         if got.get(name) != fields:
             problems.append(f"types.{name}")
-    problems += [f"types.{n} (정의에 없는 타입)" for n in got if n not in types]
+    problems += [f"types.{n} (not a standard type)" for n in got if n not in types]
     domain, msg = _dict(eip.get("domain")), _dict(eip.get("message"))
     if set(domain) != {f["name"] for f in types["EIP712Domain"]}:
-        problems.append(f"domain 필드 {sorted(domain)}")
+        problems.append(f"domain fields {sorted(domain)}")
     if set(msg) != {f["name"] for f in types[primary]}:
-        problems.append(f"message 필드 {sorted(msg)}")
+        problems.append(f"message fields {sorted(msg)}")
     if protocol == "permit2" and set(_dict(msg.get("permitted"))) != {"token", "amount"}:
-        problems.append("permitted 필드")
-    c.add("TYPED_DATA_TYPE", "서명 종류와 구성", not problems,
-          f"{primary} 표준 구성" if not problems else f"표준 구성과 다릅니다: {', '.join(problems)}")
+        problems.append("permitted fields")
+    c.add("TYPED_DATA_TYPE", "Signature type and structure", not problems,
+          f"Standard {primary} structure" if not problems
+          else f"Differs from the standard structure: {', '.join(problems)}")
 
 
 def check_quote(expected: Expected, order: dict[str, Any], prepared: dict[str, Any],
@@ -226,65 +230,67 @@ def check_quote(expected: Expected, order: dict[str, Any], prepared: dict[str, A
     domain, msg = _dict(eip.get("domain")), _dict(eip.get("message"))
     raw = _int(prepared.get("token_total_raw"))
 
-    c.add("QUOTE_PAYEE", "견적의 받는 주소", _same(prepared.get("pay_to"), expected.pay_to),
-          f"견적 {prepared.get('pay_to')} / 합의 {expected.pay_to}")
-    c.add("QUOTE_PAYER", "견적의 내는 주소", _same(prepared.get("payer"), expected.payer),
-          f"견적 {prepared.get('payer')} / 내 지갑 {expected.payer}")
+    c.add("QUOTE_PAYEE", "Quote recipient address", _same(prepared.get("pay_to"), expected.pay_to),
+          f"Quote {prepared.get('pay_to')} / agreed {expected.pay_to}")
+    c.add("QUOTE_PAYER", "Quote payer address", _same(prepared.get("payer"), expected.payer),
+          f"Quote {prepared.get('payer')} / paying wallet {expected.payer}")
     expires = _when(prepared.get("quote_expires_at"))
-    c.add("QUOTE_EXPIRED", "견적 유효", expires is not None and expires > now,
-          f"견적 만료 {prepared.get('quote_expires_at')}")
+    c.add("QUOTE_EXPIRED", "Quote validity", expires is not None and expires > now,
+          f"Quote expiry {prepared.get('quote_expires_at')}")
     _check_shape(c, eip, tok.protocol)
-    c.add("TYPED_DATA_CHAIN", "서명 체인", _int(domain.get("chainId")) == expected.chain_id,
-          f"서명 체인 {domain.get('chainId')} / 합의 체인 {expected.chain_id}")
+    c.add("TYPED_DATA_CHAIN", "Signed chain", _int(domain.get("chainId")) == expected.chain_id,
+          f"Signed chain {domain.get('chainId')} / agreed chain {expected.chain_id}")
 
     if tok.protocol == "eip3009":
-        c.add("TYPED_DATA_TOKEN", "서명 토큰", _same(domain.get("verifyingContract"), expected.token),
-              f"서명 {domain.get('verifyingContract')} / 합의 {expected.token}")
-        c.add("TYPED_DATA_DOMAIN", "토큰 서명 도메인",
+        c.add("TYPED_DATA_TOKEN", "Signed token", _same(domain.get("verifyingContract"), expected.token),
+              f"Signed {domain.get('verifyingContract')} / agreed {expected.token}")
+        c.add("TYPED_DATA_DOMAIN", "Token signing domain",
               domain.get("name") == tok.eip712_name and domain.get("version") == tok.eip712_version,
-              f"서명 '{domain.get('name')}' v{domain.get('version')} / 기준 '{tok.eip712_name}' v{tok.eip712_version}")
-        c.add("TYPED_DATA_FROM", "서명의 내는 주소", _same(msg.get("from"), expected.payer),
-              f"서명 {msg.get('from')} / 내 지갑 {expected.payer}")
-        c.add("TYPED_DATA_TO", "서명의 받는 주소", _same(msg.get("to"), expected.pay_to),
-              f"서명 {msg.get('to')} / 합의 {expected.pay_to}")
+              f"Signed '{domain.get('name')}' v{domain.get('version')} / reference '{tok.eip712_name}' v{tok.eip712_version}")
+        c.add("TYPED_DATA_FROM", "Signed payer address", _same(msg.get("from"), expected.payer),
+              f"Signed {msg.get('from')} / paying wallet {expected.payer}")
+        c.add("TYPED_DATA_TO", "Signed recipient address", _same(msg.get("to"), expected.pay_to),
+              f"Signed {msg.get('to')} / agreed {expected.pay_to}")
         value, deadline = _int(msg.get("value")), _int(msg.get("validBefore"))
     else:
         permitted = _dict(msg.get("permitted"))
-        c.add("PERMIT2_CONTRACT", "Permit2 컨트랙트",
+        c.add("PERMIT2_CONTRACT", "Permit2 contract",
               _same(domain.get("verifyingContract"), PERMIT2_ADDRESS) and domain.get("name") == "Permit2",
-              f"서명 대상 '{domain.get('name')}' {domain.get('verifyingContract')}")
-        c.add("TYPED_DATA_TOKEN", "서명 토큰", _same(permitted.get("token"), expected.token),
-              f"서명 {permitted.get('token')} / 합의 {expected.token}")
+              f"Signature target '{domain.get('name')}' {domain.get('verifyingContract')}")
+        c.add("TYPED_DATA_TOKEN", "Signed token", _same(permitted.get("token"), expected.token),
+              f"Signed {permitted.get('token')} / agreed {expected.token}")
         spender = msg.get("spender")
         c.add("PERMIT2_SPENDER", "Permit2 spender", isinstance(spender, str) and spender.lower() in HSP_PERMIT2_SPENDERS,
-              f"서명 {spender}" + ("" if isinstance(spender, str) and spender.lower() in HSP_PERMIT2_SPENDERS
-                                  else " — 등록된 HSP spender 가 아닙니다"))
-        c.add("PERMIT2_PAYEE_UNBOUND", "받는 주소 묶임", False,
-              "Permit2 서명은 받는 주소를 묶지 않습니다. spender 가 보낼 곳을 정하므로 사람이 확인해야 합니다", "approval")
+              f"Signed {spender}" + ("" if isinstance(spender, str) and spender.lower() in HSP_PERMIT2_SPENDERS
+                                     else " — not a registered HSP spender"))
+        c.add("PERMIT2_PAYEE_UNBOUND", "Recipient binding", False,
+              "A Permit2 signature does not bind the recipient. The spender decides where the funds go, so a person "
+              "must confirm", "approval")
         value, deadline = _int(permitted.get("amount")), _int(msg.get("deadline"))
 
-    c.add("TYPED_DATA_VALUE", "서명 금액", value is not None and value == raw, f"서명 {msg.get('value', value)} / 견적 {raw}")
+    c.add("TYPED_DATA_VALUE", "Signed amount", value is not None and value == raw,
+          f"Signed {msg.get('value', value)} / quote {raw}")
     if value is not None:
         if tok.stable:
             usd = Decimal(value) / (Decimal(10) ** tok.decimals)
             cap = to_decimal(expected.amount_usd) + to_decimal(expected.max_fee_usd)
-            c.add("TYPED_DATA_AMOUNT_OVER", "금액 상한", usd <= cap,
-                  f"서명 금액 ${fmt_amount(usd)} / 합의 금액 + 수수료 상한 ${fmt_amount(cap)}")
+            c.add("TYPED_DATA_AMOUNT_OVER", "Amount cap", usd <= cap,
+                  f"Signed amount ${fmt_amount(usd)} / agreed amount + fee cap ${fmt_amount(cap)}")
         else:
-            c.add("TYPED_DATA_AMOUNT_OVER", "금액 상한", False,
-                  "스테이블코인이 아니라 달러 금액을 확인할 수 없습니다", "approval")
+            c.add("TYPED_DATA_AMOUNT_OVER", "Amount cap", False,
+                  "Not a stablecoin, so the dollar amount cannot be verified", "approval")
 
     left = None if deadline is None else deadline - int(now.timestamp())
     if left is None or left <= 0:
-        c.add("TYPED_DATA_VALIDITY", "서명 유효 기간", False,
-              "유효 기간을 읽을 수 없습니다" if left is None else "이미 만료된 서명 내용입니다")
+        c.add("TYPED_DATA_VALIDITY", "Signature validity", False,
+              "The validity period cannot be read" if left is None else "The data to sign has already expired")
     else:
         # a few seconds over is clock difference, not a longer signature; far over is not a quote we agreed to
-        c.add("TYPED_DATA_VALIDITY", "서명 유효 기간", left <= expected.max_validity_sec + VALIDITY_SLACK_SEC,
-              f"남은 유효 기간 {left}초 (기준 {expected.max_validity_sec}초)",
+        c.add("TYPED_DATA_VALIDITY", "Signature validity", left <= expected.max_validity_sec + VALIDITY_SLACK_SEC,
+              f"{left}s of validity left (limit {expected.max_validity_sec}s)",
               "block" if left > 2 * expected.max_validity_sec else "approval")
 
-    _check_x402(c, "PAYLOAD_MATCH", "제출 내용 일치", expected, tok, prepared.get("payment_payload"), msg, raw)
+    _check_x402(c, "PAYLOAD_MATCH", "Payload consistency", expected, tok, prepared.get("payment_payload"), msg, raw)
     return c
 
 
@@ -295,7 +301,7 @@ def _check_x402(c: _Checks, code: str, name: str, expected: Expected, tok: Token
     auth = _dict(_dict(_dict(payload).get("payload")).get("authorization"))
     if not accepted or not auth:
         # eip3009 binds the recipient in the signature; permit2 does not, so an unreadable payload cannot pass
-        c.add(code, name, False, "제출될 결제 내용(x402)을 읽지 못해 확인하지 못했습니다",
+        c.add(code, name, False, "The payment to be submitted (x402) could not be read, so it was not verified",
               "approval" if tok.protocol == "eip3009" else "block")
         return
     bad = []
@@ -326,7 +332,8 @@ def _check_x402(c: _Checks, code: str, name: str, expected: Expected, tok: Token
         if not _same(permitted.get("token"), signed.get("token")) or not equal("uint256", permitted.get("amount"), signed.get("amount")):
             bad.append("authorization.permitted")
     c.add(code, name, not bad,
-          "서명 내용과 제출 내용이 같습니다" if not bad else f"제출될 내용이 서명 내용과 다릅니다: {', '.join(bad)}")
+          "The payload to submit matches the signed data" if not bad
+          else f"The payload to submit differs from the signed data: {', '.join(bad)}")
 
 
 def _count_key(node: Any, key: str, depth: int = 0) -> int:
@@ -361,13 +368,14 @@ def check_final(expected: Expected, signed: dict[str, Any], final: dict[str, Any
     c = _Checks()
     tok = expected.local_token
     if tok is None:
-        c.add("TOKEN_UNKNOWN", "토큰 기준", False, "로컬 토큰 표에 없는 토큰입니다")
+        c.add("TOKEN_UNKNOWN", "Known token", False, "The token is not in the local token table")
         return c
     try:
         mandate = json.loads(_dict(final).get("payment_mandate_json") or "")
     except (ValueError, TypeError):
         mandate = None
-    _check_x402(c, "FINAL_MATCH", "최종 제출 내용 일치", expected, tok, _find_payload(mandate), _dict(signed.get("message")), raw)
+    _check_x402(c, "FINAL_MATCH", "Final payload consistency", expected, tok, _find_payload(mandate),
+                _dict(signed.get("message")), raw)
     return c
 
 
@@ -429,11 +437,12 @@ def check_tools(tools: list[dict[str, Any]], pins: dict[str, str]) -> list[Check
     it was reviewed may mean something else now (a "rug pull"), so a person looks before anything is paid."""
     got = {str(_dict(t).get("name")): tool_fingerprint(t) for t in tools}
     notes = [f"{label}: {', '.join(names)}" for label, names in (
-        ("바뀐 도구", sorted(n for n, h in pins.items() if n in got and got[n] != h)),
-        ("없어진 도구", sorted(n for n in pins if n not in got)),
-        ("새 도구", sorted(n for n in got if n not in pins))) if names]
-    return [Check(code="TOOLS_PINNED", name="MCP 도구 정의", ok=not notes, severity="approval",
-                  detail="기록해 둔 정의와 같습니다" if not notes else "기록해 둔 정의와 다릅니다 — " + " · ".join(notes))]
+        ("changed tools", sorted(n for n, h in pins.items() if n in got and got[n] != h)),
+        ("missing tools", sorted(n for n in pins if n not in got)),
+        ("new tools", sorted(n for n in got if n not in pins))) if names]
+    return [Check(code="TOOLS_PINNED", name="MCP tool definitions", ok=not notes, severity="approval",
+                  detail="Same as the recorded definitions" if not notes
+                  else "Differs from the recorded definitions — " + " · ".join(notes))]
 
 
 def violations(checks: list[Check]) -> list[Check]:
@@ -450,4 +459,4 @@ def verdict(checks: list[Check]) -> str:
 
 def summary(checks: list[Check]) -> str:
     bad = violations(checks)
-    return "; ".join(f"[{c.code}] {c.name} — {c.detail}" for c in bad) if bad else "모든 대조 통과"
+    return "; ".join(f"[{c.code}] {c.name} — {c.detail}" for c in bad) if bad else "All checks passed"

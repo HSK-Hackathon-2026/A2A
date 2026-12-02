@@ -227,7 +227,8 @@ function TryConsole({
             </div>
             {quoteOverCap && (
               <div className="quote-cap danger-text small">
-                단가가 이 판매자의 1회 가격 상한 <Money value={agent.credit?.max_price_usd} strong /> 보다 높아, 결제 전에 거절됩니다.
+                The base price is above this seller's price ceiling of <Money value={agent.credit?.max_price_usd} strong /> per call, so the
+                call is refused before payment.
               </div>
             )}
           </>
@@ -401,10 +402,10 @@ function InstallPanel({ agent }: { agent: AgentDetail }) {
 }
 
 const EXCLUDED_LABEL: Record<keyof CreditExcluded, string> = {
-  self_dealing: "자기 거래",
-  below_minimum: "너무 작은 결제",
-  per_payer_cap: "한 구매자 몫 초과",
-  duplicate: "중복",
+  self_dealing: "self-dealing",
+  below_minimum: "payment too small",
+  per_payer_cap: "over one buyer's share",
+  duplicate: "duplicate",
 };
 
 /** Notice when the listed price is above the seller's ceiling: such calls are refused before payment. */
@@ -414,11 +415,11 @@ function CeilingNotice({ agent, credit }: { agent: AgentDetail; credit: Credit }
   if (cap === null || !bounds) return null;
   const capMoney = <Money value={credit.max_price_usd} strong />;
   if (bounds.lo > cap) {
-    const price = bounds.hi !== null && bounds.hi !== bounds.lo ? `$${fromMicro(bounds.lo)}~$${fromMicro(bounds.hi)}` : `$${fromMicro(bounds.lo)}`;
+    const price = bounds.hi !== null && bounds.hi !== bounds.lo ? `$${fromMicro(bounds.lo)}–$${fromMicro(bounds.hi)}` : `$${fromMicro(bounds.lo)}`;
     return (
-      <Alert tone="danger" title="지금은 호출할 수 없습니다">
+      <Alert tone="danger" title="This agent cannot be called right now">
         <p>
-          이 판매자의 1회 가격 상한은 {capMoney} 인데 판매 가격은 {price} 입니다. 호출하면 결제 전에 거절됩니다.
+          This seller's price ceiling is {capMoney} per call, but the listed price is {price}. Any call is refused before payment.
         </p>
       </Alert>
     );
@@ -432,13 +433,14 @@ function CeilingNotice({ agent, credit }: { agent: AgentDetail; credit: Credit }
           .map((t) => t.label)
       : [];
   return (
-    <Alert tone="warning" title="일부 호출은 결제 전에 거절됩니다">
+    <Alert tone="warning" title="Some calls are refused before payment">
       {over.length > 0 ? (
         <p>
-          ‘{over.join("’, ‘")}’ 옵션은 이 판매자의 1회 가격 상한 {capMoney} 을 넘어 결제 전에 거절됩니다.
+          The ‘{over.join("’, ‘")}’ {over.length === 1 ? "option is" : "options are"} above this seller's price ceiling of {capMoney} per call.
+          Such calls are refused before payment.
         </p>
       ) : (
-        <p>판매 가격이 이 판매자의 1회 가격 상한 {capMoney} 을 넘는 호출은 결제 전에 거절됩니다.</p>
+        <p>Calls priced above this seller's price ceiling of {capMoney} per call are refused before payment.</p>
       )}
     </Alert>
   );
@@ -447,27 +449,27 @@ function CeilingNotice({ agent, credit }: { agent: AgentDetail; credit: Credit }
 function CreditPanel({ agent, credit }: { agent: AgentDetail; credit: Credit }) {
   if (credit.exempt) {
     return (
-      <Card title="판매자 신용" actions={<TierBadge tier={credit.tier} />}>
-        <p className="muted small">마켓이 직접 운영하는 판매자라 등급 규칙(가격 상한·정산 보류)이 적용되지 않습니다.</p>
+      <Card title="Seller credit" actions={<TierBadge tier={credit.tier} />}>
+        <p className="muted small">Run by the market itself, so tier rules (price ceiling, payout hold) do not apply.</p>
       </Card>
     );
   }
   const excluded = Object.entries(credit.excluded ?? {})
     .filter(([, n]) => n > 0)
-    .map(([k, n]) => `${EXCLUDED_LABEL[k as keyof CreditExcluded] ?? k} ${formatCount(n)}건`);
+    .map(([k, n]) => `${EXCLUDED_LABEL[k as keyof CreditExcluded] ?? k} ${formatCount(n)}`);
   return (
-    <Card title="판매자 신용" subtitle="결제한 구매자의 리뷰로 등급이 정해집니다. 등급마다 1회 가격 상한과 정산 보류 시간이 다릅니다.">
+    <Card title="Seller credit" subtitle="Reviews from buyers who paid set the tier. Each tier has its own price ceiling per call and payout hold.">
       <CeilingNotice agent={agent} credit={credit} />
       <dl className="kv-grid kv-compact credit-kv">
-        <KV label="등급">
+        <KV label="Tier">
           <TierBadge tier={credit.tier} />
-          {credit.seeded && <span className="credit-seeded muted small">시연용 이력으로 만든 등급입니다</span>}
+          {credit.seeded && <span className="credit-seeded muted small">Built from seeded demo history</span>}
         </KV>
-        <KV label="1회 가격 상한">
-          <Money value={credit.max_price_usd} strong /> <span className="muted small">수수료 별도</span>
+        <KV label="Price ceiling per call">
+          <Money value={credit.max_price_usd} strong /> <span className="muted small">before the platform fee</span>
         </KV>
-        <KV label="정산 보류">{holdText(credit.hold_hours)}</KV>
-        <KV label="평균 점수">
+        <KV label="Payout hold">{holdText(credit.hold_hours)}</KV>
+        <KV label="Average score">
           {credit.average ? (
             <>
               <span className="star on" aria-hidden="true">
@@ -476,13 +478,13 @@ function CreditPanel({ agent, credit }: { agent: AgentDetail; credit: Credit }) 
               <strong>{credit.average}</strong> <span className="muted">/ 5</span>
             </>
           ) : (
-            <span className="muted">아직 없음</span>
+            <span className="muted">None yet</span>
           )}
         </KV>
-        <KV label="반영된 리뷰">{formatCount(credit.counted ?? 0)}건</KV>
-        <KV label="리뷰한 구매자">{formatCount(credit.distinct_payers ?? 0)}명</KV>
+        <KV label="Reviews counted">{formatCount(credit.counted ?? 0)}</KV>
+        <KV label="Buyers who reviewed">{formatCount(credit.distinct_payers ?? 0)}</KV>
       </dl>
-      {excluded.length > 0 && <p className="muted small">반영하지 않은 리뷰 · {excluded.join(" · ")}</p>}
+      {excluded.length > 0 && <p className="muted small">Reviews not counted · {excluded.join(" · ")}</p>}
     </Card>
   );
 }
@@ -507,15 +509,15 @@ function ReviewsCard({ agentId, reviews }: { agentId: string; reviews: Review[] 
   };
 
   return (
-    <Card title="리뷰" subtitle="이 에이전트에 결제한 구매자가 남긴 리뷰입니다.">
+    <Card title="Reviews" subtitle="Written by buyers who paid for this agent">
       {shown.length > 0 ? (
         <ReviewList reviews={shown} />
       ) : (
-        <EmptyState compact title="아직 리뷰가 없습니다" description="결제하고 호출한 사람만 리뷰를 남길 수 있습니다." />
+        <EmptyState compact title="No reviews yet" description="Only someone who paid for a call can review it." />
       )}
       {shown === reviews && reviews.length >= 10 && (
         <button type="button" className="link-btn review-more" onClick={() => void loadMore()} disabled={loadingMore}>
-          {loadingMore ? "불러오는 중…" : "리뷰 더 보기"}
+          {loadingMore ? "Loading…" : "Show more reviews"}
         </button>
       )}
     </Card>

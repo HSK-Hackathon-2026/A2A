@@ -1,21 +1,23 @@
-"""형식 변환·추출 — CSV ↔ JSON 변환, 영수증 문장에서 금액과 날짜 추출.
+"""Format conversion and extraction — CSV ↔ JSON, and amounts and dates out of receipt text.
 
-입력
+Input
   op    csv_to_json | json_to_csv | extract
-  text  (csv_to_json, extract) 원문
-  rows  (json_to_csv) 객체 배열
-출력
+  text  (csv_to_json, extract) the source text
+  rows  (json_to_csv) an array of objects
+Output
   csv_to_json → {rows, columns, count}
   json_to_csv → {csv, columns, count}
   extract     → {amounts: [{value, currency, raw}], dates: [YYYY-MM-DD], total_by_currency}
 
-같은 입력에는 항상 같은 출력이 나온다. 금액은 문자열(소수 그대로)로 돌려준다.
+The same input always gives the same output. Amounts are returned as strings, decimals kept as written.
 """
 import csv
 import io
 import re
 from decimal import Decimal, InvalidOperation
 
+# currency words and date units as receipts write them. The Korean ones here and in the patterns below are
+# data to match, not text shown to anyone
 CURRENCY = {"원": "KRW", "₩": "KRW", "krw": "KRW", "$": "USD", "usd": "USD", "달러": "USD", "usdc": "USDC",
             "usdt": "USDT", "hsk": "HSK", "eth": "ETH", "€": "EUR", "eur": "EUR", "¥": "JPY", "엔": "JPY"}
 _NUM = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
@@ -44,7 +46,7 @@ def _csv_to_json(text):
 
 def _json_to_csv(rows):
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
-        return {"error": "rows 는 객체 배열이어야 합니다"}
+        return {"error": "rows must be an array of objects"}
     columns = []
     for r in rows:
         for k in r:
@@ -91,4 +93,4 @@ def run(input):
         return _json_to_csv(input.get("rows"))
     if op == "extract":
         return _extract(str(input.get("text", "")))
-    return {"error": "op 는 csv_to_json, json_to_csv, extract 중 하나입니다"}
+    return {"error": "op must be one of csv_to_json, json_to_csv, extract"}

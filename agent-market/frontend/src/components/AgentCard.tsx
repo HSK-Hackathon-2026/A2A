@@ -38,7 +38,10 @@ export function AgentCard({ agent }: { agent: AgentSummary }) {
         {agent.status !== "active" && <Badge tone="danger">Inactive</Badge>}
         {credit && <TierBadge tier={credit.tier} seeded={!credit.exempt && !!credit.seeded} />}
         {rated && (
-          <span className="card-rating" title={`리뷰 평균 ${rated.average}점 · 반영된 리뷰 ${formatCount(rated.counted)}건`}>
+          <span
+            className="card-rating"
+            title={`Review average ${rated.average} · ${formatCount(rated.counted)} ${rated.counted === 1 ? "review" : "reviews"} counted`}
+          >
             <span className="star on" aria-hidden="true">
               ★
             </span>{" "}

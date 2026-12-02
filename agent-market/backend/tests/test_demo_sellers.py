@@ -55,7 +55,7 @@ def test_every_demo_agent_passes_the_code_policy_and_runs_its_sample_in_the_sand
             assert check_code(code) == [], a["id"]
             out = asyncio.run(run_python_agent(code, a["sample"]))
             assert out["ok"], (a["id"], out)
-    assert all((EXAMPLES / a["file"]).read_text(encoding="utf-8").startswith('"""[시연용]')
+    assert all((EXAMPLES / a["file"]).read_text(encoding="utf-8").startswith('"""[demo]')
                for s in SELLERS if s.get("fixture") for a in s["agents"])  # fixtures say what they are
 
 
@@ -76,7 +76,7 @@ def test_sign_explainer_says_who_gets_how_much_until_when():
 def test_sign_explainer_flags_what_drains_a_wallet():
     run = load("sign_explainer").run
     unlimited = run({"typed_data": permit2(2 ** 256 - 1, NOW + 400 * 86400), "now": NOW})
-    assert unlimited["verdict"] == "danger" and unlimited["amount"] == "무제한"
+    assert unlimited["verdict"] == "danger" and unlimited["amount"] == "unlimited"
     assert codes(unlimited) == {"UNLIMITED_AMOUNT", "VERY_LONG_VALIDITY", "UNKNOWN_SPENDER"}
     modest = run({"typed_data": permit2(1_000_000, NOW + 300), "now": NOW, "known_spenders": [TREASURY]})
     assert (modest["verdict"], modest["risks"]) == ("ok", [])
@@ -150,11 +150,14 @@ def test_format_convert_round_trips_and_extracts_amounts_and_dates():
                      "columns": ["name", "amount"], "count": 2}
     back = run({"op": "json_to_csv", "rows": table["rows"]})
     assert back["csv"] == 'name,amount\nA,1\n"B, Inc",2.50\n' and back["count"] == 2
+    # a Korean receipt on purpose: the currency words and the year-month-day form are what the extractor must read
     got = run({"op": "extract", "text": "2026-11-28 강남점 아메리카노 4,500원, 배송비 $3.20, 2026년 12월 1일 환불 1,000원 그리고 12.5 USDC"})
     assert got["amounts"] == [{"value": "4500", "currency": "KRW", "raw": "4,500원"}, {"value": "3.20", "currency": "USD", "raw": "$3.20"},
                               {"value": "1000", "currency": "KRW", "raw": "1,000원"}, {"value": "12.5", "currency": "USDC", "raw": "12.5 USDC"}]
     assert got["dates"] == ["2026-11-28", "2026-12-01"]
     assert got["total_by_currency"] == {"KRW": "5500", "USD": "3.20", "USDC": "12.5"}
+    listed = run(next(a["sample"] for s in SELLERS for a in s["agents"] if a["id"] == "format-convert"))
+    assert (listed["total_by_currency"], listed["dates"]) == ({"KRW": "4500", "USD": "3.20"}, ["2026-11-28"])  # the sample on show
     assert "error" in run({"op": "nope"}) and "error" in run({"op": "json_to_csv", "rows": "x"})
 
 
@@ -254,7 +257,7 @@ def test_real_sellers_answer_and_fixtures_are_caught(stack):
     assert call("fee-calculator", {"op": "fee", "amount": "1.00", "rate_bps": 250})["result"]["fee"] == "0.025000"
     wrong = call("quick-sum", {"numbers": [10, 20, 30]})
     assert wrong["status"] == "succeeded" and wrong["result"]["sum"] == 30   # paid for, and wrong
-    r = demo.post("/api/v1/me/reviews", json={"invocation_id": wrong["invocation_id"], "score": 1, "reason": "합계가 60이어야 하는데 30이 왔다"})
+    r = demo.post("/api/v1/me/reviews", json={"invocation_id": wrong["invocation_id"], "score": 1, "reason": "The sum should be 60 but 30 came back"})
     assert r.status_code == 201 and r.json()["status"] == "recorded"
     pricey = demo.post("/api/v1/agents/premium-report/invoke", json={"input": {"topic": "x"}})
     assert pricey.status_code == 403 and pricey.json()["code"] == "OVER_CREDIT_CAP"   # stopped before any payment

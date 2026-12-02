@@ -53,45 +53,47 @@ def review_to_sign(ticket: dict[str, Any], *, payer: str, invocation_id: str, sc
         want_seller, want_tx = str(bought["seller"]).lower(), str(bought["payment_tx"]).lower()
         want_chain, paid = int(bought["payment_chain_id"]), to_units(str(bought["paid_usd"]), 6)
         if not (re.fullmatch(r"0x[0-9a-f]{40}", want_seller) and re.fullmatch(r"0x[0-9a-f]{64}", want_tx) and paid > 0):
-            raise ValueError("형식이 맞지 않습니다")
+            raise ValueError("malformed value")
     except (KeyError, ValueError, TypeError, ArithmeticError) as e:
-        return None, [f"내 구매 기록(판매자 주소·결제 거래·체인·낸 금액)이 없어 대조할 수 없습니다: {e}"], {}
+        return None, ["No usable purchase record of the buyer's own (seller address, payment transaction, chain, "
+                      f"amount paid) to compare the review with: {e}"], {}
     if chain_id is None or chain_domain is None or eas_nonce is None:
-        return None, ["리뷰 체인의 노드에 물어볼 수 없어 서명하지 않습니다"], {}
+        return None, ["The review chain's node did not answer, so nothing is signed"], {}
     if chain_id not in {n["chain_id"] for n in REVIEW_NETWORKS.values()}:
-        return None, [f"체인 {chain_id} 은 리뷰를 적는 체인이 아닙니다"], {}
+        return None, [f"Chain {chain_id} is not a chain reviews are recorded on"], {}
     if chain_domain != eas_domain(chain_id):
-        return None, ["이 체인의 EAS 서명 도메인이 예상과 다릅니다"], {}
+        return None, ["The EAS signing domain on this chain is not the expected one"], {}
     try:
         raw = bytes.fromhex(str(ticket.get("data") or "").removeprefix("0x"))
         review = decode_review(raw)
         ref = payment_ref(invocation_id)
         nonce, deadline = int(ticket["nonce"]), int(ticket["deadline"])
     except (ValueError, KeyError, TypeError) as e:
-        return None, [f"마켓이 준 서명 대상을 읽을 수 없습니다: {e}"], {}
+        return None, [f"The ticket from the market could not be read: {e}"], {}
     if review["payer"].lower() != payer.lower():
-        reasons.append(f"결제한 지갑이 내 지갑이 아닙니다: {review['payer']}")
+        reasons.append(f"The paying wallet is not the buyer's wallet: {review['payer']}")
     if review["payment_ref"] != "0x" + ref.hex():
-        reasons.append("다른 결제의 리뷰입니다")
+        reasons.append("The review is for another payment")
     if review["score"] != score:
-        reasons.append(f"점수가 내가 준 것과 다릅니다: {review['score']} (내 점수 {score})")
+        reasons.append(f"The score differs from the one the buyer gave: {review['score']} (buyer's score {score})")
     if review["reason_hash"] != "0x" + keccak(text=reason).hex():
-        reasons.append("리뷰 글이 내가 쓴 것과 다릅니다")
+        reasons.append("The review text differs from what the buyer wrote")
     if review["seller"].lower() == payer.lower():
-        reasons.append("판매자가 내 지갑입니다")
+        reasons.append("The seller is the buyer's own wallet")
     if review["seller"].lower() != want_seller:
-        reasons.append(f"판매자 주소가 내가 살 때 본 주소가 아닙니다: {review['seller']}")
+        reasons.append(f"The seller address is not the one shown at purchase: {review['seller']}")
     if review["payment_tx"].lower() != want_tx or review["payment_chain_id"] != want_chain:
-        reasons.append(f"결제 거래가 내 지갑의 결제 기록과 다릅니다: {review['payment_tx']} (chain {review['payment_chain_id']})")
+        reasons.append("The payment transaction differs from the wallet's payment record: "
+                       f"{review['payment_tx']} (chain {review['payment_chain_id']})")
     if not 0 < review["amount_micros"] <= paid:
-        reasons.append(f"금액이 내가 낸 것보다 큽니다: {review['amount_micros'] / 1e6:g} USD")
+        reasons.append(f"The amount is more than was paid: {review['amount_micros'] / 1e6:g} USD")
     schema = schema_uid(REVIEW_SCHEMA, resolver)
     if str(ticket.get("schema") or "").lower() != schema:
-        reasons.append("마켓이 내민 스키마가 정책에 적힌 리뷰 컨트랙트의 것이 아닙니다")
+        reasons.append("The schema the market presented is not that of the review contract named in the policy")
     if nonce != eas_nonce:
-        reasons.append(f"EAS 순번이 체인과 다릅니다: 마켓 {nonce}, 체인 {eas_nonce}")
+        reasons.append(f"The EAS nonce differs from the chain's: market {nonce}, chain {eas_nonce}")
     if not now < deadline <= now + MAX_AHEAD:
-        reasons.append("서명 기한이 지났거나 너무 멉니다")
+        reasons.append("The signing deadline has passed or is too far ahead")
     gate = signer_of(voucher_digest(review["facts"], resolver, chain_id), review["voucher"])
     digest = attest_digest(chain_id=chain_id, attester=payer, schema=schema, recipient=review["seller"], data=raw,
                            nonce=eas_nonce, deadline=deadline)
@@ -103,5 +105,5 @@ def sign_with_key_file(digest: bytes, key_file: str | Path, payer: str) -> str:
     payer's signs nothing."""
     key = json.loads(Path(key_file).read_text(encoding="utf-8"))["key"]
     if Account.from_key(key).address.lower() != payer.lower():
-        raise ValueError("키 파일이 결제 지갑의 것이 아닙니다")
+        raise ValueError("The key file is not the paying wallet's")
     return signature_hex(sign_digest(key, digest))

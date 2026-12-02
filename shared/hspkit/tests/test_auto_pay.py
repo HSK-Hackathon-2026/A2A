@@ -66,10 +66,10 @@ def test_the_policy_file_is_read_strictly(tmp_path):
 
 def test_addresses_nobody_should_pay():
     assert screen_address(PAYEE, [PAYEE]) is None and screen_address(PAYER, [PAYEE]) is None
-    assert "0 주소" in screen_address("0x" + "00" * 20, [])
-    assert "예약" in screen_address("0x" + "00" * 19 + "09", [])
-    assert "소각" in screen_address("0x" + "00" * 18 + "dEaD", [])
-    assert "포이즈닝" in screen_address(LOOKALIKE, [PAYEE])  # the ends match, the address does not
+    assert "zero address" in screen_address("0x" + "00" * 20, [])
+    assert "reserved system address" in screen_address("0x" + "00" * 19 + "09", [])
+    assert "burn address" in screen_address("0x" + "00" * 18 + "dEaD", [])
+    assert "address poisoning" in screen_address(LOOKALIKE, [PAYEE])  # the ends match, the address does not
     assert screen_address("0x1234", []) and screen_address(None, [])
 
 
@@ -78,13 +78,13 @@ def test_the_seller_is_looked_at_before_anything_is_ordered(tmp_path):
     good = {"tier": "SILVER", "counted": 13, "average": "4.75"}
     assert seller_ok(p, good, "0.011") is None
     assert seller_ok(p, None, "0.011") is None and seller_ok(p, {"exempt": True}, "0.011") is None  # the market's own
-    assert "넘습니다" in seller_ok(p, good, "0.06")
+    assert "per-payment limit of $0.05" in seller_ok(p, good, "0.06")
     assert "RESTRICTED" in seller_ok(p, {"tier": "RESTRICTED", "counted": 5, "average": "1.2"}, "0.01")
-    assert "낮습니다" in seller_ok(p, {"tier": "BRONZE", "counted": 4, "average": "3.1"}, "0.01")
+    assert "below the policy minimum 3.5" in seller_ok(p, {"tier": "BRONZE", "counted": 4, "average": "3.1"}, "0.01")
     assert seller_ok(p, {"tier": "NEW", "counted": 2, "average": "1.0"}, "0.01") is None  # too few reviews to judge by
-    assert "리뷰가 없는" in seller_ok(p, {"tier": "NEW", "counted": 0, "average": "0"}, "0.03")
+    assert "no reviews" in seller_ok(p, {"tier": "NEW", "counted": 0, "average": "0"}, "0.03")
     assert seller_ok(p, {"tier": "NEW", "counted": 0, "average": "0"}, "0.02") is None
-    assert "알 수 없습니다" in seller_ok(p, {"tier": "DIAMOND"}, "0.01")
+    assert "Unknown seller tier" in seller_ok(p, {"tier": "DIAMOND"}, "0.01")
     strict = policy(tmp_path, min_tier="SILVER")
     assert "BRONZE" in seller_ok(strict, {"tier": "BRONZE", "counted": 9, "average": "5"}, "0.01")
 
@@ -94,22 +94,22 @@ def test_what_the_wallet_signs_by_itself(tmp_path):
     assert decide(p, "sign", facts(), zero) is None
     assert decide(p, "submit", facts(final_verified=True), zero) is None
     refused = {
-        "경고": facts(warnings=["[FEE_HIGH] 수수료가 높습니다"]),
-        "팀 이름": facts(merchant_name="Call 0f Agents"),
-        "정책에 없는 받는 주소": facts(pay_to=PAYER, signed_to=PAYER),
-        "포이즈닝": facts(pay_to=LOOKALIKE, signed_to=LOOKALIKE),
-        "서명에 들어가는 주소": facts(signed_to=PAYER),
-        "넘습니다": facts(token_amount="0.060000 USDC"),
-        "읽을 수 없습니다": facts(token_amount="lots"),
+        "raised warnings": facts(warnings=["[FEE_HIGH] The fee is high"]),
+        "Team name not in the policy": facts(merchant_name="Call 0f Agents"),
+        "Recipient address not in the policy": facts(pay_to=PAYER, signed_to=PAYER),
+        "address poisoning": facts(pay_to=LOOKALIKE, signed_to=LOOKALIKE),
+        "address in the signature": facts(signed_to=PAYER),
+        "per-payment limit of $0.05": facts(token_amount="0.060000 USDC"),
+        "amount cannot be read": facts(token_amount="lots"),
     }
     for word, f in refused.items():
         assert word in decide(p, "sign", f, zero), word
-    assert "넘습니다" in decide(p, "sign", facts(amount_usd="0.06"), zero)  # what was asked counts too, not only what moves
-    assert "24시간" in decide(p, "sign", facts(), Decimal("0.19"))
+    assert "per-payment limit of $0.05" in decide(p, "sign", facts(amount_usd="0.06"), zero)  # what was asked counts too, not only what moves
+    assert "24 h limit" in decide(p, "sign", facts(), Decimal("0.19"))
     assert decide(p, "sign", facts(), Decimal("0.18")) is None
-    assert "확인이 없습니다" in decide(p, "submit", facts(), zero)  # nobody compared what is submitted with what was signed
-    assert "모르는 단계" in decide(p, "pay", facts(), zero)
-    assert "지갑" in decide(p, "sign", facts(payer=PAYEE), zero)  # the policy is one wallet's, not whoever holds the file
+    assert "No confirmation" in decide(p, "submit", facts(), zero)  # nobody compared what is submitted with what was signed
+    assert "Unknown step" in decide(p, "pay", facts(), zero)
+    assert "belongs to wallet" in decide(p, "sign", facts(payer=PAYEE), zero)  # the policy is one wallet's, not whoever holds the file
 
 
 def test_domain_separator_is_the_one_sepolia_usdc_reports():
@@ -126,17 +126,17 @@ def test_the_chain_is_asked_before_signing():
     node = FakeChainNode(DOMAIN)
     assert ask(node) == []
     node.chain = 1
-    assert "노드가 아니거나" in ask(node)[0]
+    assert "not a node of the payment chain" in ask(node)[0]
     node.chain, node.domain = 11155111, {**DOMAIN, "name": "USD Coin"}  # a contract that is not the token we sign for
-    assert any("도메인과 다릅니다" in r for r in ask(node))
+    assert any("differs from the domain" in r for r in ask(node))
     node.domain = DOMAIN
     node.frozen = {PAYEE.lower()}
-    assert any("동결한 주소" in r and "받는 주소" in r for r in ask(node))
+    assert any("frozen by the token issuer" in r and "recipient address" in r for r in ask(node))
     node.frozen = set()
     node.spend(PAYER, "0x" + "ab" * 32)
-    assert any("이미 쓰였습니다" in r for r in ask(node))  # a quote that hands back a number already spent
+    assert any("already been used" in r for r in ask(node))  # a quote that hands back a number already spent
     node.used, node.balance = set(), 11_003
-    assert any("잔액이 모자랍니다" in r for r in ask(node))
+    assert any("balance is too low" in r for r in ask(node))
     node.balance, node.down = 40_000_000, True
     assert ask(node) != []  # no answer is a reason, not a pass
 
@@ -164,11 +164,11 @@ def test_the_seller_is_judged_by_the_review_contract_not_by_the_markets_word(tmp
     view = ChainView("https://reviews.test", transport=node.transport)
     record = asyncio.run(view.review_record(resolver, seller))
     assert record == (5, Decimal("4.6")) and seller_chain_reason(p, record, 5, "0.04") is None
-    assert "체인에는 5건뿐" in seller_chain_reason(p, record, 9, "0.01")       # the market claims records the chain lacks
-    assert "낮습니다" in seller_chain_reason(p, (4, Decimal("2.5")), 0, "0.01")  # whatever tier the market shows
-    assert "까지만" in seller_chain_reason(p, (1, Decimal("5")), 1, "0.03")      # few records: the small ceiling
+    assert "than the chain holds (5)" in seller_chain_reason(p, record, 9, "0.01")       # the market claims records the chain lacks
+    assert "below the policy minimum 3.5" in seller_chain_reason(p, (4, Decimal("2.5")), 0, "0.01")  # whatever tier the market shows
+    assert "paid at most $0.02" in seller_chain_reason(p, (1, Decimal("5")), 1, "0.03")      # few records: the small ceiling
     assert seller_chain_reason(p, (1, Decimal("5")), 1, "0.02") is None
-    assert "읽지 못했습니다" in seller_chain_reason(p, None, 0, "0.01")          # no answer is not a pass
+    assert "could not be read from the chain" in seller_chain_reason(p, None, 0, "0.01")          # no answer is not a pass
     assert asyncio.run(view.review_record("0x" + "77" * 20, seller)) is None      # another contract: no answer
     node.resolver_version = "1.0.0"  # the older contract: its counts were written by the market alone
     assert asyncio.run(view.review_record(resolver, seller)) is None

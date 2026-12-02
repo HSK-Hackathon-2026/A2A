@@ -15,7 +15,7 @@ STATE: dict = {}
 
 
 def register(c, name: str, price: str):
-    r = c.post("/api/v1/agents", json={"kind": "python", "name": name, "category": "테스트", "code": CODE,
+    r = c.post("/api/v1/agents", json={"kind": "python", "name": name, "category": "Test", "code": CODE,
                                        "pricing": {"model": "per_call", "price": price}, "sample_input": {"x": 1}})
     assert r.status_code == 201, r.text
     return r.json()["agent"]["id"]
@@ -49,7 +49,7 @@ def test_new_seller_cannot_charge_above_its_ceiling(stack):
     assert r.json()["credit"]["tier"] == "NEW"
     res = STATE["demo"].post("/api/v1/me/calls", json={"agent_id": pricey, "input": {"x": 1}, "wait": True}).json()
     assert res["status"] != "succeeded" and not res.get("receipt")  # no order was created, nothing was paid
-    assert "상한" in (res.get("error") or "")  # and the buyer is told why
+    assert "over the ceiling" in (res.get("error") or "")  # and the buyer is told why
     # the ceiling is on the price the seller lists: exactly $1.00 is allowed although the fee comes on top
     edge = register(STATE["provider"], "Rep Edge", "1.00")
     assert STATE["demo"].post(f"/api/v1/agents/{edge}/invoke", json={"input": {"x": 1}}).status_code == 402
@@ -61,7 +61,7 @@ def test_only_the_payer_reviews_a_paid_call_and_only_once(stack):
     demo, provider = STATE["demo"], STATE["provider"]
     inv = call(demo, STATE["echo"])["invocation_id"]
     STATE["inv1"] = inv
-    good = {"invocation_id": inv, "score": 5, "reason": "입력을 그대로 돌려줬다"}
+    good = {"invocation_id": inv, "score": 5, "reason": "It returned the input as it was"}
     stranger = provider.post("/api/v1/me/reviews", json=good)  # the seller praises itself
     assert "REVIEW_NOT_PAYER" in codes(stranger)
     assert demo.get("/api/v1/auth/me").json()["user"]["wallet_address"].lower() not in stranger.text.lower()
@@ -77,7 +77,7 @@ def test_only_the_payer_reviews_a_paid_call_and_only_once(stack):
 def test_seller_buying_from_itself_earns_no_review(stack):
     provider = STATE["provider"]
     inv = call(provider, STATE["echo"])["invocation_id"]  # the provider pays its own agent
-    r = provider.post("/api/v1/me/reviews", json={"invocation_id": inv, "score": 5, "reason": "최고"})
+    r = provider.post("/api/v1/me/reviews", json={"invocation_id": inv, "score": 5, "reason": "The best"})
     assert r.status_code == 403 and "REVIEW_SELF_DEALING" in codes(r)
     assert STATE["demo"].get(f"/api/v1/agents/{STATE['echo']}").json()["credit"]["counted"] == 1
 
@@ -105,7 +105,7 @@ def test_program_with_an_api_token_is_an_agent_whatever_fields_it_fills_in(stack
     token = demo.post("/api/v1/me/tokens", json={"label": "reviewer"}).json()["token"]
     bot = httpx.Client(base_url=stack["market"].url, timeout=60, headers={"Authorization": f"Bearer {token}"})
     inv = call(demo, STATE["echo"], 5)["invocation_id"]
-    r = bot.post("/api/v1/me/reviews", json={"invocation_id": inv, "score": 5, "reason": "빠르고 정확했다"})
+    r = bot.post("/api/v1/me/reviews", json={"invocation_id": inv, "score": 5, "reason": "Fast and accurate"})
     assert r.status_code == 201 and r.json()["source"] == "agent" and r.json()["status"] == "recorded"
     assert demo.get(f"/api/v1/agents/{STATE['echo']}").json()["credit"]["counted"] == 3
     # the operator can withdraw a recorded review (one that turned out to be part of an attack)
@@ -124,12 +124,12 @@ def test_new_sellers_earnings_are_held_then_released_and_bad_reviews_hold_them_b
     assert all(s["provider_id"] != pid for s in settled)  # nothing is paid to the new seller inside the hold
 
     bad = call(demo, STATE["echo"], 3)["invocation_id"]
-    r = demo.post("/api/v1/me/reviews", json={"invocation_id": bad, "score": 1, "reason": "결과가 비어 있었다"})
+    r = demo.post("/api/v1/me/reviews", json={"invocation_id": bad, "score": 1, "reason": "The result was empty"})
     assert r.status_code == 201
     # an honest complaint that asks for the money back reads like a payment instruction, so a human looks at it
     # first. Its payment is kept back all the same.
     angry = call(demo, STATE["echo"], 4)["invocation_id"]
-    r = demo.post("/api/v1/me/reviews", json={"invocation_id": angry, "score": 1, "reason": "환불해 주세요. 결과가 엉터리였다"})
+    r = demo.post("/api/v1/me/reviews", json={"invocation_id": angry, "score": 1, "reason": "Please refund my payment. The result was nonsense"})
     assert r.status_code == 201 and r.json()["status"] == "held"
 
     rep = stack["app"].state.market.reputation

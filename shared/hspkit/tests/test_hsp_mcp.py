@@ -111,7 +111,7 @@ def test_ip_not_allowlisted_is_reported_clearly():
         async with HspMcpClient("https://fake.hsp/", transport=fake.transport) as c:
             with pytest.raises(HspMcpError) as e:
                 await c.get_chain_config()
-            assert e.value.code == 403 and e.value.kind == "http" and "허용 목록" in str(e.value)
+            assert e.value.code == 403 and e.value.kind == "http" and "allow list" in str(e.value)
     asyncio.run(run())
 
 
@@ -264,14 +264,14 @@ def test_decline_at_submit_sends_nothing_and_reports_the_live_signature():
     rig.answers["submit"] = False
     res = asyncio.run(rig.run())
     assert res.outcome == "declined" and len(rig.signed) == 1 and rig.fake.submitted == []
-    assert res.signed_until == int(rig.signed[0]["message"]["validBefore"]) and "다시 결제하지" in res.reason
+    assert res.signed_until == int(rig.signed[0]["message"]["validBefore"]) and "Do not pay again" in res.reason
 
 
 def test_order_with_a_live_signature_from_an_earlier_run_is_not_signed_again():
     rig = Rig()
     alive = int(rig.clock().timestamp()) + 1800  # an earlier run signed; that signature has 30 minutes left
     res = asyncio.run(rig.run(prior_signed_until=alive))
-    assert res.outcome == "failed" and "아직" in res.reason and rig.signed == [] and rig.asked == []
+    assert res.outcome == "failed" and "still valid" in res.reason and rig.signed == [] and rig.asked == []
     assert "prepare_payment" not in rig.fake.calls
 
     rig = Rig()
@@ -286,7 +286,7 @@ def test_lost_finalize_reply_is_unknown_because_the_server_may_hold_the_signatur
     rig = Rig()
     rig.fake.inject["finalize_payment"] = fault
     res = asyncio.run(rig.run())
-    assert res.outcome == "unknown" and res.signed_until and "다시 결제하지" in res.reason
+    assert res.outcome == "unknown" and res.signed_until and "Do not pay again" in res.reason
     assert len(rig.signed) == 1 and rig.fake.submitted == [] and steps(rig) == ["sign"]
 
 
@@ -303,7 +303,7 @@ def test_slow_submit_approval_does_not_resign_while_the_first_signature_lives():
     rig = Rig()
     rig.on_ask = lambda step: rig.clock.advance(400) if len(rig.asked) == 2 else None  # quote gone, signature not
     res = asyncio.run(rig.run())
-    assert res.outcome == "failed" and "아직" in res.reason
+    assert res.outcome == "failed" and "still valid" in res.reason
     assert len(rig.fake.signatures) == 1 and rig.fake.submitted == [] and steps(rig) == ["sign", "submit"]
 
 
@@ -321,7 +321,7 @@ def test_server_claiming_expiry_does_not_get_a_second_live_signature():
     rig = Rig()
     rig.fake.expire_next_submit = True  # "30043" although the quote is still valid
     res = asyncio.run(rig.run())
-    assert res.outcome == "failed" and "아직" in res.reason
+    assert res.outcome == "failed" and "still valid" in res.reason
     assert len(rig.fake.signatures) == 1 and rig.fake.submitted == [] and steps(rig) == ["sign", "submit"]
 
 
@@ -416,7 +416,7 @@ def test_wallet_that_fails_to_sign_leaves_no_signature_behind():
 
     rig.sign = broken
     res = asyncio.run(rig.run())
-    assert res.outcome == "failed" and "서명하지 못했습니다" in res.reason and res.signed_until is None
+    assert res.outcome == "failed" and "Could not sign" in res.reason and res.signed_until is None
     assert rig.fake.signatures == [] and "finalize_payment" not in rig.fake.calls
 
 
@@ -491,7 +491,7 @@ def test_connection_error_after_signing_is_never_reported_as_failed(tool, submit
 def test_payment_credited_to_another_team_is_flagged():
     rig = Rig(attribution=False)
     res = asyncio.run(rig.run())
-    assert res.outcome == "settled" and res.attribution_verified is False and "팀 귀속" in res.reason
+    assert res.outcome == "settled" and res.attribution_verified is False and "Team attribution" in res.reason
 
 
 def test_server_rejects_a_signature_from_another_key():

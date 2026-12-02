@@ -90,7 +90,7 @@ def test_the_digest_the_buyer_signs_is_what_a_wallet_hashes_from_the_typed_data(
 
 
 def test_review_data_is_eleven_static_words_and_round_trips():
-    f = facts(amount_usd="1.000201", score=4, reason="정확했다")
+    f = facts(amount_usd="1.000201", score=4, reason="Accurate — every source was cited")
     voucher = sign_digest(GATE_KEY, voucher_digest(f, RESOLVER, 133))
     data = review_data(f, voucher)
     assert len(data) == REVIEW_DATA_BYTES == 352  # ReviewResolver rejects any other length
@@ -98,7 +98,8 @@ def test_review_data_is_eleven_static_words_and_round_trips():
     assert r["payment_ref"] == "0x" + payment_ref("inv_1").hex() and r["amount_micros"] == 1_000_201 and r["score"] == 4
     assert r["payment_tx"] == TX and r["payment_chain_id"] == SEPOLIA  # where to look the payment up
     assert r["seller"].lower() == SELLER and r["payer"].lower() == PAYER
-    assert r["reason_hash"] == "0x" + keccak(text="정확했다").hex()  # the text itself is not on-chain
+    # the text itself is not on-chain
+    assert r["reason_hash"] == "0x" + keccak(text="Accurate — every source was cited").hex()
     assert r["facts"] == f and r["voucher"] == voucher
     assert signer_of(voucher_digest(r["facts"], RESOLVER, 133), r["voucher"]) == GATE
     for bad in (data[:-32], data + b"\x00" * 32, b""):

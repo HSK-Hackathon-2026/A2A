@@ -188,7 +188,7 @@ def review_attester() -> ReviewAttester | None:
         return None
     spec = REVIEW_NETWORKS.get(network or "")
     if not spec or not key_file:
-        log.warning("리뷰 체인 기록 꺼짐: REVIEW_ATTEST_NETWORK(%s) 과 REVIEW_ATTESTER_KEY_FILE 을 함께 정해야 합니다",
+        log.warning("On-chain review records off: REVIEW_ATTEST_NETWORK (%s) and REVIEW_ATTESTER_KEY_FILE must be set together",
                     "|".join(REVIEW_NETWORKS))
         return None
     deployment = os.environ.get("REVIEW_DEPLOYMENT_FILE") or ROOT.parent / "contracts" / "deployments" / f"{network}.json"
@@ -198,17 +198,18 @@ def review_attester() -> ReviewAttester | None:
         if chain_id.strip().isdigit() and url.strip().startswith("http"):
             rpcs[int(chain_id)] = url.strip()
         else:
-            log.warning("REVIEW_PAYMENT_RPCS 항목을 읽지 못했습니다(체인ID=URL 형식)")
+            log.warning("Could not read a REVIEW_PAYMENT_RPCS entry (expected chain_id=URL)")
     # a short wait: a transaction that is not seen at once is left as pending and looked at on later sweeps
     attester = ReviewAttester.from_files(deployment, key_file, os.environ.get("REVIEW_ATTEST_RPC") or spec["rpc"],
                                          payment_rpcs=rpcs, explorer=spec.get("explorer"), receipt_wait=20.0)
     if attester is None:
-        log.warning("리뷰 체인 기록 꺼짐: 배포 기록(%s) 또는 키 파일이 없거나, 스키마 등록 전이거나, 구매자 서명 방식 이전(v1) "
-                    "컨트랙트의 기록입니다", deployment)
+        log.warning("On-chain review records off: the deployment record (%s) or the key file is missing, the schema is "
+                    "not registered yet, or the record is of the earlier (v1) contract, from before buyer-signed "
+                    "reviews", deployment)
         return None
     relayer_files = [os.environ.get("HSK_RELAYER_KEY_FILE"), ROOT.parent / "hsp-gateway-sandbox" / ".secrets" / "hsk-relayer.json"]
     attester.shares_relayer_key = any(f and Path(f).resolve() == Path(key_file).resolve() for f in relayer_files)
-    log.info("리뷰 체인 기록 켜짐: %s resolver %s", network, attester.resolver)
+    log.info("On-chain review records on: %s resolver %s", network, attester.resolver)
     return attester
 
 
@@ -222,13 +223,13 @@ def mcp_rail(db: Database, market: Market) -> McpRail | None:
     token = find_token(os.environ.get("HSP_MCP_NETWORK", "sepolia"), os.environ.get("HSP_MCP_COIN", "USDC"))
     try:
         if not merchant or not pay_to or token is None or not token.stable:
-            raise ValueError("HSP_MCP_MERCHANT, HSP_MCP_PAY_TO 와 지원하는 달러 스테이블코인이 모두 필요합니다")
+            raise ValueError("HSP_MCP_MERCHANT, HSP_MCP_PAY_TO and a supported dollar stablecoin are all required")
         rail = McpRail(db, market, HspMcpClient, merchant=merchant, pay_to=pay_to, token=token,
                        confirmation=os.environ.get("HSP_MCP_CONFIRMATION", "payment-included"))
     except ValueError as e:
-        log.warning("HSP MCP 결제 경로 꺼짐: %s", e)
+        log.warning("HSP MCP payment rail off: %s", e)
         return None
-    log.info("HSP MCP 결제 경로 켜짐: %s → %s (%s %s)", merchant, pay_to, token.network, token.coin)
+    log.info("HSP MCP payment rail on: %s → %s (%s %s)", merchant, pay_to, token.network, token.coin)
     return rail
 
 
@@ -414,8 +415,9 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
             except (httpx.HTTPError, ValueError):
                 chain_mode = None
             if chain_mode != "simulated":
-                log.warning("리뷰 체인 기록 꺼짐: 기록자 키가 게이트웨이 relayer 키와 같습니다. 게이트웨이가 실제 체인에 "
-                            "거래를 보내는 동안에는 기록자 전용 키를 쓰세요 (REVIEW_ATTESTER_KEY_FILE)")
+                log.warning("On-chain review records off: the attester key is the gateway's relayer key. While the gateway "
+                            "sends transactions to a real chain, give the attester a key of its own "
+                            "(REVIEW_ATTESTER_KEY_FILE)")
                 reputation.attester = None
         await market.seed()
         sync_skills(mcp_server, backend)
@@ -473,7 +475,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         nothing changes (the browser sends that token only with requests that change something)."""
         user, ctx = auth.require(request), auth.context(request)
         if not ctx or not ctx.human or user.get("role") != "admin":
-            raise HTTPException(403, "운영자(admin)만 볼 수 있습니다")
+            raise HTTPException(403, "Only an operator (admin) can view this")
         return user
 
     def set_session(response: Response, token: str, csrf: str) -> None:
@@ -782,7 +784,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     async def hsp_order(agent_id: str, body: HspOrderIn, user: dict = Depends(actor)) -> JSONResponse:
         """Open an HSP order for one call. The buyer pays it from its own wallet, then redeems the result."""
         if app.state.mcp_rail is None:
-            raise HTTPException(409, "HSP MCP 결제 경로가 꺼져 있습니다")
+            raise HTTPException(409, "The HSP MCP payment rail is off")
         status, out = await app.state.mcp_rail.create(user, agent_id, body.input, body.payer)
         return JSONResponse(out, status_code=status)
 
@@ -790,7 +792,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     async def redeem(invocation_id: str, user: dict = Depends(actor)) -> JSONResponse:
         """The result of a call paid through HSP, once HSP reports that payment."""
         if app.state.mcp_rail is None:
-            raise HTTPException(409, "HSP MCP 결제 경로가 꺼져 있습니다")
+            raise HTTPException(409, "The HSP MCP payment rail is off")
         status, out = await app.state.mcp_rail.redeem(user, invocation_id)
         return JSONResponse(out, status_code=status)
 
@@ -850,7 +852,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         stuck one is started over. Retrying a stuck record sends a new transaction while the old one may still be
         waiting, so it has to be asked for."""
         if reputation.attester is None:
-            raise HTTPException(409, "리뷰 체인 기록이 꺼져 있습니다")
+            raise HTTPException(409, "On-chain review records are off")
         if retry:
             reputation.retry_attestation(review_id)
         await reputation.attest_pending(only=review_id)
@@ -861,10 +863,10 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         """The operator records or drops a review that was held for a human look (suspected steering text), or
         withdraws a recorded one."""
         if action not in ("accept", "drop"):
-            raise HTTPException(400, "action 은 accept 또는 drop 입니다")
+            raise HTTPException(400, "action must be accept or drop")
         out = reputation.decide(review_id, action == "accept")
         if out is None:
-            raise HTTPException(404, "처리할 수 있는 리뷰가 아닙니다")
+            raise HTTPException(404, "This review cannot be accepted or dropped")
         attest_soon()
         return out
 
@@ -882,14 +884,14 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
         elif action in ("sent", "not-sent"):  # the operator checked a refund the market could not follow itself
             status, out = await market.resolve_refund(invocation_id, action == "sent", user["username"])
         else:
-            raise HTTPException(400, "action 은 refund, release, sent, not-sent 중 하나입니다")
+            raise HTTPException(400, "action must be one of refund, release, sent, not-sent")
         return JSONResponse(out, status_code=status)
 
     @app.post("/api/v1/admin/settlements/{settlement_id}/{action}")
     async def resolve_settlement(settlement_id: str, action: str, user: dict = Depends(admin)) -> JSONResponse:
         """A settlement whose transfer the market could not follow: the operator says how it ended."""
         if action not in ("sent", "not-sent"):
-            raise HTTPException(400, "action 은 sent 또는 not-sent 입니다")
+            raise HTTPException(400, "action must be sent or not-sent")
         status, out = await market.resolve_settlement(settlement_id, action == "sent")
         return JSONResponse(out, status_code=status)
 
