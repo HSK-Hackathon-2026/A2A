@@ -723,6 +723,18 @@ class Guard:
                     f"{policy.max_signature_validity_sec}s")))
             if notes:
                 return False
+            # The budget holds what the wallet signs. HSP's quote is a little more than the agreed price on every
+            # payment (its dollar-to-token rate, and a fee when it charges one; check_quote lets it be up to
+            # Expected.max_fee_usd more), and that is what leaves the wallet. The limits were weighed against the
+            # agreed price; the totals the next payments are weighed against count the signed amount. Written at
+            # every signing step, so a second, lower quote does not leave the first one's amount held
+            agreed = to_decimal(d["amount_usd"])
+            try:
+                signing = to_decimal(str(facts["token_amount"]).split()[0])  # units of a USD stablecoin (check_quote)
+            except (KeyError, IndexError, ValueError, ArithmeticError):
+                signing = agreed
+            self.db.execute("UPDATE spend SET amount_usd = ? WHERE decision_id = ?",
+                            (fmt_amount(max(agreed, signing)), did))
             notes.append(Check(code="CHAIN_CHECK", name="Payment chain check", ok=True, detail=(
                 "Token contract, freeze lists, signature nonce and balance checked on the payment chain")))
             meta.update(nonce=facts.get("nonce"), token=facts.get("token_address"), chain_id=facts.get("chain_id"),
@@ -1098,7 +1110,12 @@ class Guard:
     async def _transfer_outcome(self, chain: Any, record: dict[str, Any], ok: bool | None) -> str | None:
         """Receipt → outcome. A reverted transaction does not prove nothing moved: an EIP-3009 authorization is
         public once it is in the pool, and anyone may submit it first, which makes ours revert while the money
-        moves under the other transaction. So the token contract is asked whether the authorization was used."""
+        moves under the other transaction. So the token contract is asked whether the authorization was used.
+
+        Reverted and unused is not yet "nothing moved" either: the reverted transaction carries the signed
+        authorization, and anyone may submit it again until ``validBefore`` (a balance that was short for one block,
+        a pause that was lifted). While it can still be used the answer is ``reverted_live`` and the transfer stays
+        open; it is ``reverted`` only once the authorization is dead."""
         if ok is True:
             return "included"
         if ok is None:
@@ -1106,29 +1123,41 @@ class Guard:
         auth = record.get("authorization") or {}
         try:
             used = await chain.authorization_used(record["token"], auth["from"], auth["nonce"])
-        except (ChainError, KeyError, ValueError):
+            dead = int(auth["validBefore"]) + CLOCK_MARGIN_SEC < int(now().timestamp())
+        except (ChainError, KeyError, ValueError, TypeError):
             return None  # cannot tell: stays unconfirmed, reconcile asks again
-        return "moved" if used else "reverted"
+        if used:
+            return "moved"
+        return "reverted" if dead else "reverted_live"
 
     def _finish_transfer(self, did: str, w: dict[str, Any], outcome: str | None) -> tuple[int, dict[str, Any]]:
-        """``outcome``: included | moved (the authorization was used by another transaction) | reverted | expired
-        (never included, and the authorization can no longer be used) | None (not known yet). A decision another
-        path already finished is left as it is."""
+        """``outcome``: included | moved (the authorization was used by another transaction) | reverted_live
+        (reverted, but the authorization can still be used by anyone) | reverted (reverted, and the authorization
+        expired unused) | expired (never included, and the authorization can no longer be used) | None (not known
+        yet). A decision another path already finished is left as it is."""
         d = self.decision_view(did)
         if d["execution_status"] not in ("executing", "unconfirmed"):
             return (502 if d["execution_status"] == "failed" else 200), d
         ref = (d.get("context") or {}).get("reference") or {}
         receipt = {"included": "included", "moved": "used_by_another_transaction", "reverted": "reverted",
-                   "expired": "expired", None: None}[outcome]
+                   "reverted_live": "reverted", "expired": "expired", None: None}[outcome]
         record = {**(d.get("payment") or {}), "receipt": receipt}
         if outcome is None:
             self.db.update("decisions", "id", did, {
                 "execution_status": "unconfirmed", "payment": dumps(record), "updated_at": iso_now(),
                 "error": "Sent; no receipt yet. Do not send again: the receipt is looked up later"})
             return 200, self.decision_view(did)
+        if outcome == "reverted_live":
+            # the budget stays reserved and nobody sends again: a second transfer now, and the first authorization
+            # submitted by its recipient before it expires, would pay twice
+            self.db.update("decisions", "id", did, {
+                "execution_status": "unconfirmed", "payment": dumps(record), "updated_at": iso_now(),
+                "error": "The transfer was included but reverted. Its authorization is public and stays usable until "
+                         "it expires, so this is not closed and nothing is sent again before then"})
+            return 200, self.decision_view(did)
         if outcome in ("reverted", "expired"):
             self._spend(w["id"], did, None, d["amount_usd"], "released")
-            error = ("The transfer was included but reverted, and its authorization is unused: nothing moved"
+            error = ("The transfer was included but reverted, and its authorization expired unused: nothing moved"
                      if outcome == "reverted" else
                      "The transfer was never included and its authorization expired unused: nothing moved")
             self.db.update("decisions", "id", did, {"execution_status": "failed", "payment": dumps(record),
@@ -1285,6 +1314,8 @@ class Guard:
                     outcome = "expired"  # never included, and it can never move money now
             except ChainError:
                 continue
+            if outcome == "reverted_live" and record.get("receipt") == "reverted":
+                continue  # already recorded as reverted and held; asked again until the authorization is dead
             if outcome is not None:
                 self._finish_transfer(d["id"], w, outcome)
 

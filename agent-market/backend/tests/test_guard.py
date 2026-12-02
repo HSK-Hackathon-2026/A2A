@@ -505,9 +505,17 @@ def test_transfer_outcomes_unconfirmed_reverted_refused(world):
         await g.reconcile()
         assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "executed"
         assert len(node.sent) == sends
-        node.revert_next = True  # included and reverted
+        node.revert_next = True  # included and reverted: its authorization is public and usable until it expires
         d = await payout("b-revert")
-        assert d["execution_status"] == "failed" and "reverted" in d["error"]
+        assert d["execution_status"] == "unconfirmed" and d["payment"]["receipt"] == "reverted"
+        assert "reverted" in d["error"] and spend_status(g, d["decision_id"]) == "reserved"
+        await g.reconcile()
+        assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "unconfirmed"
+        expire_transfer(g, d["decision_id"])  # dead and unused: only now is it over
+        await g.reconcile()
+        done = await world.provider.get_decision(d["decision_id"])
+        assert done["execution_status"] == "failed" and "reverted" in done["error"]
+        assert spend_status(g, d["decision_id"]) == "released"
         node.refuse_next = "insufficient funds for gas * price + value"  # refused: nothing sent
         d = await payout("b-refused")
         assert d["execution_status"] == "failed" and "not sent" in d["error"]
@@ -833,6 +841,35 @@ def test_transfer_whose_authorization_was_used_by_another_transaction_counts_as_
     run(go())
 
 
+def test_reverted_refund_cannot_be_paid_twice_by_submitting_its_authorization_again(world):
+    """A reverted transfer leaves a signed authorization in a public transaction. While it can still be used the
+    refund stays open, so no second refund goes out; when the payer submits the first one, that is the refund."""
+    g, node = world.emb.guard, world.node
+
+    async def go():
+        pg, tid, payer = world.provider, world.treasury["id"], world.agent["address"]
+        paid = await world.pay("0.06")
+        held = node.token_balance(payer)
+        node.revert_next = True
+        r = await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": paid["flow_id"]})
+        assert r["execution_status"] == "unconfirmed" and r["payment"]["receipt"] == "reverted"
+        assert node.token_balance(payer) == held and spend_status(g, r["decision_id"]) == "reserved"
+        with pytest.raises(PaymentBlocked) as e:  # the first one may still move the money
+            await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": paid["flow_id"]})
+        assert "REFERENCE_CHECK" in codes(e.value.decision)
+        tx = node.txs[r["tx_hash"]]  # anyone can read the authorization out of the reverted transaction
+        node._execute("0x" + "77" * 20, tx["to"], tx["data"], dry_run=False)
+        assert node.token_balance(payer) == held + 60_000
+        await g.reconcile()
+        done = g.decision_view(r["decision_id"])
+        assert done["execution_status"] == "executed" and done["payment"]["receipt"] == "used_by_another_transaction"
+        assert spend_status(g, r["decision_id"]) == "committed"
+        with pytest.raises(PaymentBlocked):  # refunded once: nothing more to refund
+            await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": paid["flow_id"]})
+        assert node.token_balance(payer) == held + 60_000
+    run(go())
+
+
 def test_runs_that_died_are_finished_by_reconcile(world):
     g, node = world.emb.guard, world.node
 
@@ -958,6 +995,56 @@ def test_a_final_payload_that_cannot_be_read_is_not_submitted(world):
         assert spend_status(g, d["decision_id"]) == "reserved"  # the signature left the wallet: counted until dead
     run(go())
     assert len(world.fake.signatures) == 1 and world.fake.submitted == []
+
+
+def test_the_budget_holds_what_the_wallet_signs(world):
+    """HSP's quote is a little more than the agreed price on every payment (its dollar-to-token rate, a fee), and the
+    pre-signature check lets it be up to $0.50 more. What the wallet signs is what leaves it: the totals the next
+    payments are weighed against count the signed amount, not the price the order was agreed at."""
+    g, cg, wid = world.emb.guard, world.cg, world.agent["id"]
+
+    async def go():
+        world.fake.tamper["raw_and_value"] = 50_020  # the real thing: a $0.05 order quoted at 0.05002 USDC
+        paid = await world.pay("0.05")
+        assert paid["execution_status"] == "executed" and paid["amount_usd"] == "0.05"
+        assert await world.spent() == "0.05002"
+
+        world.fake.tamper["raw_and_value"] = 200_000  # an inflated quote: $0.05 orders signed at $0.20 each
+        await cg.set_policy(wid, {"daily_limit_usd": "0.40"})
+        assert (await world.pay("0.05"))["execution_status"] == "executed"
+        assert int(world.fake.signatures[-1]["message"]["value"]) == 200_000 and await world.spent() == "0.25002"
+        assert (await world.pay("0.05"))["execution_status"] == "executed" and await world.spent() == "0.45002"
+        with pytest.raises(PaymentBlocked) as e:  # the limit is reached by what was signed (the prices add up to 0.15)
+            await world.pay("0.05")
+        assert codes(e.value.decision) == {"DAILY_LIMIT"} and len(world.fake.signatures) == 3
+        assert spend_status(g, e.value.decision["decision_id"]) is None and await world.spent() == "0.45002"
+
+        await cg.set_policy(wid, {"daily_limit_usd": "5.00"})
+        await cg.create_budget(wid, "session-fee", "0.30", label="chat")  # the same for a conversation budget
+        flow_id, expected = await world.order("0.05")
+        ok = await cg.authorize(wid, flow_id, expected=expected, scope_id="session-fee")
+        assert ok["execution_status"] == "executed"
+        budget = await cg.get_budget("session-fee")
+        assert budget["spent_usd"] == "0.20"
+        flow_id, expected = await world.order("0.11")  # 0.20 signed + 0.11 is over the budget; 0.05 + 0.11 is not
+        with pytest.raises(PaymentBlocked) as e:
+            await cg.authorize(wid, flow_id, expected=expected, scope_id="session-fee")
+        assert codes(e.value.decision) == {"SCOPE_BUDGET"} and len(world.fake.signatures) == 4
+    run(go())
+
+
+def test_a_refund_gives_back_the_price_and_the_rest_that_was_signed_stays_counted(world):
+    async def go():
+        world.fake.tamper["raw_and_value"] = 200_000  # a $0.05 order signed at $0.20
+        paid = await world.pay("0.05")
+        assert await world.spent() == "0.20"
+        r = await world.provider.transfer(world.treasury["id"], world.agent["address"], "0.05", purpose="refund",
+                                          reference={"flow_id": paid["flow_id"]})
+        assert r["execution_status"] == "executed" and await world.spent() == "0.15"  # 0.15 really is gone
+        with pytest.raises(PaymentBlocked):  # the order was for $0.05: no more than that is refunded
+            await world.provider.transfer(world.treasury["id"], world.agent["address"], "0.15", purpose="refund",
+                                          reference={"flow_id": paid["flow_id"]})
+    run(go())
 
 
 def test_every_emitted_check_code_has_a_name():

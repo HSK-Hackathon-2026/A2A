@@ -4,7 +4,8 @@
 The market's receiving address is its custodial treasury, so a refund (failed run) and a seller payout are EIP-3009
 authorizations signed with the treasury key and broadcast by the Spend Guard. A transfer counts as done only once its
 receipt is seen; one whose receipt has not come is never sent again and is finished when the chain shows it; one that
-reverted with its authorization unused moved nothing and is left to the operator (refund) or owed again (payout).
+reverted stays open while its authorization (public in the reverted transaction) can still be used, and only once
+that has expired unused did it move nothing: then it is left to the operator (refund) or owed again (payout).
 """
 import asyncio
 import time
@@ -12,6 +13,7 @@ from decimal import Decimal
 
 from conftest import login, usdc
 from hspkit.chain import SEL_TRANSFER_WITH_AUTHORIZATION, decode_transfer_with_authorization
+from hspkit.db import dumps
 from hspkit.hsp_mcp_fake import USDC
 
 STATE: dict = {}
@@ -32,6 +34,14 @@ def until(pred, timeout: float = 15.0):
             return v
         time.sleep(0.2)
     raise AssertionError("condition not reached")
+
+
+def expire_authorization(stack, decision_id: str) -> None:
+    """Move a treasury transfer's ``validBefore`` into the past (instead of waiting fifteen minutes)."""
+    g = stack["app"].state.guard.guard
+    rec = g.decision_view(decision_id)["payment"]
+    rec["authorization"]["validBefore"] = str(int(time.time()) - 300)
+    g.db.update("decisions", "id", decision_id, {"payment": dumps(rec)})
 
 
 def failing_call(x: int) -> dict:
@@ -129,23 +139,46 @@ def test_a_settlement_without_a_receipt_stays_settling_until_the_chain_shows_it(
     assert st["status"] == "executed" and st["tx_hash"] == labs["tx_hash"] and len(node.sent) == sent
 
 
-def test_a_reverted_transfer_moved_nothing(stack):
+def test_a_reverted_transfer_stays_open_until_its_authorization_is_dead(stack):
+    """The reverted transaction carries the signed authorization: until it expires anyone can submit it again. A
+    refund by hand or a second payout before then could pay twice, so neither is possible until it is dead."""
     node, market, admin = stack["chain"], STATE["market"], STATE["admin"]
     before = usdc(stack, STATE["wallet"])
     node.revert_next = True
     fail = failing_call(3)
-    assert fail["refund"]["status"] == "manual" and "nothing moved" in fail["refund"]["error"]
+    assert fail["refund"]["status"] == "unconfirmed" and "reverted" in fail["refund"]["error"]
     assert usdc(stack, STATE["wallet"]) == before - Decimal("0.022")  # paid, not refunded
+    early = admin.post(f"/api/v1/admin/rail/{fail['invocation_id']}/refunded", json={"tx_hash": "0x" + "ab" * 32})
+    assert early.status_code == 409  # not the operator's yet: the first refund may still arrive
+    expire_authorization(stack, fail["refund"]["decision_id"])
+
+    def manual():
+        asyncio.run(market.reconcile_refunds())  # the guard's reconcile closes it; ours reads the guard
+        return (market.invocation(fail["invocation_id"])["refund"] or {}).get("status") == "manual"
+
+    until(manual)
+    assert "nothing moved" in market.invocation(fail["invocation_id"])["refund"]["error"]
     queue = [r["invocation_id"] for r in admin.get("/api/v1/admin/rail").json()]
-    assert fail["invocation_id"] in queue  # the operator refunds this one by hand
+    assert fail["invocation_id"] in queue  # now the operator refunds this one by hand
 
     ok = STATE["demo"].post("/api/v1/me/calls", json={"agent_id": "web-search", "input": {"query": "revert"},
                                                       "wait": True}).json()
     node.revert_next = True
     res = admin.post("/api/v1/settlements/run").json()
     labs = next(s for s in res if s["provider_name"] == "Market Labs")
-    assert labs["status"] == "failed"
+    assert labs["status"] == "unconfirmed"
     entry = market.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (ok["invocation_id"],))
-    assert entry["status"] == "unsettled"  # owed again: the next run pays it
-    again = next(s for s in admin.post("/api/v1/settlements/run").json() if s["provider_name"] == "Market Labs")
-    assert again["status"] == "executed"
+    assert entry["status"] == "settling"
+    sent = len(node.sent)
+    admin.post("/api/v1/settlements/run")  # not paid again while the first payout's authorization can be used
+    assert len(node.sent) == sent
+    expire_authorization(stack, labs["decision_id"])
+
+    def paid_again():
+        res = admin.post("/api/v1/settlements/run").json()
+        return next((s for s in res if s["provider_name"] == "Market Labs" and s["status"] == "executed"), None)
+
+    until(paid_again)  # dead and unused: owed again, and the next run pays it
+    assert len(node.sent) == sent + 1
+    entry = market.db.one("SELECT status FROM ledger WHERE invocation_id = ?", (ok["invocation_id"],))
+    assert entry["status"] == "settled"

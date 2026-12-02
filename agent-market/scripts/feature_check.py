@@ -1475,13 +1475,30 @@ def section_h() -> None:
         node.revert_next = True
         r = fail_call(3)
         rf = r.get("refund") or {}
+        mark = f"/api/v1/admin/rail/{r['invocation_id']}/refunded"
+        early = admin.post(mark, json={"tx_hash": "0x" + "ab" * 32})
+        held = rf.get("status") == "unconfirmed" and "reverted" in str(rf.get("error")) and early.status_code == 409
+        # the reverted transaction made the signed authorization public: only once it has expired unused did
+        # nothing move (fifteen minutes on the chain; here its deadline is moved into the past)
+        g = st["app"].state.guard.guard
+        if rf.get("decision_id"):
+            rec = g.decision_view(rf["decision_id"])["payment"]
+            rec["authorization"]["validBefore"] = str(int(time.time()) - 300)
+            g.db.update("decisions", "id", rf["decision_id"], {"payment": json.dumps(rec)})
+        end = time.time() + 20
+        rf2: dict[str, Any] = {}
+        while time.time() < end and rf2.get("status") != "manual":
+            asyncio.run(market.reconcile_refunds())
+            rf2 = market.invocation(r["invocation_id"]).get("refund") or {}
+            time.sleep(0.3)
         queue = [x["invocation_id"] for x in j(admin.get("/api/v1/admin/rail"))]
-        ok = rf.get("status") == "manual" and "nothing moved" in str(rf.get("error")) and r["invocation_id"] in queue
-        done = admin.post(f"/api/v1/admin/rail/{r['invocation_id']}/refunded", json={"tx_hash": "0x" + "ab" * 32})
-        return ok and done.status_code == 200, \
-            f"the refund transaction reverted → {rf.get('status')} ('{str(rf.get('error'))[:60]}') · in the operator queue · " \
-            f"marked refunded by hand {done.status_code}"
-    check("H-03", "Reverted refund → nothing moved → operator queue", h03)
+        ok = rf2.get("status") == "manual" and "nothing moved" in str(rf2.get("error")) and r["invocation_id"] in queue
+        done = admin.post(mark, json={"tx_hash": "0x" + "ab" * 32})
+        return held and ok and done.status_code == 200, \
+            f"the refund transaction reverted → {rf.get('status')}, by hand refused {early.status_code} while its " \
+            f"authorization is alive → expired unused → {rf2.get('status')} ('{str(rf2.get('error'))[:50]}') · in the " \
+            f"operator queue · marked refunded by hand {done.status_code}"
+    check("H-03", "Reverted refund → held while its authorization is alive → nothing moved → operator queue", h03)
 
     def h04():
         buyer, key, w = login("buyer"), C.s["buyer_key"], C.s["buyer_wallet"]
