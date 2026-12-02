@@ -133,6 +133,10 @@ For an account wallet the Spend Guard (`agent_market/guard/`) does, under one lo
 6. The decision is recorded. Deny → 403, nothing signed. Approval → 202, it runs when a person approves (and is
    checked again then). Allow → the payment: quote checks, chain questions (`CHAIN_CHECK`: token domain, freeze
    list, balance, nonce unused), signature validity (`SIGNATURE_VALIDITY`), signature, final check, submit.
+   **The budget holds what the wallet signs.** HSP's quote is a little more than the agreed price on every payment
+   (on HSP QA a $0.011 order is signed as 0.011004 USDC and a $1.00 order as 1.000201: its dollar-to-token rate),
+   and the quote check lets it be up to $0.50 more. The limits are weighed against the agreed price; the daily,
+   monthly and conversation totals that later payments are weighed against count the signed amount.
 7. HSP confirmed → `executed`. Pending or no answer → `unconfirmed`: the spend stays reserved and the guard asks HSP
    again every few seconds; it never pays twice.
 
@@ -519,9 +523,19 @@ This is not "standards compliance" but a response to the threats the lists below
 - (Changed 2026-12-02.) Block inclusion of treasury refunds and settlements is confirmed with receipts read from the
   payment chain's node (`PAYMENT_RPC_URL`). That node's answers are trusted as they are. With no node configured,
   such transfers are not sent (`manual`), and spend held for a signature is never released without a chain answer.
-- A treasury transfer whose own transaction reverted while its authorization is still unused is `failed` at once,
-  although that authorization stays valid until its deadline (15 minutes). Nobody gains by submitting it later (the
-  money can only go to the agreed recipient), but a refund sent again by hand after that `failed` could pay twice.
+- ~~A treasury transfer whose own transaction reverted while its authorization is still unused is `failed` at once,
+  although that authorization stays valid until its deadline (15 minutes).~~ **Removed 2026-12-02**: the reverted
+  transaction makes the signed authorization public, and its recipient could submit it again after a second refund
+  or payout had gone out. Such a transfer now stays `unconfirmed` (budget held, nothing sent again, the operator
+  cannot mark the refund as sent by hand) until the authorization is dead: used by another transaction → `executed`;
+  expired unused → `failed`, and only then is the refund the operator's or the payout owed again. The cost is a wait
+  of up to 15 minutes after a reverted transfer.
+- The Spend Guard weighs its limits against the agreed price, not against the amount HSP quotes for signing. That
+  amount is always slightly more, so judging the limits again at the signing step would refuse every order priced
+  exactly at a limit or at what is left of a budget. One payment can therefore be signed for up to the quote check's
+  cap (`Expected.max_fee_usd`, $0.50) more than its price: past the per-payment limit, the approval threshold, the
+  new-seller cap, or what was left of the daily, monthly or conversation budget. It is counted in the budget, so
+  the next payment is weighed against the real total, but the cap itself is not an owner setting yet.
 - If the operator retries a `stuck` on-chain record, a new transaction goes out while the earlier one is still
   pending (it is not replaced with the same nonce and a higher fee).
 - The market assumes it runs as a single process. The locks are inside the process, and one process owns
