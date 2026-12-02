@@ -97,7 +97,7 @@ Environment variables:
 |---|---|---|
 | `CHAIN_MODE` | `simulated` | `hashkey-testnet` for the real chain |
 | `HSK_RPC_URL` | `https://testnet.hsk.xyz` | JSON-RPC |
-| `HSK_EXPLORER_URL` | `https://testnet-explorer.hsk.xyz` | tx and address links |
+| `HSK_EXPLORER_URL` | `https://testnet-explorer.hskchain.net` | tx and address links |
 | `HSK_RELAYER_KEY_FILE` | `hsp-gateway-sandbox/.secrets/hsk-relayer.json` | Relayer key file (mode 0600, created on first run). It lives outside `data/`, so `reset-data.sh` does not delete it |
 | `HSK_RELAYER_KEY` | – | Key to use instead of the key file (for a testnet key that already has funds) |
 | `CHAIN_FAUCET_AMOUNT` | `1` | Cap per on-chain faucet call (in token units). `0` turns it off |

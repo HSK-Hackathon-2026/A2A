@@ -103,7 +103,11 @@ def test_settlement_pays_providers_on_chain(stack):
     res = c.post("/api/v1/settlements/run").json()
     assert res and all(s["status"] == "executed" and s["tx_hash"] for s in res), res
     after = c.get("/api/v1/ledger").json()["totals"]
-    assert after["unsettled"] == "0.00"
+    # platform-run providers are paid in full. The user-registered provider from the upload test is new, so its
+    # earnings stay held for its credit tier's hold period (see test_reputation_market.py)
+    mine = login(stack["market"].url, "provider", "provider1234").get("/api/v1/provider/payouts").json()
+    held = sum(float(p["held_usd"]) for p in mine)
+    assert held > 0 and abs(float(after["unsettled"]) - held) < 1e-9
     prov = next(s for s in res if s["provider_name"] == "Market Labs")
     payout = c.get("/api/v1/agents/web-search").json()["provider"]["payout_address"]
     bal = httpx.get(f"{stack['gw'].url}/sandbox/balances/{payout}").json()["balances"]

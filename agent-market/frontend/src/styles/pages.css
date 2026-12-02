@@ -1098,6 +1098,116 @@
   }
 }
 
+/* ---------------------------------------------------------------- seller credit / payouts / review queue */
+.quote-cap {
+  margin-top: 4px;
+}
+
+.review-more {
+  align-self: flex-start;
+}
+
+.payout-card .card-body {
+  gap: 18px;
+}
+
+.payout {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.payout + .payout {
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+}
+
+.payout-head {
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+}
+
+.payout-amounts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.payout-amounts .stat-value {
+  font-size: 20px;
+}
+
+.payout-amounts .stat-danger {
+  background: var(--danger-soft);
+  border-color: #f6c6cb;
+}
+
+.payout-amounts .stat-danger .stat-value {
+  color: var(--danger-ink);
+}
+
+.payout-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.payout-list-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-2);
+}
+
+.review-admin {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+.review-admin .code-chips {
+  margin-left: 0;
+}
+
+.review-admin-actions {
+  margin-left: auto;
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+}
+
+.review-admin .inline-confirm {
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.dispute-question {
+  font-weight: 650;
+  color: var(--text-2);
+}
+
+.dispute-amounts {
+  color: var(--text-2);
+}
+
+.credit-seeded {
+  display: block;
+  margin-top: 4px;
+}
+
+@media (max-width: 640px) {
+  .payout-amounts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ---------------------------------------------------------------- auth */
 .auth-page {
   align-items: center;

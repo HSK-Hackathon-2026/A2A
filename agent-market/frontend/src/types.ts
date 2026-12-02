@@ -120,6 +120,8 @@ export interface AgentSummary {
   created_at: string | null;
   version: number | null;
   owner_user_id: string | null;
+  /** The seller's credit tier (one lookup per provider in the list). */
+  credit?: CreditBrief | null;
 }
 
 export interface SchemaProperty {
@@ -152,6 +154,9 @@ export interface AgentDetail extends AgentSummary {
   code_sha256: string | null;
   invoke_url: string;
   recent?: RecentCall[];
+  credit?: Credit | null;
+  /** 10 most recent recorded reviews */
+  reviews?: Review[];
 }
 
 export interface Category {
@@ -160,6 +165,153 @@ export interface Category {
 }
 
 export type AgentSort = "featured" | "popular" | "new" | "price";
+
+// ------------------------------------------------------------------ seller credit / reviews (reputation_service.py)
+/** PLATFORM = run by the market itself: no price ceiling, no payout hold. */
+export type CreditTier = "PLATFORM" | "NEW" | "BRONZE" | "SILVER" | "GOLD" | "RESTRICTED";
+
+export interface CreditBrief {
+  tier: CreditTier;
+  exempt: boolean;
+  /** highest seller price per call (before the platform fee); absent for PLATFORM */
+  max_price_usd?: string | null;
+  average?: string | null;
+  counted?: number;
+  /** non-exempt sellers: the tier rests (partly) on seeded demo history, not on purchases */
+  seeded?: boolean;
+}
+
+export interface CreditExcluded {
+  self_dealing: number;
+  below_minimum: number;
+  per_payer_cap: number;
+  duplicate: number;
+}
+
+export interface Credit extends CreditBrief {
+  provider_id: string;
+  hold_hours?: number;
+  distinct_payers?: number;
+  excluded?: CreditExcluded;
+}
+
+export type ReviewStatus = "recorded" | "held" | "dropped";
+/** seed = demo history put in by the platform, nothing was paid for it */
+export type ReviewSource = "human" | "agent" | "seed";
+export type OnchainStatus =
+  | "none"
+  | "unsigned"
+  /** recorded under the earlier contract (written by the market alone), not in the one in use now */
+  | "legacy"
+  | "waiting"
+  | "pending"
+  | "recorded"
+  | "skipped"
+  | "failed"
+  | "revoked"
+  | "revoke_pending"
+  | "revoke_failed"
+  /** sent, never seen on-chain: waits for the operator */
+  | "stuck"
+  | "revoke_stuck";
+
+export interface ReviewOnchain {
+  status: OnchainStatus;
+  network: string;
+  uid?: string | null;
+  tx_hash?: string | null;
+  tx_url?: string | null;
+  /** transaction that revoked the record */
+  revoke_tx?: string | null;
+  payment_tx?: string | null;
+  payment_chain_id?: number | null;
+}
+
+export interface Review {
+  id: string;
+  invocation_id: string;
+  agent_id: string;
+  provider_id: string;
+  score: number;
+  reason: string;
+  status: ReviewStatus;
+  source: ReviewSource;
+  flags: string[];
+  created_at: string;
+  /** null when on-chain recording is off */
+  onchain: ReviewOnchain | null;
+}
+
+/** POST /api/v1/me/reviews → 201 */
+export interface ReviewSubmitted extends Review {
+  credit: Credit;
+}
+
+/** 403 review_rejected / 422 review_output_rejected */
+export interface ReviewViolation {
+  code: string;
+  name: string;
+  detail: string;
+  severity: string;
+}
+
+export interface AgentReviews {
+  credit: Credit;
+  reviews: Review[];
+}
+
+/** GET /api/v1/provider/payouts — one per provider the user owns; exempt providers carry only credit. */
+export interface ProviderPayout {
+  provider_id: string;
+  exempt: boolean;
+  releasable_usd?: string;
+  held_usd?: string;
+  disputed_usd?: string;
+  held?: { invocation_id: string; amount: string; release_at: string }[];
+  /** `refund`: how the operator's refund of this payment stands (null = no refund asked for) */
+  disputed?: { invocation_id: string; amount: string; refund?: DisputeStatus | null }[];
+  credit: Credit;
+}
+
+/** How a refund of a disputed payment stands. sending/unknown: the market could not learn the outcome itself. */
+export type DisputeStatus = "sending" | "approval" | "unconfirmed" | "blocked" | "unknown" | "done";
+export type DisputeAction = "refund" | "release" | "sent" | "not-sent";
+
+/** GET /api/v1/admin/disputes — a payment kept back from the seller by a bad review (score ≤ 2). */
+export interface Dispute {
+  invocation_id: string;
+  provider_id: string;
+  agent_id: string;
+  gross: string;
+  net: string;
+  /** the whole payment, fee included */
+  refund_usd: string;
+  paid_at: string | null;
+  /** review fields are null when the review was dropped while a refund is still out */
+  review_id: string | null;
+  score: number | null;
+  reason: string | null;
+  review_status: ReviewStatus | null;
+  reviewed_at: string | null;
+  decision: "refund" | null;
+  dispute_status: DisputeStatus | null;
+  error: string | null;
+  decision_id: string | null;
+}
+
+/** The market's record of the operator's decision (`status` = how its refund went). */
+export interface DisputeRecord {
+  invocation_id: string;
+  decision: "refund" | "release";
+  status: DisputeStatus;
+  error?: string | null;
+  decision_id?: string | null;
+  tx_hash?: string | null;
+}
+
+/** POST /api/v1/admin/disputes/{id}/{action}: `release` answers with the record itself, the others with
+ * `{ dispute, refund? }`. A 202 (refund out, not finished) carries only `dispute`, status approval | unconfirmed | unknown. */
+export type DisputeActionResult = DisputeRecord | { dispute: DisputeRecord; refund?: unknown };
 
 // ------------------------------------------------------------------ system
 export interface MarketStats {

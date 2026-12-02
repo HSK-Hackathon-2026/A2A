@@ -18,7 +18,7 @@ from typing import Any
 
 from eth_account import Account
 from eth_account.messages import encode_typed_data
-from eth_utils import to_checksum_address
+from eth_utils import keccak, to_checksum_address
 
 from .canonical import fmt_amount, hash_canonical, to_units
 from .networks import PERMIT2_ADDRESS, X402_METHOD
@@ -188,6 +188,12 @@ def sign_typed_data(private_key_hex: str, td: dict[str, Any]) -> str:
     signable = encode_typed_data(full_message=_for_signing(td))
     signed = Account.sign_message(signable, private_key=private_key_hex)
     return "0x" + bytes(signed.signature).hex()
+
+
+def typed_data_hash(td: dict[str, Any]) -> str:
+    """The EIP-712 digest a signature over ``td`` commits to: keccak256(0x1901 ‖ domainSeparator ‖ hashStruct)."""
+    signable = encode_typed_data(full_message=_for_signing(td))
+    return "0x" + keccak(b"\x19\x01" + signable.header + signable.body).hex()
 
 
 def recover_typed_data(td: dict[str, Any], signature: str) -> str:

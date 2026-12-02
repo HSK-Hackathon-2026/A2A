@@ -9,18 +9,20 @@ import { JsonEditor, parseJsonObject } from "../components/JsonEditor";
 import { Money } from "../components/Money";
 import { PaymentRail, PaymentStepper, deriveSteps, type ApprovalHandler } from "../components/PaymentStepper";
 import { PriceTable } from "../components/PriceTable";
+import { ReviewForm, ReviewList } from "../components/Reviews";
 import { JsonBlock } from "../components/ResultView";
 import { InvocationStatusBadge, KindBadge } from "../components/StatusBadge";
+import { TierBadge, holdText } from "../components/TierBadge";
 import { Alert, Badge, Button, Card, CopyButton, EmptyState, Field, KV, LinkButton, PageLoader } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { useCallJob } from "../lib/callJob";
 import { formatCount, formatDateTime, formatMs, formatPercent, prettyJson, skillToolName, timeAgo } from "../lib/format";
 import { useAsync, useDebounced, useDocumentTitle } from "../lib/hooks";
-import { maxTotal, toMicro } from "../lib/pricing";
+import { fromMicro, maxTotal, toMicro } from "../lib/pricing";
 import { DELEGO } from "../lib/service";
 import { useSystem } from "../lib/system";
 import { useToast } from "../lib/toast";
-import type { AgentDetail, Pricing, Quote } from "../types";
+import type { AgentDetail, Credit, CreditExcluded, Pricing, Quote, Review } from "../types";
 
 /** Every AgentPort agent is an A2A agent: its card, its JSON-RPC endpoint, and who can delegate to it. */
 function A2aPanel({ agent }: { agent: AgentDetail }) {
@@ -68,14 +70,38 @@ const approvalHandler: ApprovalHandler = async (approvalId, approve) => {
   else await api.reject(approvalId, "Rejected in the web console");
 };
 
+/** Seller price per call (before the platform fee) as micro-USD: lowest and highest; hi null = no upper bound. */
+function priceBounds(p: Pricing): { lo: number; hi: number | null } | null {
+  if (p.model === "per_call") {
+    const m = toMicro(p.price);
+    return m === null ? null : { lo: m, hi: m };
+  }
+  if (p.model === "per_unit") {
+    const lo = toMicro(p.min) ?? toMicro(p.price_per_unit);
+    return lo === null ? null : { lo, hi: p.max ? toMicro(p.max) : null };
+  }
+  const prices = Object.values(p.tiers)
+    .map((t) => toMicro(t.price))
+    .filter((m): m is number => m !== null);
+  return prices.length ? { lo: Math.min(...prices), hi: Math.max(...prices) } : null;
+}
+
+/** The seller's per-call ceiling in micro-USD, or null when no ceiling applies (platform seller / unknown). */
+function ceilingMicro(credit: Credit | null | undefined): number | null {
+  if (!credit || credit.exempt || !credit.max_price_usd) return null;
+  return toMicro(credit.max_price_usd);
+}
+
 function TryConsole({
   agent,
   onFinished,
   onTierChange,
+  onReviewed,
 }: {
   agent: AgentDetail;
   onFinished: () => void;
   onTierChange?: (tier: string | null) => void;
+  onReviewed?: () => void;
 }) {
   const { user, refreshWallet } = useAuth();
   const toast = useToast();
@@ -148,6 +174,9 @@ function TryConsole({
 
   const job = call.job;
   const idleViews = deriveSteps([], false).map((v) => ({ ...v, state: "pending" as const }));
+  const ceiling = ceilingMicro(agent.credit);
+  const quoteBase = quote ? toMicro(quote.base) : null;
+  const quoteOverCap = ceiling !== null && quoteBase !== null && quoteBase > ceiling;
 
   return (
     <Card
@@ -196,6 +225,11 @@ function TryConsole({
             <div className="quote-sub">
               Base <Money value={quote.base} /> + fee <Money value={quote.fee} /> · {quote.detail}
             </div>
+            {quoteOverCap && (
+              <div className="quote-cap danger-text small">
+                단가가 이 판매자의 1회 가격 상한 <Money value={agent.credit?.max_price_usd} strong /> 보다 높아, 결제 전에 거절됩니다.
+              </div>
+            )}
           </>
         ) : quoteError ? (
           <span className="danger-text small">Quote unavailable: {quoteError}</span>
@@ -259,6 +293,9 @@ function TryConsole({
               onDecide={approvalHandler}
             />
             {job && job.status !== "running" && <CallOutcome job={job} />}
+            {job?.status === "succeeded" && job.invocation_id && (
+              <ReviewForm key={job.invocation_id} invocationId={job.invocation_id} onSubmitted={() => onReviewed?.()} />
+            )}
           </>
         ) : (
           <div className="flow-idle">
@@ -363,6 +400,128 @@ function InstallPanel({ agent }: { agent: AgentDetail }) {
   );
 }
 
+const EXCLUDED_LABEL: Record<keyof CreditExcluded, string> = {
+  self_dealing: "자기 거래",
+  below_minimum: "너무 작은 결제",
+  per_payer_cap: "한 구매자 몫 초과",
+  duplicate: "중복",
+};
+
+/** Notice when the listed price is above the seller's ceiling: such calls are refused before payment. */
+function CeilingNotice({ agent, credit }: { agent: AgentDetail; credit: Credit }) {
+  const cap = ceilingMicro(credit);
+  const bounds = priceBounds(agent.pricing);
+  if (cap === null || !bounds) return null;
+  const capMoney = <Money value={credit.max_price_usd} strong />;
+  if (bounds.lo > cap) {
+    const price = bounds.hi !== null && bounds.hi !== bounds.lo ? `$${fromMicro(bounds.lo)}~$${fromMicro(bounds.hi)}` : `$${fromMicro(bounds.lo)}`;
+    return (
+      <Alert tone="danger" title="지금은 호출할 수 없습니다">
+        <p>
+          이 판매자의 1회 가격 상한은 {capMoney} 인데 판매 가격은 {price} 입니다. 호출하면 결제 전에 거절됩니다.
+        </p>
+      </Alert>
+    );
+  }
+  if (bounds.hi === null || bounds.hi <= cap) return null;
+  const p = agent.pricing;
+  const over =
+    p.model === "tiered"
+      ? Object.values(p.tiers)
+          .filter((t) => (toMicro(t.price) ?? 0) > cap)
+          .map((t) => t.label)
+      : [];
+  return (
+    <Alert tone="warning" title="일부 호출은 결제 전에 거절됩니다">
+      {over.length > 0 ? (
+        <p>
+          ‘{over.join("’, ‘")}’ 옵션은 이 판매자의 1회 가격 상한 {capMoney} 을 넘어 결제 전에 거절됩니다.
+        </p>
+      ) : (
+        <p>판매 가격이 이 판매자의 1회 가격 상한 {capMoney} 을 넘는 호출은 결제 전에 거절됩니다.</p>
+      )}
+    </Alert>
+  );
+}
+
+function CreditPanel({ agent, credit }: { agent: AgentDetail; credit: Credit }) {
+  if (credit.exempt) {
+    return (
+      <Card title="판매자 신용" actions={<TierBadge tier={credit.tier} />}>
+        <p className="muted small">마켓이 직접 운영하는 판매자라 등급 규칙(가격 상한·정산 보류)이 적용되지 않습니다.</p>
+      </Card>
+    );
+  }
+  const excluded = Object.entries(credit.excluded ?? {})
+    .filter(([, n]) => n > 0)
+    .map(([k, n]) => `${EXCLUDED_LABEL[k as keyof CreditExcluded] ?? k} ${formatCount(n)}건`);
+  return (
+    <Card title="판매자 신용" subtitle="결제한 구매자의 리뷰로 등급이 정해집니다. 등급마다 1회 가격 상한과 정산 보류 시간이 다릅니다.">
+      <CeilingNotice agent={agent} credit={credit} />
+      <dl className="kv-grid kv-compact credit-kv">
+        <KV label="등급">
+          <TierBadge tier={credit.tier} />
+          {credit.seeded && <span className="credit-seeded muted small">시연용 이력으로 만든 등급입니다</span>}
+        </KV>
+        <KV label="1회 가격 상한">
+          <Money value={credit.max_price_usd} strong /> <span className="muted small">수수료 별도</span>
+        </KV>
+        <KV label="정산 보류">{holdText(credit.hold_hours)}</KV>
+        <KV label="평균 점수">
+          {credit.average ? (
+            <>
+              <span className="star on" aria-hidden="true">
+                ★
+              </span>{" "}
+              <strong>{credit.average}</strong> <span className="muted">/ 5</span>
+            </>
+          ) : (
+            <span className="muted">아직 없음</span>
+          )}
+        </KV>
+        <KV label="반영된 리뷰">{formatCount(credit.counted ?? 0)}건</KV>
+        <KV label="리뷰한 구매자">{formatCount(credit.distinct_payers ?? 0)}명</KV>
+      </dl>
+      {excluded.length > 0 && <p className="muted small">반영하지 않은 리뷰 · {excluded.join(" · ")}</p>}
+    </Card>
+  );
+}
+
+function ReviewsCard({ agentId, reviews }: { agentId: string; reviews: Review[] }) {
+  const toast = useToast();
+  // the longer list (up to 50) belongs to the `reviews` it was opened from: a refresh collapses it again
+  const [more, setMore] = useState<{ from: Review[]; list: Review[] } | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const shown = more && more.from === reviews ? more.list : reviews;
+
+  const loadMore = async () => {
+    setLoadingMore(true);
+    try {
+      const r = await api.agentReviews(agentId);
+      setMore({ from: reviews, list: r.reviews });
+    } catch (e) {
+      toast.error(errorMessage(e));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  return (
+    <Card title="리뷰" subtitle="이 에이전트에 결제한 구매자가 남긴 리뷰입니다.">
+      {shown.length > 0 ? (
+        <ReviewList reviews={shown} />
+      ) : (
+        <EmptyState compact title="아직 리뷰가 없습니다" description="결제하고 호출한 사람만 리뷰를 남길 수 있습니다." />
+      )}
+      {shown === reviews && reviews.length >= 10 && (
+        <button type="button" className="link-btn review-more" onClick={() => void loadMore()} disabled={loadingMore}>
+          {loadingMore ? "불러오는 중…" : "리뷰 더 보기"}
+        </button>
+      )}
+    </Card>
+  );
+}
+
 export default function AgentPage() {
   const { id = "" } = useParams();
   const agent = useAsync(() => api.agent(id), [id]);
@@ -401,6 +560,7 @@ export default function AgentPage() {
             {a.category && <Badge>{a.category}</Badge>}
             {a.featured && <Badge tone="accent">★ Featured</Badge>}
             {a.status !== "active" && <Badge tone="danger">Inactive</Badge>}
+            {a.credit && <TierBadge tier={a.credit.tier} seeded={!a.credit.exempt && !!a.credit.seeded} />}
           </div>
           <h1>{a.name}</h1>
           <p className="agent-hero-summary">{a.summary}</p>
@@ -430,7 +590,14 @@ export default function AgentPage() {
 
       <div className="agent-layout">
         <div className="agent-primary">
-          <TryConsole key={a.id} agent={a} onFinished={() => void agent.reload()} onTierChange={setActiveTier} />
+          <TryConsole
+            key={a.id}
+            agent={a}
+            onFinished={() => void agent.reload()}
+            onTierChange={setActiveTier}
+            onReviewed={() => void agent.reload()}
+          />
+          {a.reviews && <ReviewsCard agentId={a.id} reviews={a.reviews} />}
         </div>
         <aside className="agent-aside" aria-label="Price list and integrations">
           <Card title="Price list" subtitle={pricingExplain(a.pricing)}>
@@ -439,6 +606,7 @@ export default function AgentPage() {
               The {Math.round(Number(a.fee_rate) * 100)}% platform fee is charged as a separate line item in the HSP Cart Mandate.
             </p>
           </Card>
+          {a.credit && <CreditPanel agent={a} credit={a.credit} />}
           <A2aPanel agent={a} />
           <InstallPanel agent={a} />
           <Card title="Input format">

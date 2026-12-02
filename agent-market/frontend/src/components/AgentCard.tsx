@@ -3,6 +3,7 @@ import { formatCount, formatMs, formatPercent } from "../lib/format";
 import type { AgentSummary } from "../types";
 import { Money } from "./Money";
 import { KindBadge } from "./StatusBadge";
+import { TierBadge } from "./TierBadge";
 import { Badge } from "./ui";
 
 export function AgentIcon({ icon, size = "md" }: { icon: string | null | undefined; size?: "sm" | "md" | "lg" }) {
@@ -15,6 +16,8 @@ export function AgentIcon({ icon, size = "md" }: { icon: string | null | undefin
 
 export function AgentCard({ agent }: { agent: AgentSummary }) {
   const rows = agent.price_list.slice(0, 3);
+  const credit = agent.credit;
+  const rated = credit?.average && (credit.counted ?? 0) > 0 ? { average: credit.average, counted: credit.counted ?? 0 } : null;
   return (
     <Link to={`/agents/${encodeURIComponent(agent.id)}`} className="agent-card" aria-label={`View ${agent.name} details`}>
       <div className="agent-card-top">
@@ -33,6 +36,15 @@ export function AgentCard({ agent }: { agent: AgentSummary }) {
         <KindBadge kind={agent.kind} />
         {agent.category && <Badge>{agent.category}</Badge>}
         {agent.status !== "active" && <Badge tone="danger">Inactive</Badge>}
+        {credit && <TierBadge tier={credit.tier} seeded={!credit.exempt && !!credit.seeded} />}
+        {rated && (
+          <span className="card-rating" title={`리뷰 평균 ${rated.average}점 · 반영된 리뷰 ${formatCount(rated.counted)}건`}>
+            <span className="star on" aria-hidden="true">
+              ★
+            </span>{" "}
+            {rated.average} <span className="muted">({formatCount(rated.counted)})</span>
+          </span>
+        )}
       </div>
       <p className="agent-card-summary">{agent.summary || "No description."}</p>
       <div className="agent-card-price">

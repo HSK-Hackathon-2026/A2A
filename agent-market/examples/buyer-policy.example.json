@@ -1,0 +1,15 @@
+{
+  "payer": "0x9d01B593A9e901bF0B3512e212e4CCdbFe0E8A82",
+  "max_usd": "0.05",
+  "daily_usd": "0.50",
+  "payees": ["0xCDd6c69e04C8FE14877102A201037DCda3AAe092"],
+  "merchants": ["Call of Agents"],
+  "rpcs": {"11155111": "https://ethereum-sepolia-rpc.publicnode.com"},
+  "min_tier": "NEW",
+  "min_score": "3.5",
+  "min_reviews": 3,
+  "new_seller_max_usd": "0.02",
+  "review_rpc": "https://testnet.hsk.xyz",
+  "review_resolver": "0x60f3df95E20386e0Bb17D65B95f43CEd3Ef83217",
+  "min_onchain_reviews": 1
+}
