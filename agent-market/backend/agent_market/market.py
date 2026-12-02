@@ -19,7 +19,7 @@ from hspkit.guard_client import ApprovalPending, GuardError, PaymentBlocked
 from hspkit.llm import LlmClient
 from hspkit.rail import DEFAULT_MERCHANT
 from hspkit.runtime import HspRuntime
-from hspkit.util import iso, iso_now, new_id, now
+from hspkit.util import iso, iso_now, new_id, now, parse_iso
 from hspkit.x402 import request_fingerprint
 
 from . import pricing
@@ -35,6 +35,10 @@ log = logging.getLogger("agent_market")
 MERCHANT_NAME = DEFAULT_MERCHANT
 LEGACY_MERCHANT_NAMES = ("Agent Market", "AgentPort")
 MAX_INPUT_BYTES = 64_000
+# A refund that is being sent, one the guard gave no answer about, or a row whose refund was never written (the
+# process stopped in between) may be marked as sent by hand only once no automatic transfer for it can still arrive:
+# longer than a treasury transfer's authorization lives in the Spend Guard (15 minutes plus its clock margin)
+REFUND_BY_HAND_AFTER_SEC = 20 * 60
 DEFAULT_FEE_RATE = "0.10"
 
 
@@ -377,7 +381,8 @@ class Market:
         """Send a paid call's money back to the wallet that paid it (failed run, result never collected).
         Returns (new invocation status or None to keep it, refund record). A transfer whose outcome is not known is
         recorded as such and followed by ``reconcile_refunds``; it is never sent twice. When the market does not hold
-        the receiving key, or the guard cannot send, the refund is left to the operator (``manual``)."""
+        the receiving key, or the guard cannot send, the refund is left to the operator (``manual``). When the guard
+        gave no answer at all it is ``unknown``: it may have signed and sent (see ``mark_refund_sent``)."""
         manual = {"status": "manual", "amount": order["amount_usd"], "reason": reason}
         if not self.custodial:
             return None, {**manual, "note": "The money is at an address whose key the market does not hold: the "
@@ -397,6 +402,10 @@ class Market:
             body = e.body if isinstance(e.body, dict) else {}
             if body.get("decision_id") and body.get("execution_status") not in ("failed", "rejected"):
                 d = body  # the guard kept a record: it is followed like any other open refund
+            elif not body.get("decision_id") and (not isinstance(e.body, dict) or e.status == 0 or e.status >= 500):
+                # no answer about this refund (no reply, or the guard failed while answering): whether it signed
+                # and sent is not known, so this is not "nothing was sent"
+                return None, {**manual, "status": "unknown", "error": str(e)}
             else:
                 return None, {**manual, "decision_id": body.get("decision_id"), "error": body.get("error") or str(e)}
         status = d.get("execution_status")
@@ -611,7 +620,11 @@ class Market:
             refund = inv.get("refund") if isinstance(inv.get("refund"), dict) else {}
             if inv["status"] == "refunded" or refund.get("status") == "executed":
                 return 409, {"error": "already_refunded", "message": "This call is already refunded", "refund": refund}
-            if inv["status"] not in ("failed", "unredeemed", "refund_failed") or refund.get("status") not in (None, "manual"):
+            by_hand = refund.get("status") == "manual"
+            if refund.get("status") in (None, "sending", "unknown"):
+                ended = parse_iso(inv.get("completed_at"))
+                by_hand = ended is not None and (now() - ended).total_seconds() > REFUND_BY_HAND_AFTER_SEC
+            if inv["status"] not in ("failed", "unredeemed", "refund_failed") or not by_hand:
                 return 409, {"error": "not_a_manual_refund", "message": "This call has no refund waiting to be sent by "
                              "hand (only a failed or uncollected paid call whose refund is manual)", "refund": refund}
             done = {**refund, "status": "executed", "manual": True, "amount": refund.get("amount") or order["amount"],

@@ -1047,6 +1047,64 @@ def test_a_refund_gives_back_the_price_and_the_rest_that_was_signed_stays_counte
     run(go())
 
 
+def test_a_payment_hsp_no_longer_answers_about_is_closed_on_what_the_chain_shows(world):
+    """HSP QA refuses every question about an order once its time is over, for paid and unpaid orders alike. An
+    unconfirmed payment is then decided by what became of its signature on the chain, and the wallet is not held
+    for ever."""
+    g = world.emb.guard
+
+    async def go():
+        # 1) the money moved, HSP's answer was lost, and then HSP goes silent about the order
+        world.fake.inject["submit_payment"] = "drop"
+        d = await world.pay()
+        assert d["execution_status"] == "unconfirmed"
+        world.fake.timed_out.add(d["flow_id"])
+        for _ in range(3):
+            await g.reconcile()
+        done = await world.cg.get_decision(d["decision_id"])
+        assert done["execution_status"] == "executed" and done["pay_outcome"] == "settled"
+        assert done["payment"]["confirmed_by"] == "chain" and "no longer answers" in done["payment"]["note"]
+        assert spend_status(g, d["decision_id"]) == "committed" and await world.spent() == "0.05"
+        ok = await world.pay("0.04")  # the wallet is not held by an order nobody will ever hear about again
+        assert ok["execution_status"] == "executed" and await world.spent() == "0.09"
+
+        # 2) nothing moved: open while the signature could still be used, closed and released once it is dead
+        world.settle_on_chain = False
+        world.fake.inject["submit_payment"] = "drop"
+        d2 = await world.pay("0.03")
+        assert d2["execution_status"] == "unconfirmed"
+        world.fake.timed_out.add(d2["flow_id"])
+        for _ in range(2):
+            await g.reconcile()
+        assert (await world.cg.get_decision(d2["decision_id"]))["execution_status"] == "unconfirmed"
+        assert spend_status(g, d2["decision_id"]) == "reserved"
+        expire_signatures(g)
+        for _ in range(2):
+            await g.reconcile()
+        gone = await world.cg.get_decision(d2["decision_id"])
+        assert gone["execution_status"] == "failed" and "nothing was paid" in gone["error"]
+        assert spend_status(g, d2["decision_id"]) == "released" and await world.spent() == "0.09"
+    run(go())
+
+
+def test_the_signed_authorization_of_a_transfer_is_not_handed_out(world):
+    g, node = world.emb.guard, world.node
+
+    async def go():
+        await world.provider.set_policy(world.treasury["id"], {"allowed_recipients": [SELLER]})
+        node.refuse_next = "insufficient funds for gas * price + value"  # signed, then refused by the node
+        with pytest.raises(GuardError) as e:
+            await world.provider.transfer(world.treasury["id"], SELLER, "0.01", purpose="payout",
+                                          reference={"batch_id": "b-held"})
+        d = e.value.body
+        assert d["execution_status"] == "failed" and d["signature"] == "held by the guard"
+        kept = g.db.scalar("SELECT signature FROM decisions WHERE id = ?", (d["decision_id"],))
+        assert kept.startswith("0x") and len(kept) == 132  # the guard's own record still has it
+        listed = await world.provider.get_decision(d["decision_id"])
+        assert listed["signature"] == "held by the guard"
+    run(go())
+
+
 def test_every_emitted_check_code_has_a_name():
     from agent_market.guard.rules import RULE_NAMES
     assert {"PAYLOAD_MATCH", "FINAL_MATCH", "ATTRIBUTION", "ORDER_STATUS", "CHAIN_CHECK", "SIGNATURE_OUTSTANDING",

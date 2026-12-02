@@ -402,6 +402,11 @@ Starting the market with `DEMO_SELLERS=1` (the dev scripts' default) registers s
 
 - A tier needs several days of records, so review history is preloaded for two sellers. These reviews are marked
   `source = "seed"` and shown in the UI as "Demo history". There is no payment, so they are not written on-chain.
+  They go only onto the demo seller's own account and agents (a `demo_seed` table remembers which accounts the
+  seeding made): anyone may sign up, and a stranger holding a demo seller's name or a demo agent's id gets none
+  of these reviews. (An account from before that table existed is taken as the seeding's own when it already
+  holds every agent of that seller and, for the two sellers with a history, their seed reviews. For a long-lived
+  deployment set `DEMO_ENDPOINT_SECRET`, so the two chain-data endpoints keep one secret across restarts.)
 - The code of the three demo sellers says `[demo]` in its first line.
 
 The attack demo runs without a network or real keys. It runs the real payment code against a fake HSP server that
@@ -548,10 +553,27 @@ This is not "standards compliance" but a response to the threats the lists below
 - (Added 2026-12-02.) HSP QA no longer answers about an order after its time (see section 1.1: `gateway
   code 10003: payment timeout`). Two things follow. A payment that lands after the sweep's last answered question
   about an order (with the market running, at most one round, 30 seconds, before HSP stops answering) is not seen
-  by the market; the paying Spend Guard still sees its own signature used on the chain. And a refund asked for
+  by the market; the paying Spend Guard still sees its own signature used on the chain (and, since the night of
+  2026-12-02, closes its own record on that: see the next item). And a refund asked for
   after that time cannot be sent by the guard: its reference check asks HSP for the original payment and gets the
   same refusal, so a refund decided later (a bad-review dispute, for instance) is refused (`REFERENCE_CHECK`) and
   is the operator's to make by hand. Keeping the guard's own verified record of a payment for this is not built.
+- (Changed 2026-12-02, night.) The Spend Guard took the same refusal for "HSP not reachable" when it followed its
+  own unconfirmed payments: such a payment was asked about every few seconds for ever, its budget stayed held, and
+  when its signature had been used on the chain the wallet could not pay again (`PAYMENT_UNRESOLVED`) with no way
+  out. A refusal about one order is now an answer, and the chain decides: the signature used in a finalized block
+  → the payment is recorded as made (`confirmed_by: chain`), its budget committed, the wallet free; past its
+  deadline and unused → closed, budget released; still usable, or the chain cannot be asked → left open. What the
+  chain cannot say is whether HSP attributed the payment to the team: that stays unknown on such a record.
+- (Changed 2026-12-02, night.) Three smaller holes of the money that moves afterwards. A failed paid call now says
+  its refund is `sending` in the same write that says `failed`, and the operator can mark a refund as sent by
+  hand only when it is `manual`, or 20 minutes after the call ended when it is still `sending`, `unknown` (the
+  guard gave no answer about the refund, so it may have sent it) or was never written. Before, a click in the
+  seconds an automatic refund took was accepted, and both went out. A decision's
+  answer no longer carries a treasury transfer's signed authorization (`signature` reads "held by the guard"): one
+  that was never sent is still signed and usable for 15 minutes. And the demo sellers are seeded only onto
+  accounts and agents the seeding itself made: a demo seller's name or a demo agent's id that somebody registered
+  first gets no demo agent, no endpoint secret and none of the labelled reviews (section 4).
 - If the operator retries a `stuck` on-chain record, a new transaction goes out while the earlier one is still
   pending (it is not replaced with the same nonce and a higher fee).
 - The market assumes it runs as a single process. The locks are inside the process, and one process owns

@@ -623,6 +623,10 @@ class Guard:
             raise GuardHttpError(404, "decision not found")
         for k in ("checks", "violations", "context", "items", "payment", "expected"):
             d[k] = loads(d.get(k), None)
+        if d.get("signature"):
+            # a treasury transfer's signed authorization can move the money until it expires, whatever became of the
+            # decision (one that was never sent is still signed): it stays in the guard's file and is not handed out
+            d["signature"] = "held by the guard"
         d["decision_id"] = d["id"]
         d["channel"] = channel_of(d.get("agent"))
         d["channel_label"] = channel_label(d["channel"])
@@ -1240,6 +1244,10 @@ class Guard:
                     res = await track_payment(client, self._expected_for(w, exp, tok), d["flow_id"],
                                               wait_for=confirmed_states(self._level(d.get("wait_for"))),
                                               timeout=0, poll=0)
+            except HspMcpError as e:
+                if e.kind == "tool":  # HSP is there and refuses to answer about this order: the chain decides
+                    await self._close_unanswered_payment(d, w, e)
+                continue  # anything else: HSP not reachable now, ask again next round
             except Exception:  # noqa: BLE001 - HSP not reachable now: ask again next round
                 continue
             upd: dict[str, Any] = {"payment": dumps(_payment(res)), "pay_outcome": res.outcome, "updated_at": iso_now()}
@@ -1267,6 +1275,32 @@ class Guard:
                 upd.update(execution_status="failed",
                            error="Not confirmed by HSP, and the signature expired unused on chain: nothing was paid")
             self.db.update("decisions", "id", d["id"], upd)
+
+    async def _close_unanswered_payment(self, d: dict[str, Any], w: dict[str, Any], refusal: HspMcpError) -> None:
+        """HSP QA stops answering about an order once its time is over ("gateway code 10003: payment timeout", for
+        paid and unpaid orders alike), so no later round will hear how this payment ended. What could move the
+        money is the wallet's signature, and the chain says what became of it:
+
+        - used in a block the chain will not take back → exactly the signed transfer happened: the payment is
+          recorded as made, its budget committed, and the wallet is no longer held (PAYMENT_UNRESOLVED);
+        - past its deadline and unused → nothing was paid: closed, budget released;
+        - still usable, or the chain cannot be asked now → left open and asked again."""
+        unused = await self._unused_on_chain(self.signatures.for_decision(d["id"]))
+        sigs = self.signatures.for_decision(d["id"])  # read again: the question above may have marked one as used
+        note = f"HSP no longer answers about this order ({refusal})"
+        if unused is True:
+            self._spend(w["id"], d["id"], d.get("scope_id"), d["amount_usd"], "released")
+            self.db.update("decisions", "id", d["id"], {
+                "execution_status": "failed", "updated_at": iso_now(),
+                "error": f"{note}, and the signature expired unused on chain: nothing was paid"})
+        elif unused is False and sigs and any(s["authorization_seen"] == "finalized" for s in sigs):
+            self.signatures.settle_spent(d["id"])
+            self._spend(w["id"], d["id"], d.get("scope_id"), d["amount_usd"], "committed")
+            self.db.update("decisions", "id", d["id"], {
+                "execution_status": "executed", "result": "allow", "pay_outcome": "settled", "error": None,
+                "payment": dumps({**(d.get("payment") or {}), "confirmed_by": "chain", "note": (
+                    f"{note}; the chain shows the wallet's signed authorization used in a finalized block")}),
+                "updated_at": iso_now()})
 
     async def _reconcile_signatures(self) -> None:
         view = self.rail.chain_view()

@@ -85,6 +85,12 @@ class SignatureBook:
                         (outcome, None if attribution_verified is None else int(attribution_verified), iso_now(),
                          decision_id))
 
+    def settle_spent(self, decision_id: str) -> None:
+        """The chain, not HSP, closed this payment: only the signatures it shows used in a finalized block count as
+        settled. Another signature of the same order that is still out stays out (and keeps the wallet waiting)."""
+        self.db.execute("UPDATE signatures SET outcome = 'settled', updated_at = ? WHERE decision_id = ? "
+                        "AND authorization_seen = 'finalized'", (iso_now(), decision_id))
+
     # ------------------------------------------------------------------ the rules
     def live_signature(self, payer: str) -> int | None:
         """Latest deadline of a signature this payer may still have out, over all its orders."""
