@@ -112,7 +112,7 @@ function releaseIn(iso: string, now: number): string {
   const t = new Date(iso).getTime();
   if (Number.isNaN(t)) return "—";
   const sec = (t - now) / 1000;
-  return sec <= 60 ? "곧 풀림" : `${formatDuration(Math.ceil(sec / 60) * 60)} 후`;
+  return sec <= 60 ? "Releasing soon" : `in ${formatDuration(Math.ceil(sec / 60) * 60)}`;
 }
 
 function PayoutBlock({ payout: p, name, now }: { payout: ProviderPayout; name: string; now: number }) {
@@ -120,49 +120,49 @@ function PayoutBlock({ payout: p, name, now }: { payout: ProviderPayout; name: s
   const held = p.held ?? [];
   const disputed = p.disputed ?? [];
   return (
-    <section className="payout" aria-label={`${name} 정산 대기`}>
+    <section className="payout" aria-label={`${name} settlement pending`}>
       <div className="payout-head">
         <strong>{name}</strong>
         <TierBadge tier={c?.tier ?? (p.exempt ? "PLATFORM" : null)} />
         {!p.exempt && c && (
           <span className="muted small">
-            1회 가격 상한 <Money value={c.max_price_usd} /> · 정산 보류 {holdText(c.hold_hours)}
+            Per-call price cap <Money value={c.max_price_usd} /> · settlement hold {holdText(c.hold_hours)}
           </span>
         )}
       </div>
       {p.exempt ? (
-        <p className="muted small">마켓이 직접 운영하는 판매자라 정산 보류 없이 미정산 매출 전액을 다음 정산 때 지급합니다.</p>
+        <p className="muted small">This seller is run by the market itself, so all unsettled revenue is paid out at the next settlement with no hold.</p>
       ) : (
         <>
           <div className="payout-amounts">
-            <Stat label="지금 받을 수 있음" value={<Money value={p.releasable_usd} />} tone="accent" hint="다음 정산 때 지급" />
-            <Stat label="보류 중" value={<Money value={p.held_usd} />} hint={`등급 보류 시간 ${holdText(c?.hold_hours)}`} />
+            <Stat label="Available now" value={<Money value={p.releasable_usd} />} tone="accent" hint="Paid at the next settlement" />
+            <Stat label="On hold" value={<Money value={p.held_usd} />} hint={`Tier hold time ${holdText(c?.hold_hours)}`} />
             <Stat
-              label="나쁜 리뷰로 보류"
+              label="Held for bad reviews"
               value={<Money value={p.disputed_usd} />}
               tone={(toNumber(p.disputed_usd) ?? 0) > 0 ? "danger" : undefined}
-              hint="2점 이하 리뷰를 받은 결제"
+              hint="Payments that got a review of 2 or less"
             />
           </div>
           {held.length > 0 && (
             <div className="payout-list">
-              <p className="payout-list-title">보류 중 · {formatCount(held.length)}건</p>
+              <p className="payout-list-title">On hold · {formatCount(held.length)}</p>
               <div className="table-wrap">
                 <table className="table">
                   <thead>
                     <tr>
-                      <th scope="col">호출</th>
+                      <th scope="col">Call</th>
                       <th scope="col" className="num">
-                        금액
+                        Amount
                       </th>
-                      <th scope="col">풀리는 때</th>
+                      <th scope="col">Releases</th>
                     </tr>
                   </thead>
                   <tbody>
                     {held.map((h) => (
                       <tr key={h.invocation_id}>
                         <td>
-                          <Hash value={h.invocation_id} label="호출 ID" head={8} tail={4} />
+                          <Hash value={h.invocation_id} label="Call ID" head={8} tail={4} />
                         </td>
                         <td className="num">
                           <Money value={h.amount} />
@@ -179,14 +179,14 @@ function PayoutBlock({ payout: p, name, now }: { payout: ProviderPayout; name: s
           )}
           {disputed.length > 0 && (
             <div className="payout-list">
-              <p className="payout-list-title">나쁜 리뷰로 보류 · {formatCount(disputed.length)}건</p>
+              <p className="payout-list-title">Held for bad reviews · {formatCount(disputed.length)}</p>
               <div className="table-wrap">
                 <table className="table">
                   <thead>
                     <tr>
-                      <th scope="col">호출</th>
+                      <th scope="col">Call</th>
                       <th scope="col" className="num">
-                        금액
+                        Amount
                       </th>
                     </tr>
                   </thead>
@@ -194,11 +194,11 @@ function PayoutBlock({ payout: p, name, now }: { payout: ProviderPayout; name: s
                     {disputed.map((d) => (
                       <tr key={d.invocation_id}>
                         <td>
-                          <Hash value={d.invocation_id} label="호출 ID" head={8} tail={4} />
+                          <Hash value={d.invocation_id} label="Call ID" head={8} tail={4} />
                           {d.refund && d.refund !== "blocked" && (
                             <>
                               {" "}
-                              <Badge tone="info">환불 진행 중</Badge>
+                              <Badge tone="info">Refund in progress</Badge>
                             </>
                           )}
                         </td>
@@ -228,7 +228,7 @@ function HeldReviewQueue({ refreshKey, onChanged }: { refreshKey: number; onChan
     setBusy({ id: r.id, action: accept ? "accept" : "drop" });
     try {
       await (accept ? api.acceptReview(r.id) : api.dropReview(r.id));
-      toast.success(accept ? "리뷰를 기록했습니다" : "리뷰를 버렸습니다");
+      toast.success(accept ? "Review recorded" : "Review discarded");
     } catch (e) {
       toast.error(errorMessage(e));
     } finally {
@@ -239,11 +239,11 @@ function HeldReviewQueue({ refreshKey, onChanged }: { refreshKey: number; onChan
 
   return (
     <Card
-      title="확인 대기 리뷰"
-      subtitle="리뷰 이유에 숨긴 지시문이 의심돼 보류된 리뷰입니다. 기록하면 판매자 신용에 반영되고, 버리면 반영되지 않습니다."
+      title="Reviews awaiting a check"
+      subtitle="Reviews held because the review reason may contain hidden instructions. Recording one counts it toward the seller's credit; discarding it does not."
       actions={
         <Button size="sm" variant="ghost" onClick={() => void held.reload()} loading={held.loading && !!held.data}>
-          새로고침
+          Refresh
         </Button>
       }
     >
@@ -252,14 +252,14 @@ function HeldReviewQueue({ refreshKey, onChanged }: { refreshKey: number; onChan
       ) : !held.data ? (
         <PageLoader />
       ) : held.data.length === 0 ? (
-        <EmptyState compact title="확인할 리뷰가 없습니다" />
+        <EmptyState compact title="No reviews to check" />
       ) : (
         <ul className="review-list">
           {held.data.map((r) => (
             <ReviewItem key={r.id} review={r}>
               <div className="review-admin">
                 <span className="small muted">
-                  에이전트 <Link to={`/agents/${encodeURIComponent(r.agent_id)}`}>{r.agent_id}</Link>
+                  Agent <Link to={`/agents/${encodeURIComponent(r.agent_id)}`}>{r.agent_id}</Link>
                 </span>
                 {r.flags.length > 0 && (
                   <span className="code-chips">
@@ -278,7 +278,7 @@ function HeldReviewQueue({ refreshKey, onChanged }: { refreshKey: number; onChan
                     disabled={!!busy}
                     onClick={() => void decide(r, true)}
                   >
-                    기록
+                    Record
                   </Button>
                   <Button
                     size="sm"
@@ -287,7 +287,7 @@ function HeldReviewQueue({ refreshKey, onChanged }: { refreshKey: number; onChan
                     disabled={!!busy}
                     onClick={() => void decide(r, false)}
                   >
-                    버림
+                    Discard
                   </Button>
                 </span>
               </div>
@@ -300,23 +300,23 @@ function HeldReviewQueue({ refreshKey, onChanged }: { refreshKey: number; onChan
 }
 
 const DISPUTE_STATE: Record<DisputeStatus, { label: string; tone: Tone }> = {
-  approval: { label: "가드에서 사람 승인 대기", tone: "warning" },
-  unconfirmed: { label: "환불 거래 전송됨, 블록 확인 대기", tone: "info" },
-  unknown: { label: "환불 결과 확인 필요", tone: "warning" },
-  sending: { label: "환불 결과 확인 필요", tone: "warning" },
-  blocked: { label: "환불이 거절됨 — 다시 시도 가능", tone: "danger" },
-  done: { label: "환불 완료", tone: "success" },
+  approval: { label: "Waiting for a person to approve at the guard", tone: "warning" },
+  unconfirmed: { label: "Refund transaction sent, waiting for block confirmation", tone: "info" },
+  unknown: { label: "Refund result needs a look", tone: "warning" },
+  sending: { label: "Refund result needs a look", tone: "warning" },
+  blocked: { label: "Refund was rejected — you can try again", tone: "danger" },
+  done: { label: "Refund complete", tone: "success" },
 };
 
 function disputeState(status: DisputeStatus | null): { label: string; tone: Tone } {
-  return status ? (DISPUTE_STATE[status] ?? { label: status, tone: "neutral" }) : { label: "결정 전", tone: "neutral" };
+  return status ? (DISPUTE_STATE[status] ?? { label: status, tone: "neutral" }) : { label: "Undecided", tone: "neutral" };
 }
 
 /** Actions that ask first: what the operator is about to do, and the button that does it. */
 const DISPUTE_CONFIRM: Partial<Record<DisputeAction, { question: (d: Dispute) => string; label: string }>> = {
-  refund: { question: (d) => `구매자에게 ${formatUsd(d.refund_usd)} 전액을 돌려줄까요?`, label: "환불" },
-  sent: { question: () => "구매자가 환불받은 것을 확인했나요?", label: "환불됨으로 정리" },
-  "not-sent": { question: () => "송금이 나가지 않은 것을 확인했나요?", label: "안 나감으로 정리" },
+  refund: { question: (d) => `Refund the full ${formatUsd(d.refund_usd)} to the buyer?`, label: "Refund" },
+  sent: { question: () => "Did you confirm the buyer received the refund?", label: "Mark as refunded" },
+  "not-sent": { question: () => "Did you confirm the transfer was not sent?", label: "Mark as not sent" },
 };
 
 /** Operator queue: payments a bad review (score ≤ 2) keeps back from the seller — refund the buyer or pay the seller. */
@@ -331,10 +331,10 @@ function DisputeQueue({ refreshKey, onChanged }: { refreshKey: number; onChanged
     try {
       const res = await api.decideDispute(d.invocation_id, action);
       const status = ("dispute" in res ? res.dispute : res).status;
-      if (action === "release") toast.success("판매자에게 지급하기로 했습니다 — 보류 시간이 지나면 정산됩니다");
-      else if (action === "not-sent") toast.info("안 나감으로 정리했습니다 — 다시 환불하거나 지급할 수 있습니다");
-      else if (status === "done") toast.success(action === "sent" ? "환불됨으로 정리했습니다" : `구매자에게 ${formatUsd(d.refund_usd)} 를 환불했습니다`);
-      else toast.info(`환불 진행 중 — ${disputeState(status).label}`); // 202: out, not finished
+      if (action === "release") toast.success("Payout to the seller approved — it settles once the hold time passes");
+      else if (action === "not-sent") toast.info("Marked as not sent — you can refund again or pay out");
+      else if (status === "done") toast.success(action === "sent" ? "Marked as refunded" : `Refunded ${formatUsd(d.refund_usd)} to the buyer`);
+      else toast.info(`Refund in progress — ${disputeState(status).label}`); // 202: out, not finished
     } catch (e) {
       toast.error(errorMessage(e));
     } finally {
@@ -359,22 +359,22 @@ function DisputeQueue({ refreshKey, onChanged }: { refreshKey: number; onChanged
 
   const actions = (d: Dispute) => {
     const s = d.dispute_status;
-    if (s === null || s === "blocked") return [button(d, "refund", "환불", "primary", true), button(d, "release", "지급", "secondary")];
+    if (s === null || s === "blocked") return [button(d, "refund", "Refund", "primary", true), button(d, "release", "Pay out", "secondary")];
     if (s === "done") return [];
     // `refund` again only looks up the earlier transfer, it never sends twice: no confirmation needed
-    const out = [button(d, "refund", "다시 확인", "primary")];
-    if (s === "unknown" || s === "sending" || s === "unconfirmed") out.push(button(d, "sent", "환불됨으로 정리", "secondary", true));
-    if (s === "unknown" || s === "sending") out.push(button(d, "not-sent", "안 나감으로 정리", "secondary", true));
+    const out = [button(d, "refund", "Check again", "primary")];
+    if (s === "unknown" || s === "sending" || s === "unconfirmed") out.push(button(d, "sent", "Mark as refunded", "secondary", true));
+    if (s === "unknown" || s === "sending") out.push(button(d, "not-sent", "Mark as not sent", "secondary", true));
     return out;
   };
 
   return (
     <Card
-      title="나쁜 리뷰로 보류된 결제"
-      subtitle="2점 이하 리뷰를 받아 판매자에게 지급하지 않고 붙잡아 둔 결제입니다. 환불하면 수수료까지 전액을 구매자에게 돌려주고, 지급하면 보류 시간이 지난 뒤 판매자에게 정산합니다."
+      title="Payments held for bad reviews"
+      subtitle="Payments held back from the seller after a review of 2 or less. A refund returns everything, fees included, to the buyer; a payout settles with the seller once the hold time passes."
       actions={
         <Button size="sm" variant="ghost" onClick={() => void list.reload()} loading={list.loading && !!list.data}>
-          새로고침
+          Refresh
         </Button>
       }
     >
@@ -383,7 +383,7 @@ function DisputeQueue({ refreshKey, onChanged }: { refreshKey: number; onChanged
       ) : !list.data ? (
         <PageLoader />
       ) : list.data.length === 0 ? (
-        <EmptyState compact title="보류된 결제가 없습니다" />
+        <EmptyState compact title="No payments on hold" />
       ) : (
         <ul className="review-list">
           {list.data.map((d) => {
@@ -399,13 +399,13 @@ function DisputeQueue({ refreshKey, onChanged }: { refreshKey: number; onChanged
                       <span className="review-score">{d.score}/5</span>
                     </>
                   ) : (
-                    <span className="muted small">리뷰 없음</span>
+                    <span className="muted small">No review</span>
                   )}
                   <span className="small muted">
-                    에이전트 <Link to={`/agents/${encodeURIComponent(d.agent_id)}`}>{d.agent_id}</Link>
+                    Agent <Link to={`/agents/${encodeURIComponent(d.agent_id)}`}>{d.agent_id}</Link>
                   </span>
                   <span className="muted small" title={formatDateTime(d.paid_at)}>
-                    결제 {timeAgo(d.paid_at)}
+                    Paid {timeAgo(d.paid_at)}
                   </span>
                   <span className="review-chain">
                     <Badge tone={st.tone} dot>
@@ -416,24 +416,24 @@ function DisputeQueue({ refreshKey, onChanged }: { refreshKey: number; onChanged
                 {d.reason ? (
                   <p className="review-reason">{d.reason}</p>
                 ) : (
-                  <p className="muted small">리뷰는 버려졌지만 진행 중인 환불이 남아 있습니다.</p>
+                  <p className="muted small">The review was discarded, but a refund is still in progress.</p>
                 )}
                 <p className="dispute-amounts small">
-                  환불될 금액 <Money value={d.refund_usd} strong /> <span className="muted">(수수료 포함)</span> · 판매자 몫{" "}
+                  Refund amount <Money value={d.refund_usd} strong /> <span className="muted">(fees included)</span> · seller share{" "}
                   <Money value={d.net} />
                 </p>
                 {d.error && <p className={d.dispute_status === "blocked" ? "danger-text small" : "muted small"}>{d.error}</p>}
                 <div className="review-admin">
-                  <Hash value={d.invocation_id} label="호출 ID" head={8} tail={4} />
+                  <Hash value={d.invocation_id} label="Call ID" head={8} tail={4} />
                   <span className="review-admin-actions">
                     {ask && confirm ? (
-                      <span className="inline-confirm" role="group" aria-label={`${confirm.label} 확인`}>
+                      <span className="inline-confirm" role="group" aria-label={`Confirm ${confirm.label}`}>
                         <span className="small dispute-question">{confirm.question(d)}</span>
                         <Button size="sm" variant="primary" loading={!!busy} onClick={() => void act(d, ask)}>
                           {confirm.label}
                         </Button>
                         <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => setConfirming(null)}>
-                          취소
+                          Cancel
                         </Button>
                       </span>
                     ) : (
@@ -643,8 +643,8 @@ export default function ProviderPage() {
       {user && (payouts.error || (payouts.data && payouts.data.length > 0)) && (
         <Card
           className="payout-card"
-          title="정산 대기"
-          subtitle="판매자 등급에 따라 매출이 잠시 보류됩니다. 보류가 풀린 금액은 다음 정산 때 지급됩니다."
+          title="Settlement pending"
+          subtitle="Revenue is held for a while depending on the seller tier. Released amounts are paid at the next settlement."
         >
           {payouts.error ? (
             <Alert tone="danger">{payouts.error}</Alert>

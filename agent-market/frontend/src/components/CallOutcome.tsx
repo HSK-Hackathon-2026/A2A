@@ -84,7 +84,7 @@ export function CallOutcome({ job }: { job: CallJob }) {
       <div className="outcome-head">
         {capRefusal ? (
           <Badge tone="danger" dot>
-            판매자 가격 상한 초과
+            Seller price cap exceeded
           </Badge>
         ) : (
           <CallStatusBadge status={job.status} />
