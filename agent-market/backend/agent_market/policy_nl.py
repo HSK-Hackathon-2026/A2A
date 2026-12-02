@@ -287,6 +287,7 @@ def changes(before: SpendPolicy, after: SpendPolicy, cat: dict[str, Any] | None 
     add("time_window", "Allowed hours", window_text(before.time_window.model_dump() if before.time_window else None),
         window_text(after.time_window.model_dump() if after.time_window else None))
     add("allowed_tokens", "Payment tokens", ", ".join(before.allowed_tokens), ", ".join(after.allowed_tokens))
+    add("max_quote_fee_usd", "Quote fee cap", _money(before.max_quote_fee_usd), _money(after.max_quote_fee_usd))
     add("velocity", "Payment rate", f"{before.velocity_max_tx} per {before.velocity_window_sec}s",
         f"{after.velocity_max_tx} per {after.velocity_window_sec}s")
     add("min_seller_tier", "Minimum seller tier", before.min_seller_tier or "None", after.min_seller_tier or "None")

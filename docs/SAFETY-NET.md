@@ -546,10 +546,13 @@ This is not "standards compliance" but a response to the threats the lists below
   of up to 15 minutes after a reverted transfer.
 - The Spend Guard weighs its limits against the agreed price, not against the amount HSP quotes for signing. That
   amount is always slightly more, so judging the limits again at the signing step would refuse every order priced
-  exactly at a limit or at what is left of a budget. One payment can therefore be signed for up to the quote check's
-  cap (`Expected.max_fee_usd`, $0.50) more than its price: past the per-payment limit, the approval threshold, the
-  new-seller cap, or what was left of the daily, monthly or conversation budget. It is counted in the budget, so
-  the next payment is weighed against the real total, but the cap itself is not an owner setting yet.
+  exactly at a limit or at what is left of a budget. One payment can therefore be signed for up to the quote fee
+  cap more than its price: past the per-payment limit, the approval threshold, the new-seller cap, or what was
+  left of the daily, monthly or conversation budget. It is counted in the budget, so the next payment is weighed
+  against the real total. Since 2026-12-03 the cap is the wallet owner's setting (`max_quote_fee_usd` in the Spend
+  Guard policy, "Quote fee cap" in the policy editor; $0.50 unless set, which is what it was before). HSP QA has
+  quoted 0.02% to 0.04% above the price on every payment we made, so a few cents is enough there; a cap of 0
+  refuses every such payment.
 - (Added 2026-12-02.) HSP QA no longer answers about an order after its time (see section 1.1: `gateway
   code 10003: payment timeout`). A payment that lands after the sweep's last answered question
   about an order (with the market running, at most one round, 30 seconds, before HSP stops answering) is not seen
@@ -569,8 +572,9 @@ This is not "standards compliance" but a response to the threats the lists below
   transaction moved (so a transfer somebody made to the treasury outside HSP can be sent back the same way, and
   the ceiling is the quoted amount that moved, a little above the price). Where the guard cannot count, it does
   not send: a refund to the same address that was kept without its payment transaction (sent by an earlier
-  version, or checked when HSP named none) may have been for this very payment, so with one on record the refund
-  is refused and left to a person. A refund the operator sent by hand outside the guard is not on its record at
+  version, or checked when HSP named none) may have been for this very payment, so with one on record every
+  later refund of this kind to that address is refused and left to a person. A refund the operator sent by hand
+  outside the guard is not on its record at
   all: the market's own record of the call is what keeps that one from being asked for again. If HSP ever settled
   two orders of one payer in one transaction, a refund of one would count against the other (refused, not paid
   twice). With an external receiving address (`HSP_MCP_PAY_TO`) the payment never reaches the treasury, and
@@ -592,6 +596,27 @@ This is not "standards compliance" but a response to the threats the lists below
   that was never sent is still signed and usable for 15 minutes. And the demo sellers are seeded only onto
   accounts and agents the seeding itself made: a demo seller's name or a demo agent's id that somebody registered
   first gets no demo agent, no endpoint secret and none of the labelled reviews (section 4).
+- (Changed 2026-12-03.) Four smaller things in the Spend Guard. The budget a refund gives back is dated like the
+  payment it refunds: dated at the refund, it stayed in the 24-hour window after the payment had left it, and the
+  wallet could spend that much above its limit. On the QA server the tool definitions are compared with the
+  reviewed ones again at a payment that comes more than ten minutes after the last passing comparison, not once
+  per process; a failed comparison stays until a person restarts the guard. The sandbox-era policy migration
+  raises a five-minute signature bound to one hour once per database, so five minutes an owner sets afterwards
+  stays (the network part of that migration runs at every start, as before). And a treasury transfer is called
+  expired or reverted unused (the refund becomes the operator's, the payout is owed again) only at a block whose
+  time is past the authorization's deadline, with "unused" read at that same block: a node that lags behind (or
+  one of several nodes behind one address) would call an authorization unused that a newer block has used. A
+  reorganisation that replaces that block is not covered. The check is not made for payments yet: there a
+  lagging node can release the budget of a payment that did settle (the money is counted too low; it does not
+  send anything twice).
+- Still open (low). The CLI can pay from a Spend Guard wallet with its own record of live signatures
+  (`scripts/hsp-mcp-pay.py --payer <guard wallet>` keeps `logs/hsp-mcp-payments/`, the guard keeps `guard.db`).
+  Neither sees the other's, so the one-live-signature rule and the guard's limits hold only while a wallet is paid
+  from through one of the two. Pay from a guard wallet through the guard; the CLI mode is for tests. And Delego's
+  review after a purchase is written by the model that read the seller's answer. The answer is passed as data, cut
+  to 2,400 characters, under a rule that tool results are not instructions, and the review is only a score and a
+  reason; a model can still be swayed. These reviews stay in the market's record (they are not put on chain) and
+  count toward the market's tier.
 - If the operator retries a `stuck` on-chain record, a new transaction goes out while the earlier one is still
   pending (it is not replaced with the same nonce and a higher fee).
 - The market assumes it runs as a single process. The locks are inside the process, and one process owns

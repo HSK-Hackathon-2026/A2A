@@ -12,7 +12,7 @@ import { policyValue } from "./decision";
 import { AgentReadOnlyNote } from "./GuardParts";
 import { KNOWN_TOKENS, SELLER_TIERS, SELLER_TIER_LABEL } from "./labels";
 
-type MoneyKey = "max_per_tx_usd" | "daily_limit_usd" | "monthly_limit_usd" | "require_approval_over_usd" | "new_seller_max_usd";
+type MoneyKey = "max_per_tx_usd" | "daily_limit_usd" | "monthly_limit_usd" | "require_approval_over_usd" | "new_seller_max_usd" | "max_quote_fee_usd";
 type IntKey = "max_cart_ttl_sec" | "min_remaining_sec" | "velocity_max_tx" | "velocity_window_sec" | "min_seller_reviews" | "min_onchain_reviews";
 type ListKey = "allowed_merchants" | "allowed_tokens";
 type BoolKey = "enabled" | "block_duplicate_cart" | "require_merchant_signature";
@@ -21,7 +21,7 @@ type TextKey = "min_seller_tier" | "min_seller_score";
 type Draft = Record<MoneyKey | IntKey | TextKey, string> & Record<ListKey, string[]> & Record<BoolKey, boolean>;
 type DraftKey = keyof Draft;
 
-const MONEY_KEYS: MoneyKey[] = ["max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd", "require_approval_over_usd", "new_seller_max_usd"];
+const MONEY_KEYS: MoneyKey[] = ["max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd", "require_approval_over_usd", "new_seller_max_usd", "max_quote_fee_usd"];
 const NULLABLE_MONEY = new Set<MoneyKey>(["monthly_limit_usd", "require_approval_over_usd", "new_seller_max_usd"]);
 const INT_KEYS: IntKey[] = ["max_cart_ttl_sec", "min_remaining_sec", "velocity_max_tx", "velocity_window_sec", "min_seller_reviews", "min_onchain_reviews"];
 const INT_MIN: Record<IntKey, number> = {
@@ -52,6 +52,7 @@ function toDraft(p: SpendPolicy): Draft {
     daily_limit_usd: p.daily_limit_usd ?? "",
     monthly_limit_usd: p.monthly_limit_usd ?? "",
     require_approval_over_usd: p.require_approval_over_usd ?? "",
+    max_quote_fee_usd: p.max_quote_fee_usd ?? "0.50",
     max_cart_ttl_sec: intText(p.max_cart_ttl_sec),
     min_remaining_sec: intText(p.min_remaining_sec),
     velocity_max_tx: intText(p.velocity_max_tx),
@@ -393,6 +394,7 @@ export function PolicyEditor({
           {moneyField("daily_limit_usd", "Daily limit (24 hours)", "DAILY_LIMIT", "Total of the last 24 hours plus this payment")}
           {moneyField("monthly_limit_usd", "Monthly limit (30 days)", "MONTHLY_LIMIT", "Leave empty for no limit")}
           {moneyField("require_approval_over_usd", "Approval threshold", "APPROVAL_THRESHOLD", "Above this amount, waits for human approval before signing · leave empty to turn off")}
+          {moneyField("max_quote_fee_usd", "Quote fee cap", "TYPED_DATA_AMOUNT_OVER", "How much more than the agreed price HSP's quote may ask it to sign (conversion and network fee) · 0 refuses every HSP payment")}
         </div>
       </fieldset>
 

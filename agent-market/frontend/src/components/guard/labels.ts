@@ -248,6 +248,7 @@ export const POLICY_FIELD_LABEL: Labels = {
   min_remaining_sec: "Minimum remaining validity",
   max_cart_ttl_sec: "Maximum cart validity",
   max_signature_validity_sec: "Signature validity",
+  max_quote_fee_usd: "Quote fee cap",
   velocity_max_tx: "Max payments per window",
   velocity_window_sec: "Rate window",
   block_duplicate_cart: "Block duplicate carts",

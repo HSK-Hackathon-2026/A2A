@@ -280,6 +280,19 @@ class Chain:
     async def block_number(self) -> int:
         return int(await self.rpc("eth_blockNumber"), 16)
 
+    async def latest_block(self) -> tuple[int, int]:
+        """Number and timestamp of the newest block this node knows. A node that lags behind answers about an older
+        chain, and behind one address there may be several nodes: what is concluded from this block is read at
+        this block number, not at "latest" again."""
+        out = await self.rpc("eth_getBlockByNumber", ["latest", False])
+        number, stamp = (str(out.get(k) or "") for k in ("number", "timestamp")) if isinstance(out, dict) else ("", "")
+        if not (number.startswith("0x") and stamp.startswith("0x")):
+            raise ChainError("The node names no newest block")
+        try:
+            return int(number, 16), int(stamp, 16)
+        except ValueError:
+            raise ChainError("The node's newest block cannot be read") from None
+
     async def finalized_block(self) -> int:
         """The newest block the chain will not take back."""
         out = await self.rpc("eth_getBlockByNumber", ["finalized", False])

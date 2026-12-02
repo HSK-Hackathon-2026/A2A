@@ -511,7 +511,11 @@ def test_transfer_outcomes_unconfirmed_reverted_refused(world):
         assert "reverted" in d["error"] and spend_status(g, d["decision_id"]) == "reserved"
         await g.reconcile()
         assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "unconfirmed"
-        expire_transfer(g, d["decision_id"])  # dead and unused: only now is it over
+        expire_transfer(g, d["decision_id"])
+        node.behind_sec = 3600  # a node that lags behind has not seen the deadline pass: its "unused" is not final
+        await g.reconcile()
+        assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "unconfirmed"
+        node.behind_sec = 0  # dead and unused: only now is it over
         await g.reconcile()
         done = await world.provider.get_decision(d["decision_id"])
         assert done["execution_status"] == "failed" and "reverted" in done["error"]
@@ -525,6 +529,10 @@ def test_transfer_outcomes_unconfirmed_reverted_refused(world):
         await g.reconcile()
         assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "unconfirmed"
         expire_transfer(g, d["decision_id"])
+        node.behind_sec = 3600
+        await g.reconcile()
+        assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "unconfirmed"
+        node.behind_sec = 0
         await g.reconcile()
         done = await world.provider.get_decision(d["decision_id"])
         assert done["execution_status"] == "failed" and done["payment"]["receipt"] == "expired"
@@ -572,9 +580,14 @@ def test_sandbox_era_policies_are_migrated(tmp_path, world):
     old = {**json.loads(g.wallet_row(world.agent["id"])["policy"]), "allowed_networks": ["hashkey-testnet"],
            "max_signature_validity_sec": 300}
     g.db.update("wallets", "id", world.agent["id"], {"policy": dumps(old)})
+    g.db.execute("PRAGMA user_version = 0")  # a database the sandbox-era guard left
     again = Guard(tmp_path / "guard", world.rail)
     pol = json.loads(again.wallet_row(world.agent["id"])["policy"])
     assert pol["allowed_networks"] == ["sepolia"] and pol["max_signature_validity_sec"] == 3600
+    # once: five minutes an owner sets afterwards looks like the old default, and is theirs
+    again.set_policy(world.agent["id"], {"max_signature_validity_sec": 300})
+    later = Guard(tmp_path / "guard", world.rail)
+    assert json.loads(later.wallet_row(world.agent["id"])["policy"])["max_signature_validity_sec"] == 300
 
 
 # ====================================================================== review findings (C1)
@@ -1033,6 +1046,31 @@ def test_the_budget_holds_what_the_wallet_signs(world):
     run(go())
 
 
+def test_how_much_a_quote_may_add_to_the_price_is_the_owners_setting(world):
+    """HSP's quote for signing is a little more than the price. How much more one payment may be signed for is the
+    wallet owner's (max_quote_fee_usd, $0.50 unless set), and a quote over it is refused before any signature."""
+    cg, wid = world.cg, world.agent["id"]
+
+    async def go():
+        g = world.emb.guard  # a policy stored before the setting existed reads, and is weighed, as $0.50
+        stored = json.loads(g.wallet_row(wid)["policy"])
+        del stored["max_quote_fee_usd"]
+        g.db.update("wallets", "id", wid, {"policy": dumps(stored)})
+        assert (await cg.get_wallet(wid))["policy"]["max_quote_fee_usd"] == "0.50"
+        world.fake.tamper["raw_and_value"] = 60_000  # a $0.05 order quoted at 0.06 USDC
+        await cg.set_policy(wid, {"max_quote_fee_usd": "0.005"})
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay("0.05")
+        assert "TYPED_DATA_AMOUNT_OVER" in codes(e.value.decision) and not world.fake.signatures
+        await cg.set_policy(wid, {"max_quote_fee_usd": "0.01"})
+        assert (await world.pay("0.05"))["execution_status"] == "executed" and await world.spent() == "0.06"
+        for bad in ("-0.01", "", "much"):
+            with pytest.raises(GuardError):
+                await cg.set_policy(wid, {"max_quote_fee_usd": bad})
+        assert (await cg.get_wallet(wid))["policy"]["max_quote_fee_usd"] == "0.01"
+    run(go())
+
+
 def test_a_refund_gives_back_the_price_and_the_rest_that_was_signed_stays_counted(world):
     async def go():
         world.fake.tamper["raw_and_value"] = 200_000  # a $0.05 order signed at $0.20
@@ -1044,6 +1082,79 @@ def test_a_refund_gives_back_the_price_and_the_rest_that_was_signed_stays_counte
         with pytest.raises(PaymentBlocked):  # the order was for $0.05: no more than that is refunded
             await world.provider.transfer(world.treasury["id"], world.agent["address"], "0.15", purpose="refund",
                                           reference={"flow_id": paid["flow_id"]})
+    run(go())
+
+
+def test_a_refund_of_an_older_payment_makes_no_room_above_the_daily_limit(world):
+    """The budget a refund gives back is dated like the payment. Dated at the refund, it would still be in the
+    24-hour window when the payment has left it, and the wallet could spend that much more than its limit."""
+    g = world.emb.guard
+
+    async def go():
+        paid = await world.pay("0.05")
+        g.db.execute("UPDATE spend SET created_at = ? WHERE decision_id = ?",
+                     (iso(now() - timedelta(hours=25)), paid["decision_id"]))  # paid more than a day ago
+        assert await world.spent() == "0.00"
+        r = await world.provider.transfer(world.treasury["id"], world.agent["address"], "0.05", purpose="refund",
+                                          reference={"flow_id": paid["flow_id"]})
+        assert r["execution_status"] == "executed" and await world.spent() == "0.00"  # not -0.05
+        again = await world.pay("0.05")  # a payment refunded within the day still gets its budget back
+        assert await world.spent() == "0.05"
+        await world.provider.transfer(world.treasury["id"], world.agent["address"], "0.05", purpose="refund",
+                                      reference={"flow_id": again["flow_id"]})
+        assert await world.spent() == "0.00"
+    run(go())
+
+
+def test_the_tool_definitions_are_compared_again_after_a_while(world, monkeypatch):
+    """Once per process would miss a definition the server changes later. A passing comparison is repeated after
+    TOOL_PINS_RECHECK_SEC; a failed one stays until a person restarts the guard."""
+    from agent_market.guard import service
+    from hspkit.policy import Check
+
+    g, answers, asked = world.emb.guard, [True, True, False, True], []
+
+    def compare(tools, pins):
+        asked.append(len(asked))
+        return (Check(code="TOOL_PINS", name="Tool definitions", ok=answers[len(asked) - 1], detail="compared",
+                      severity="info"),)
+
+    class Client:
+        async def list_tools(self):
+            return []
+
+    monkeypatch.setattr(service, "check_tools", compare)
+    monkeypatch.setattr(type(g.rail), "is_qa", property(lambda self: True))
+
+    async def go():
+        assert (await g._tool_checks(Client()))[0].ok and len(asked) == 1
+        assert (await g._tool_checks(Client()))[0].ok and len(asked) == 1  # within the interval: not asked again
+        g._tools_checked_at -= service.TOOL_PINS_RECHECK_SEC + 1
+        assert (await g._tool_checks(Client()))[0].ok and len(asked) == 2
+        g._tools_checked_at -= service.TOOL_PINS_RECHECK_SEC + 1
+        bad = (await g._tool_checks(Client()))[0]  # the server changed a definition
+        assert not bad.ok and bad.severity == "block" and len(asked) == 3
+        g._tools_checked_at -= service.TOOL_PINS_RECHECK_SEC + 1
+        assert not (await g._tool_checks(Client()))[0].ok and len(asked) == 3  # stays, however long ago
+
+        # two payments comparing at the same moment: the one that saw the changed definitions is not overwritten
+        g._tools_check, order = None, []
+
+        class Slow:
+            def __init__(self, ok: bool, wait: float):
+                self.ok, self.wait = ok, wait
+
+            async def list_tools(self):
+                await asyncio.sleep(self.wait)
+                order.append(self.ok)
+                return [self.ok]
+
+        monkeypatch.setattr(service, "check_tools", lambda tools, pins: (
+            Check(code="TOOL_PINS", name="Tool definitions", ok=tools[0], detail="compared", severity="info"),))
+        g._tools_check = Check(code="TOOL_PINS", name="Tool definitions", ok=True, detail="compared", severity="info")
+        g._tools_checked_at -= service.TOOL_PINS_RECHECK_SEC + 1
+        await asyncio.gather(g._tool_checks(Slow(False, 0.01)), g._tool_checks(Slow(True, 0.03)))
+        assert order == [False, True] and not g._tools_check.ok
     run(go())
 
 

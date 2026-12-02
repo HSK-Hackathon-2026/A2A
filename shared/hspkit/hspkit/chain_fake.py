@@ -60,6 +60,7 @@ class FakeChainNode:
         self.nonces: dict[str, int] = {}
         self.block = 1_000
         self.final_lag = 0          # how many blocks the newest finalized block is behind the newest one
+        self.behind_sec = 0         # how far this node's newest block is behind the clock (a node that lags)
         self.txs: dict[str, dict[str, Any]] = {}
         self.receipts: dict[str, dict[str, Any]] = {}
         self.pool: list[str] = []          # accepted, not yet in a block (``pending`` keeps them here)
@@ -142,7 +143,8 @@ class FakeChainNode:
             return self._ok(rid, hex(self.block))
         if method == "eth_getBlockByNumber":
             lag = self.final_lag if params and params[0] == "finalized" else 0
-            return self._ok(rid, {"number": hex(self.block - lag), "baseFeePerGas": hex(BASE_FEE)})
+            return self._ok(rid, {"number": hex(self.block - lag), "baseFeePerGas": hex(BASE_FEE),
+                                  "timestamp": hex(int(time.time()) - self.behind_sec)})
         if method == "eth_gasPrice":
             return self._ok(rid, hex(BASE_FEE))
         if method == "eth_maxPriorityFeePerGas":
