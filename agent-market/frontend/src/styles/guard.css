@@ -1489,6 +1489,18 @@ a.g-kpi:hover {
   min-width: 0;
 }
 
+/* pre-signature checks and spend policy, stacked in the left column */
+.g-dd-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.g-dd-lead {
+  margin: 0;
+}
+
 .g-dd-section {
   display: flex;
   flex-direction: column;
@@ -2681,4 +2693,19 @@ a.g-kpi:hover {
   .g-kpi-value {
     font-size: 20px;
   }
+}
+
+/* one live signature per wallet / payments HSP has not confirmed (guard panel and console) */
+.g-panel-note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--warning-ink);
+  background: var(--warning-soft);
+  border: 1px dashed #f3d9a4;
+}
+
+.g-sig-state code {
+  font-size: 12px;
 }

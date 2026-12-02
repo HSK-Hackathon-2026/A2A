@@ -64,6 +64,11 @@
   background: linear-gradient(90deg, var(--success), var(--danger));
 }
 
+/* unconfirmed: submitted, HSP has not confirmed yet (the money may have moved) — amber, dashed, no motion */
+.rail-step.is-unconfirmed .rail-line {
+  background: repeating-linear-gradient(90deg, var(--warning) 0 6px, transparent 6px 10px);
+}
+
 .rail-step.is-skipped .rail-line {
   background: repeating-linear-gradient(90deg, var(--border-strong) 0 5px, transparent 5px 9px);
 }
@@ -122,6 +127,13 @@
   border-color: var(--warning);
   color: #fff;
   animation: node-pulse-warn 1.4s ease-out infinite;
+}
+
+.rail-step.is-unconfirmed .rail-node {
+  background: var(--warning-soft);
+  border-color: var(--warning);
+  border-style: dashed;
+  color: var(--warning-ink);
 }
 
 .rail-step.is-skipped .rail-node {
@@ -201,7 +213,8 @@
   color: var(--danger-ink);
 }
 
-.rail-step.is-approval .rail-label {
+.rail-step.is-approval .rail-label,
+.rail-step.is-unconfirmed .rail-label {
   color: var(--warning-ink);
 }
 
@@ -296,6 +309,12 @@
   border-color: #f6dca8;
 }
 
+.step-item.is-unconfirmed .step-num {
+  background: var(--warning-soft);
+  color: var(--warning-ink);
+  border: 1px dashed var(--warning);
+}
+
 .step-head {
   display: flex;
   align-items: center;
@@ -334,7 +353,8 @@
   color: var(--danger-ink);
 }
 
-.step-state.is-approval {
+.step-state.is-approval,
+.step-state.is-unconfirmed {
   background: var(--warning-soft);
   color: var(--warning-ink);
 }
@@ -411,6 +431,17 @@
 .flow-box-blocked {
   background: linear-gradient(135deg, #fff1f2, #fde8ea);
   border-color: #f4bcc2;
+}
+
+/* payment submitted, HSP has not confirmed it yet */
+.flow-box-pending {
+  background: linear-gradient(135deg, #fffaf0, #fff5e1);
+  border-color: #f3d9a4;
+  border-style: dashed;
+}
+
+.flow-box-pending .flow-box-title {
+  color: var(--warning-ink);
 }
 
 .flow-box-head {

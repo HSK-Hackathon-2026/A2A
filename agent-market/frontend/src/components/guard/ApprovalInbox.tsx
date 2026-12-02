@@ -28,10 +28,14 @@ function reportOutcome(toast: ReturnType<typeof useToast>, approve: boolean, r: 
     return;
   }
   if (r && r.execution_status === "failed") {
-    toast.error(`Signed, but execution failed: ${r.error || r.summary || "HSP Gateway submission failed"}`);
+    toast.error(`Approved, but the payment failed: ${r.error || r.summary || "HSP did not settle it"}`);
     return;
   }
-  toast.success(`Approved — the guard signs and submits to HSP Gateway${r?.tx_hash ? ` · tx ${shortHash(r.tx_hash)}` : ""}`);
+  if (r && r.execution_status === "unconfirmed") {
+    toast.info("Approved and submitted — waiting for HSP to confirm (nothing is paid twice)");
+    return;
+  }
+  toast.success(`Approved — the guard signed the order and HSP settled it${r?.tx_hash ? ` · tx ${shortHash(r.tx_hash)}` : ""}`);
 }
 
 export function ApprovalCard({

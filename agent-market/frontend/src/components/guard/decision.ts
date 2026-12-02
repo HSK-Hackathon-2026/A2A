@@ -7,6 +7,11 @@ import {
   PAYMENT_SUCCESS,
   POLICY_ACTION_LABEL,
   POLICY_FIELD_LABEL,
+  PRESIGN_CODES,
+  SELLER_RULE_CODES,
+  SELLER_TIER_LABEL,
+  SIGNATURE_HOLD_CODES,
+  TX_STATUS,
   VIOLATION_LABEL,
   labelOf,
 } from "./labels";
@@ -52,12 +57,65 @@ export function violationName(v: { code: string; name?: string | null }): string
   return v.name && v.name !== v.code ? v.name : labelOf(VIOLATION_LABEL, v.code);
 }
 
-export function isGatewayPayment(p: GuardPayment | null | undefined): p is GuardPayment & { status: string } {
-  return !!p && typeof p.status === "string" && p.status.startsWith("payment-");
+/** HSP's record of a payment (`query_payment`: status payment-…). */
+export function isHspPayment(p: GuardPayment | null | undefined): p is GuardPayment & { status: string } {
+  return !!p && p.kind !== "transfer" && typeof p.status === "string" && p.status.startsWith("payment-");
 }
 
-export function isChainTx(p: GuardPayment | null | undefined): p is GuardPayment & { hash: string } {
-  return !!p && typeof p.hash === "string" && !isGatewayPayment(p);
+/** The guard's own on-chain transfer (refund / settlement / payout: transferWithAuthorization). */
+export function isTransferTx(p: GuardPayment | null | undefined): p is GuardPayment & { kind: "transfer" } {
+  return !!p && (p.kind === "transfer" || (typeof p.hash === "string" && !isHspPayment(p)));
+}
+
+/** Transaction hash of a decision: the decision's own, HSP's tx_signature, or the transfer's. */
+export function txHashOf(d: GuardDecision): string | null {
+  const p = d.payment;
+  return d.tx_hash || str(p?.tx_signature) || str(p?.tx_hash) || str(p?.hash) || null;
+}
+
+/** Chain id of a decision's payment (CAIP-2 "eip155:11155111" on HSP records, `chain_id` on transfers). */
+export function chainIdOf(d: GuardDecision): number | null {
+  const p = d.payment;
+  if (typeof p?.chain_id === "number") return p.chain_id;
+  const m = typeof p?.chain === "string" ? /^eip155:(\d+)$/i.exec(p.chain) : null;
+  return m ? Number(m[1]) : null;
+}
+
+/** Live signature this decision made (EIP-3009 authorizations stay valid until `signed_until`). */
+export function signatureLive(d: GuardDecision, now = Date.now()): boolean {
+  if (!d.signed_until) return false;
+  const t = Date.parse(d.signed_until);
+  return Number.isFinite(t) && t > now;
+}
+
+/** Why a payment was refused before signing, from the failed codes (most specific first). */
+export type BlockKind = "frozen" | "tools" | "signature" | "seller" | "presign" | "policy";
+
+export const BLOCK_KIND_TITLE: Record<BlockKind, string> = {
+  frozen: "Wallet frozen — the wallet key did not sign",
+  tools: "HSP MCP tools changed — payments paused until a person reviews them",
+  signature: "An earlier signature of this wallet is still open — not signed yet",
+  seller: "The seller does not meet your seller rules — the wallet key did not sign",
+  presign: "Pre-signature checks failed — the wallet key did not sign",
+  policy: "Blocked by your spend policy — the wallet key did not sign",
+};
+
+export function blockKindOf(violations: { code: string; ok?: boolean; severity?: string }[] | null | undefined): BlockKind {
+  const codes = (violations ?? []).filter((v) => !v.ok && v.severity !== "info").map((v) => v.code);
+  if (codes.includes("WALLET_FROZEN")) return "frozen";
+  if (codes.includes("TOOLS_PINNED")) return "tools";
+  if (codes.some((c) => SIGNATURE_HOLD_CODES.has(c))) return "signature";
+  if (codes.some((c) => SELLER_RULE_CODES.has(c))) return "seller";
+  if (codes.some((c) => PRESIGN_CODES.has(c))) return "presign";
+  return "policy";
+}
+
+/** Pre-signature checks (HSP order, quote, typed data, final payload) vs spend-policy rules of a check list. */
+export function splitChecks(checks: PolicyCheck[] | null | undefined): { presign: PolicyCheck[]; policy: PolicyCheck[] } {
+  const presign: PolicyCheck[] = [];
+  const policy: PolicyCheck[] = [];
+  for (const c of checks ?? []) (PRESIGN_CODES.has(c.code) ? presign : policy).push(c);
+  return { presign, policy };
 }
 
 export function paymentStatusOf(d: GuardDecision): string | null {
@@ -117,59 +175,75 @@ export const STEP_STATE_TEXT: Record<StepState, string> = {
   none: "Not signed",
 };
 
-/** request → policy check → signature → submission → on chain */
+/** HSP order → pre-signature checks + policy → signature → HSP submit (or chain submission) → on chain */
 export function guardSteps(d: GuardDecision): GuardStep[] {
   const blocked = isBlocked(d);
   const stoppedByHuman = isStoppedByHuman(d);
   const awaiting = isAwaitingApproval(d);
   const failed = d.execution_status === "failed";
   const executing = d.execution_status === "executing";
+  const unconfirmed = d.execution_status === "unconfirmed";
+  const manual = d.execution_status === "manual";
   const transfer = d.kind === "transfer";
   const stopped = blocked || stoppedByHuman;
   const p = d.payment ?? null;
-  const signed = !!d.signature;
+  // HSP rail payments record the signed digest (mandate_hash) and a deadline, not the signature itself
+  const signed = !!d.signature || !!d.mandate_hash || !!d.signed_until || (transfer && !!p?.authorization);
+  const tx = txHashOf(d);
 
   const request: GuardStep = transfer
     ? { key: "request", title: "Transfer request", sub: `${formatUsd(d.amount_usd)} → ${counterparty(d)}`, state: "ok" }
     : {
         key: "request",
-        title: "Payment request",
+        title: "HSP order",
         sub: `${formatUsd(d.amount_usd)}${d.merchant_name ? ` · ${d.merchant_name}` : ""}`,
         state: "ok",
       };
 
+  const policyTitle = transfer ? "Policy check" : "Pre-signature checks · policy";
   const nBlock = blockingViolations(d).length || violationsOf(d).length;
   let policy: GuardStep;
-  if (blocked) policy = { key: "policy", title: "Policy check", sub: `${nBlock} ${nBlock === 1 ? "violation" : "violations"} → blocked`, state: "fail" };
-  else if (d.execution_status === "rejected") policy = { key: "policy", title: "Policy check", sub: "Over approval threshold → rejected by a human", state: "fail" };
-  else if (d.execution_status === "expired") policy = { key: "policy", title: "Policy check", sub: "Approval timed out", state: "fail" };
-  else if (awaiting) policy = { key: "policy", title: "Policy check", sub: "Over approval threshold → awaiting human approval", state: "wait" };
+  if (blocked)
+    policy = {
+      key: "policy",
+      title: policyTitle,
+      sub:
+        blockKindOf(violationsOf(d)) === "signature"
+          ? "An earlier signature is still open → not signed yet"
+          : `${nBlock} ${nBlock === 1 ? "violation" : "violations"} → blocked`,
+      state: "fail",
+    };
+  else if (d.execution_status === "rejected") policy = { key: "policy", title: policyTitle, sub: "Over approval threshold → rejected by a human", state: "fail" };
+  else if (d.execution_status === "expired") policy = { key: "policy", title: policyTitle, sub: "Approval timed out", state: "fail" };
+  else if (awaiting) policy = { key: "policy", title: policyTitle, sub: "Over approval threshold → awaiting human approval", state: "wait" };
   else
     policy = {
       key: "policy",
-      title: "Policy check",
-      sub: d.approval_id ? "Passed after human approval" : `${checksOf(d).length} ${checksOf(d).length === 1 ? "rule" : "rules"} passed`,
+      title: policyTitle,
+      sub: d.approval_id ? "Passed after human approval" : `${checksOf(d).length} ${checksOf(d).length === 1 ? "check" : "checks"} passed`,
       state: "ok",
     };
 
-  const signTitle = transfer ? "Wallet signature (EIP-3009)" : "Wallet signature (EIP-712)";
+  const signTitle = "Wallet signature (EIP-3009)";
   let sign: GuardStep;
   if (signed) sign = { key: "sign", title: signTitle, sub: "Signed with the stored key", state: "ok" };
   else if (stopped) sign = { key: "sign", title: signTitle, sub: "No signature · key not used", state: "none" };
   else if (awaiting) sign = { key: "sign", title: signTitle, sub: "Signs after approval", state: "wait" };
+  else if (manual) sign = { key: "sign", title: signTitle, sub: "Not signed · left to the operator", state: "none" };
   else if (failed) sign = { key: "sign", title: signTitle, sub: "Failed before signing", state: "fail" };
   else sign = { key: "sign", title: signTitle, sub: executing ? "Signing…" : "—", state: executing ? "active" : "skip" };
 
-  const submitTitle = transfer ? "Chain submission" : "HSP Gateway submission";
+  const submitTitle = transfer ? "Chain submission" : "HSP submit";
   let submit: GuardStep;
-  if (!signed) submit = { key: "submit", title: submitTitle, sub: stopped ? "Not submitted" : "Waiting", state: awaiting ? "wait" : "skip" };
-  else if (p || d.tx_hash) submit = { key: "submit", title: submitTitle, sub: transfer ? "transferWithAuthorization" : "pay-mandate accepted", state: "ok" };
+  if (!signed) submit = { key: "submit", title: submitTitle, sub: stopped || manual ? "Not submitted" : "Waiting", state: awaiting ? "wait" : "skip" };
+  else if (p || tx) submit = { key: "submit", title: submitTitle, sub: transfer ? "transferWithAuthorization" : "Payment submitted to HSP", state: "ok" };
   else if (failed) submit = { key: "submit", title: submitTitle, sub: "Submission rejected", state: "fail" };
+  else if (unconfirmed) submit = { key: "submit", title: submitTitle, sub: "Submitted · no answer yet", state: "wait" };
   else submit = { key: "submit", title: submitTitle, sub: "Submitting…", state: "active" };
 
   const chainTitle = "On-chain result";
   let chain: GuardStep;
-  if (isGatewayPayment(p)) {
+  if (isHspPayment(p)) {
     const st = p.status ?? "";
     if (st === "payment-failed") chain = { key: "chain", title: chainTitle, sub: p.status_reason || "Payment failed", state: "fail" };
     else if (PAYMENT_SUCCESS.has(st))
@@ -179,13 +253,17 @@ export function guardSteps(d: GuardDecision): GuardStep[] {
         sub: `${labelOf(PAYMENT_STATUS_LABEL, st)}${p.block_number != null ? ` · #${p.block_number}` : ""}`,
         state: "ok",
       };
-    else chain = { key: "chain", title: chainTitle, sub: labelOf(PAYMENT_STATUS_LABEL, st), state: "active" };
-  } else if (isChainTx(p)) {
-    if (p.status === "failed") chain = { key: "chain", title: chainTitle, sub: p.fail_reason ?? "Failed", state: "fail" };
-    else if (p.status === "included") chain = { key: "chain", title: chainTitle, sub: `Included in block #${p.block_number ?? "?"}`, state: "ok" };
-    else chain = { key: "chain", title: chainTitle, sub: "Awaiting a block", state: "active" };
+    else chain = { key: "chain", title: chainTitle, sub: labelOf(PAYMENT_STATUS_LABEL, st), state: unconfirmed ? "wait" : "active" };
+  } else if (isTransferTx(p)) {
+    const r = str(p.receipt) ?? str(p.status) ?? "";
+    if (r === "included" || r === "used_by_another_transaction")
+      chain = { key: "chain", title: chainTitle, sub: TX_STATUS[r]?.label ?? "Included in a block", state: "ok" };
+    else if (r === "reverted" || r === "expired" || r === "failed" || failed)
+      chain = { key: "chain", title: chainTitle, sub: TX_STATUS[r]?.label ?? str(p.fail_reason) ?? "Failed", state: "fail" };
+    else chain = { key: "chain", title: chainTitle, sub: "Awaiting a block", state: unconfirmed ? "wait" : "active" };
   } else if (signed && failed) chain = { key: "chain", title: chainTitle, sub: d.error ? "Execution failed" : "Failed", state: "fail" };
-  else if (signed && d.tx_hash && d.execution_status === "executed") chain = { key: "chain", title: chainTitle, sub: "Executed", state: "ok" };
+  else if (signed && tx && d.execution_status === "executed") chain = { key: "chain", title: chainTitle, sub: "Executed", state: "ok" };
+  else if (signed && unconfirmed) chain = { key: "chain", title: chainTitle, sub: "Waiting for HSP to confirm", state: "wait" };
   else if (signed) chain = { key: "chain", title: chainTitle, sub: "Confirming…", state: "active" };
   else chain = { key: "chain", title: chainTitle, sub: "—", state: awaiting ? "wait" : "skip" };
 
@@ -194,10 +272,10 @@ export function guardSteps(d: GuardDecision): GuardStep[] {
 
 /** Decision still changing (worth polling). */
 export function isLive(d: GuardDecision): boolean {
-  if (d.execution_status === "executing" || isAwaitingApproval(d)) return true;
+  if (d.execution_status === "executing" || d.execution_status === "unconfirmed" || isAwaitingApproval(d)) return true;
   const st = paymentStatusOf(d);
   if (st && st.startsWith("payment-") && st !== "payment-failed" && st !== "payment-finalized") return true;
-  return !!d.signature && !d.payment && !d.tx_hash && !d.error && d.execution_status !== "failed";
+  return !!d.signature && !d.payment && !d.tx_hash && !d.error && d.execution_status !== "failed" && d.execution_status !== "manual";
 }
 
 // ------------------------------------------------------------------ policy values
@@ -245,6 +323,16 @@ export function policyValue(policy: SpendPolicy | null | undefined, field: strin
       return typeof v === "number" ? formatDuration(v) : "—";
     case "velocity_max_tx":
       return typeof v === "number" ? `${v} ${v === 1 ? "payment" : "payments"}` : "—";
+    case "min_seller_tier":
+      return typeof v === "string" && v ? `${labelOf(SELLER_TIER_LABEL, v)} or better` : "Any tier";
+    case "min_seller_score":
+      return v === null || v === undefined || v === "" ? "Off" : `${String(v)} / 5`;
+    case "min_seller_reviews":
+      return typeof v === "number" ? `${v} ${v === 1 ? "review" : "reviews"}` : "—";
+    case "new_seller_max_usd":
+      return v === null || v === undefined || v === "" ? "Off" : formatUsd(v);
+    case "min_onchain_reviews":
+      return typeof v === "number" && v > 0 ? `${v} ${v === 1 ? "review" : "reviews"} on chain` : "Off";
     default:
       if (typeof v === "boolean") return v ? "Yes" : "No";
       if (Array.isArray(v)) return v.length ? v.join(", ") : "No restriction";

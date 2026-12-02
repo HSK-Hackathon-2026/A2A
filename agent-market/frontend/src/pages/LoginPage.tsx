@@ -6,6 +6,7 @@ import { Alert, Button, Field, Tabs } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { useDocumentTitle } from "../lib/hooks";
 import { DELEGO, SERVICE, serviceOf, type ServiceId } from "../lib/service";
+import { useSystem } from "../lib/system";
 import { useToast } from "../lib/toast";
 
 type Mode = "login" | "signup";
@@ -13,6 +14,7 @@ type Mode = "login" | "signup";
 // Demo accounts seeded by the backend (agent_market/app.py seed_demo).
 const DEMO_ACCOUNTS = [
   { username: "demo", password: "demo1234", label: "Demo user", desc: "Call agents · delegate with Delego" },
+  { username: "buyer", password: "buyer1234", label: "Buyer agent", desc: "Pays HSP orders from its own wallet (CLI buyer)" },
   { username: "provider", password: "provider1234", label: "Demo provider", desc: "Uploaded agents · settlements" },
   { username: "admin", password: "admin1234", label: "Operator", desc: "Run provider settlement · full ledger" },
 ];
@@ -30,6 +32,7 @@ function safeNext(next: string | null, fallback: string): string {
 export default function LoginPage() {
   useDocumentTitle("Sign in");
   const { user, loading, login, signup } = useAuth();
+  const { payment } = useSystem();
   const toast = useToast();
   const navigate = useNavigate();
   const [params] = useSearchParams();
@@ -136,8 +139,9 @@ export default function LoginPage() {
           </Button>
           {mode === "signup" && (
             <p className="muted small">
-              Signing up creates an account wallet (20 test USDC on the sandbox chain). Default spend policy: $1.00 per transaction, $10.00 per day,
-              human approval above $0.08 — change it on Delego's Spend policy page.
+              Signing up creates an account wallet on {payment.name}. It starts empty: get test {payment.coin ?? "USDC"} from the faucet link on the
+              wallet page. Default spend policy: $1.00 per transaction, $10.00 per day, human approval above $0.08 — change it on Delego's Spend
+              policy page.
             </p>
           )}
         </form>

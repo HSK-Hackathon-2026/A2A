@@ -17,7 +17,7 @@ export function AgentReadOnlyNote({ compact = false }: { compact?: boolean }) {
         <strong>Delego (gemma4) can only read the guard.</strong>{" "}
         {compact
           ? "Policy changes, approvals and the wallet freeze are for the signed-in human only."
-          : "It can look up the guard state (limits, budgets, block reasons) over MCP, but policy changes, payment approvals and the wallet freeze are for the signed-in human only, on this screen."}
+          : "It can look up the guard state (limits, budgets, block reasons) with its read-only spend_guard_status tool, but policy changes, payment approvals and the wallet freeze are for the signed-in human only, on this screen."}
       </span>
     </p>
   );
@@ -105,6 +105,10 @@ const SUMMARY_FIELDS: { field: keyof SpendPolicy; label: string }[] = [
   { field: "monthly_limit_usd", label: "Monthly limit" },
   { field: "allowed_merchants", label: "Allowed merchants" },
   { field: "velocity_max_tx", label: "Payment frequency" },
+  { field: "min_seller_tier", label: "Seller tier" },
+  { field: "min_seller_score", label: "Seller rating" },
+  { field: "new_seller_max_usd", label: "New-seller limit" },
+  { field: "min_onchain_reviews", label: "On-chain reviews" },
 ];
 
 /** Compact read-only policy table (chat guard panel, wallet page). */
@@ -118,7 +122,9 @@ export function PolicySummary({ policy }: { policy: SpendPolicy | null | undefin
           <dd>
             {field === "velocity_max_tx"
               ? `${policyValue(policy, "velocity_max_tx")} per ${policyValue(policy, "velocity_window_sec")}`
-              : policyValue(policy, field)}
+              : field === "min_seller_score" && policy.min_seller_score
+                ? `${policyValue(policy, field)} (from ${policyValue(policy, "min_seller_reviews")})`
+                : policyValue(policy, field)}
           </dd>
         </div>
       ))}

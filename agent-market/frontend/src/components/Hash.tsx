@@ -1,10 +1,9 @@
-import type { ReactNode } from "react";
 import { truncateMiddle } from "../lib/format";
 import { copyText } from "../lib/hooks";
-import { useSystem } from "../lib/system";
+import { useSystem, type ChainRef } from "../lib/system";
 import { useToast } from "../lib/toast";
 
-/** Monospace hash/address: middle-truncated, click to copy, optional explorer link. */
+/** Monospace hash/address: middle-truncated, click to copy, optional block-explorer link. */
 export function Hash({
   value,
   href,
@@ -13,6 +12,7 @@ export function Hash({
   tail = 4,
   full,
   className,
+  linkTitle = "View on the block explorer",
 }: {
   value: string | null | undefined;
   href?: string;
@@ -21,6 +21,8 @@ export function Hash({
   tail?: number;
   full?: boolean;
   className?: string;
+  /** tooltip of the ↗ link */
+  linkTitle?: string;
 }) {
   const toast = useToast();
   if (!value) return <span className="muted">—</span>;
@@ -34,14 +36,7 @@ export function Hash({
         {full ? value : truncateMiddle(value, head, tail)}
       </button>
       {href && (
-        <a
-          className="hash-link"
-          href={href}
-          target="_blank"
-          rel="noopener noreferrer"
-          title="View in the HSP Gateway explorer"
-          aria-label={`${label} — view in the Gateway explorer`}
-        >
+        <a className="hash-link" href={href} target="_blank" rel="noopener noreferrer" title={linkTitle} aria-label={`${label} — ${linkTitle.toLowerCase()}`}>
           ↗
         </a>
       )}
@@ -49,26 +44,40 @@ export function Hash({
   );
 }
 
-/** Transaction hash linked to the gateway explorer (flow page when known, explorer root otherwise). */
+/** Transaction hash linked to the block explorer of its chain (the payment chain unless `chain` says otherwise).
+ *  `url` (e.g. a backend `explorer_url`) wins over the link built from the system payload. */
 export function TxHash({
   hash,
-  flowId,
+  chain,
+  url,
   label = "Transaction",
 }: {
   hash: string | null | undefined;
-  flowId?: string | null;
+  chain?: ChainRef;
+  url?: string | null;
   label?: string;
 }) {
-  const { flowUrl } = useSystem();
-  return <Hash value={hash} href={hash ? flowUrl(flowId) : undefined} label={label} head={8} tail={6} />;
+  const { txUrl } = useSystem();
+  return <Hash value={hash} href={hash ? url || txUrl(hash, chain) : undefined} label={label} head={8} tail={6} />;
 }
 
-export function FlowLink({ flowId, children }: { flowId: string | null | undefined; children?: ReactNode }) {
-  const { flowUrl } = useSystem();
-  if (!flowId) return null;
-  return (
-    <a className="ext-link" href={flowUrl(flowId)} target="_blank" rel="noopener noreferrer">
-      {children ?? "View in the Gateway explorer"} <span aria-hidden="true">↗</span>
-    </a>
-  );
+/** Wallet / contract address linked to the block explorer of its chain. */
+export function AddressHash({
+  address,
+  chain,
+  label = "Address",
+  full,
+}: {
+  address: string | null | undefined;
+  chain?: ChainRef;
+  label?: string;
+  full?: boolean;
+}) {
+  const { addressUrl } = useSystem();
+  return <Hash value={address} href={address ? addressUrl(address, chain) : undefined} label={label} full={full} />;
+}
+
+/** HSP order id (flow id): copyable text. HSP has no public page per order, so there is no link. */
+export function OrderId({ flowId, label = "HSP order ID" }: { flowId: string | null | undefined; label?: string }) {
+  return <Hash value={flowId} label={label} head={10} tail={4} />;
 }

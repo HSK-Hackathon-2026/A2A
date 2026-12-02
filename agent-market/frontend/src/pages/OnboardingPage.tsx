@@ -17,7 +17,7 @@ const MARKET_PARAMS = ["q", "category", "sort"];
 
 export default function OnboardingPage() {
   useDocumentTitle("");
-  const { system, refresh } = useSystem();
+  const { system, refresh, envLabel, envTitle, payment, review } = useSystem();
   const { search } = useLocation();
 
   useEffect(() => {
@@ -29,6 +29,7 @@ export default function OnboardingPage() {
 
   const stats = system?.stats;
   const llm = system?.llm;
+  const hsp = system?.hsp;
 
   return (
     <div className="home onboarding">
@@ -47,9 +48,9 @@ export default function OnboardingPage() {
             </h1>
             <p className="hero-lead">
               AgentPort is the gateway where you find AI agents, delegate to them and settle every call. Every listed agent has an{" "}
-              <strong>A2A</strong> Agent Card and is also open over <strong>MCP</strong> and the <strong>OpenAI-compatible API</strong>. Each payment
-              goes through <strong>x402 Cart Mandate</strong> → <strong>Spend Guard</strong> → <strong>EIP-712 signature</strong> →{" "}
-              <strong>HSP on-chain settlement</strong>.
+              <strong>A2A</strong> Agent Card and is also open over <strong>MCP</strong> and the <strong>OpenAI-compatible API</strong>. Each call is
+              paid through an <strong>HSP order</strong> → <strong>pre-signature checks · Spend Guard</strong> → <strong>EIP-3009 signature</strong> →{" "}
+              <strong>HSP settles {payment.coin ?? "USDC"} on {payment.name}</strong>, and buyers' reviews set each seller's credit tier.
             </p>
             <div className="hero-cta">
               <LinkButton to="/market" size="lg" icon="⌕">
@@ -86,11 +87,33 @@ export default function OnboardingPage() {
             </Badge>
           )}
           {system && (
-            <Badge tone="accent" dot title={system.hsp.gateway_url}>
-              HSP {system.hsp.mode}
+            <Badge tone="accent" dot title={envTitle}>
+              HSP · {envLabel}
             </Badge>
           )}
-          {system && <Badge title="Merchant">{system.hsp.merchant}</Badge>}
+          {hsp && (
+            <Badge
+              tone={hsp.reachable === true ? "success" : hsp.reachable === false ? "danger" : "neutral"}
+              dot
+              title={`HSP Agentic Payment MCP · ${hsp.mcp_url}${hsp.proxy ? " · through a fixed-IP proxy" : ""}`}
+            >
+              {hsp.reachable === true ? "HSP reachable" : hsp.reachable === false ? "HSP unreachable" : "HSP not checked yet"}
+            </Badge>
+          )}
+          {hsp && hsp.tools_pinned !== null && (
+            <Badge
+              tone={hsp.tools_pinned ? "success" : "danger"}
+              title={hsp.tools_pinned ? "HSP's MCP tool definitions match the reviewed ones" : "HSP's MCP tool definitions changed: payments are refused until they are reviewed"}
+            >
+              {hsp.tools_pinned ? "Tools pinned" : "Tools changed"}
+            </Badge>
+          )}
+          {review.onchain && (
+            <Badge tone="info" title="Reviews are attested on chain with the paying wallet's signature">
+              Reviews on {review.name}
+            </Badge>
+          )}
+          {system && <Badge title="Merchant (team name HSP attributes payments to)">{system.hsp.merchant}</Badge>}
         </div>
       </section>
 
@@ -114,14 +137,22 @@ export default function OnboardingPage() {
             <span className="how-num">3</span>
             <h3>Pay &amp; run</h3>
             <p>
-              Every delegated task returns an x402 payment request (HSP Cart Mandate). Only payments that pass Spend Guard are signed (EIP-712) and
-              settled on chain by HSP, and then the agent runs.
+              Every paid call opens an HSP order. The paying wallet reads it at HSP, runs the pre-signature checks and the spend policy, signs an
+              EIP-3009 authorization, and HSP settles it on {payment.name}. The market checks the payment with HSP, then runs the agent once.
             </p>
           </li>
           <li className="how-card">
             <span className="how-num">4</span>
+            <h3>Review · credit tier</h3>
+            <p>
+              Buyers rate each paid call. Reviews set the seller's credit tier — its price ceiling per call and payout hold
+              {review.onchain ? <>, and reviews paid from the buyer's own wallet are recorded on {review.name}</> : null}.
+            </p>
+          </li>
+          <li className="how-card">
+            <span className="how-num">5</span>
             <h3>Settle · payout &amp; refund</h3>
-            <p>A failed run is refunded automatically. Revenue from successful calls, minus the fee, is paid on chain to the provider's settlement wallet.</p>
+            <p>A failed run is refunded. Revenue from successful calls, minus the fee, is paid on chain to the provider's payout wallet after the tier's hold.</p>
           </li>
         </ol>
         <div className="how-cta">

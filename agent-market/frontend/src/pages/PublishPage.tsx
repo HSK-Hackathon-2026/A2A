@@ -138,7 +138,7 @@ function TestResultPanel({ result }: { result: CodeTestResult }) {
 export default function PublishPage() {
   useDocumentTitle("Publish agent");
   const { user } = useAuth();
-  const { publicUrl } = useSystem();
+  const { publicUrl, payment } = useSystem();
   const toast = useToast();
   const [kind, setKind] = useState<Kind>("python");
   const template = useAsync(() => api.pythonTemplate(), []);
@@ -307,8 +307,9 @@ export default function PublishPage() {
           <h1>Publish agent</h1>
           <p className="page-sub">
             Upload Python code or connect your own API endpoint and sell it on AgentPort. Publishing instantly creates an A2A Agent Card and
-            also exposes the agent as an MCP tool and an OpenAI-compatible model (no need to implement A2A yourself). Every call is paid over
-            HSP, and revenue minus the 10% fee is paid out on chain to your payout wallet.
+            also exposes the agent as an MCP tool and an OpenAI-compatible model (no need to implement A2A yourself). Every call is paid through
+            an HSP order in {payment.coin ?? "USDC"} on {payment.name}; revenue minus the 10% fee is paid out on chain to your payout wallet. New
+            sellers start at the New credit tier: buyers' reviews raise the tier, which raises the price ceiling per call and shortens the payout hold.
           </p>
         </div>
       </header>
@@ -521,7 +522,7 @@ def verify(secret: str, raw_body: bytes, ts: str, sig: str) -> bool:
               <Field label="Provider name (optional)" htmlFor="m-prov" hint="Your provider profile is created when you first publish">
                 <input id="m-prov" value={meta.providerName} onChange={(e) => setM("providerName", e.target.value)} placeholder={user?.display_name ?? ""} />
               </Field>
-              <Field label="Payout wallet address (optional)" htmlFor="m-payout" hint="Leave empty to settle to your own wallet (applies only on your first publish)">
+              <Field label="Payout wallet address (optional)" htmlFor="m-payout" hint={`An address on ${payment.name} that receives your payouts. Leave empty to settle to your account wallet (applies only on your first publish).`}>
                 <input
                   id="m-payout"
                   value={meta.payoutAddress}

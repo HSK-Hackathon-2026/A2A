@@ -7,6 +7,7 @@ import { MarkdownDoc } from "../components/Markdown";
 import { Alert, Badge, Button, CopyButton, LinkButton, PageLoader, cx } from "../components/ui";
 import { useAsync, useDocumentTitle } from "../lib/hooks";
 import { renderMarkdownDoc, type TocItem } from "../lib/markdown";
+import { useSystem } from "../lib/system";
 
 /** Highlights the TOC entry of the section currently at the top of the viewport. */
 function useActiveHeading(toc: TocItem[]): string | null {
@@ -46,6 +47,7 @@ function Toc({ toc, active, onNavigate }: { toc: TocItem[]; active: string | nul
 
 export default function StandardsPage() {
   useDocumentTitle("MandatePay standard");
+  const { payment } = useSystem();
   const spec = useAsync(() => api.mandatepaySpec(), []);
   const location = useLocation();
   const [tocOpen, setTocOpen] = useState(false);
@@ -71,9 +73,10 @@ export default function StandardsPage() {
           <p className="eyebrow">Payment standard · Protocol extension</p>
           <h1>MandatePay</h1>
           <p className="page-sub">
-            A per-call payment extension shared by A2A (agent-to-agent delegation), MCP (protocol) and the OpenAI-compatible API. It carries an x402
-            v2-compatible PaymentRequired and the HSP Cart / Payment Mandate as they are, and requires every payment to pass Spend Guard before the wallet
-            signs. On A2A it travels in the payment status keys of the A2A x402 extension.
+            A per-call payment extension shared by A2A (agent-to-agent delegation), MCP (protocol) and the OpenAI-compatible API. Its x402
+            v2-compatible PaymentRequired describes an HSP order opened through HSP's Agentic Payment MCP; the payer runs the pre-signature checks and
+            its Spend Guard policy before the wallet signs an EIP-3009 authorization, and HSP settles {payment.coin ?? "USDC"} on {payment.name}. On A2A
+            it travels in the payment status keys of the A2A x402 extension.
           </p>
           {spec.data && (
             <div className="spec-badges">

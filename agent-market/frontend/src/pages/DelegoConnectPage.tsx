@@ -38,7 +38,7 @@ function CopyRow({ label, value, hint }: { label: string; value: string; hint?: 
 
 export default function DelegoConnectPage() {
   useDocumentTitle("A2A connect");
-  const { publicUrl } = useSystem();
+  const { publicUrl, payment } = useSystem();
   const card = useAsync(() => api.delegoCard(), []);
   const [lang, setLang] = useState<Lang>("curl");
   const cardUrl = `${publicUrl}/a2a/delego/.well-known/agent-card.json`;
@@ -111,11 +111,13 @@ export default function DelegoConnectPage() {
         </li>
         <li>
           <strong>AgentPort agents</strong>
-          <span className="muted small">A2A message/send · x402 payment-required</span>
+          <span className="muted small">A2A message/send · x402 payment-required with an HSP order · seller credit tier</span>
         </li>
         <li>
-          <strong>HSP Gateway</strong>
-          <span className="muted small">EIP-712 Payment Mandate · on-chain settlement</span>
+          <strong>HSP Agentic Payment MCP</strong>
+          <span className="muted small">
+            Pre-signature checks · EIP-3009 signature · {payment.coin ?? "USDC"} settled on {payment.name}
+          </span>
         </li>
       </ol>
 
@@ -149,12 +151,15 @@ export default function DelegoConnectPage() {
               or Block — <Link to={DELEGO.policy}>Spend policy</Link>
             </li>
             <li>
-              Per-transaction and daily limits, the conversation budget (SCOPE_BUDGET), agent and category rules and allowed hours are checked
-              right before signing.
+              Per-transaction and daily limits, the conversation budget (SCOPE_BUDGET), agent and category rules, seller rules (tier, rating,
+              on-chain reviews) and allowed hours are checked right before signing, together with the pre-signature checks of the HSP order.
             </li>
             <li>
               For a payment over the approval threshold the task stays <code className="mono-sm">working</code> until the owner approves it
               in <Link to={DELEGO.wallet}>Wallet</Link>.
+            </li>
+            <li>
+              Delego reviews each purchase after it completes; the review counts toward the seller's credit tier.
             </li>
             <li>
               Received requests are kept under 'Inbound A2A requests' in <Link to={DELEGO.history}>History</Link> and in the conversation

@@ -39,7 +39,7 @@ export const AGENTPORT_NAV: NavItem[] = [
 /** AgentPort's top header. */
 function Header() {
   const { user, balance, loading, logout } = useAuth();
-  const { system } = useSystem();
+  const { system, envLabel, envTitle, payment } = useSystem();
   const toast = useToast();
   const navigate = useNavigate();
   const location = useLocation();
@@ -63,8 +63,8 @@ function Header() {
           <ServiceMark service="agentport" />
           <span className="brand-name">{meta.name}</span>
           {system && (
-            <span className="brand-env" title={`HSP ${system.hsp.mode}`}>
-              {system.hsp.mode === "sandbox" ? "SANDBOX" : system.hsp.mode.toUpperCase()}
+            <span className="brand-env" title={envTitle}>
+              {envLabel}
             </span>
           )}
         </Link>
@@ -83,10 +83,10 @@ function Header() {
         <div className="header-right">
           {loading ? null : user ? (
             <>
-              <Link to="/wallet" className="balance-pill" title="Account wallet balance (USDC)">
+              <Link to="/wallet" className="balance-pill" title={`Account wallet balance (${payment.coin ?? "USDC"} on ${payment.name})`}>
                 <span className="balance-dot" aria-hidden="true" />
                 <span className="balance-amount">{balance !== null ? formatAmount(balance, 4) : "…"}</span>
-                <span className="balance-coin">USDC</span>
+                <span className="balance-coin">{payment.coin ?? "USDC"}</span>
               </Link>
               <span className="user-chip" title={user.username}>
                 <span className="user-avatar" aria-hidden="true">
@@ -126,7 +126,10 @@ function Header() {
 }
 
 function AgentPortFooter() {
-  const { gatewayUrl, publicUrl } = useSystem();
+  const { system, payment, review, publicUrl, addressUrl } = useSystem();
+  // the receiving address on the payment chain, and the review contract on the review chain
+  const payTo = addressUrl(system?.hsp.pay_to, "payment");
+  const resolver = review.onchain ? addressUrl(system?.reviews?.resolver, "review") : undefined;
   return (
     <footer className="site-footer">
       <div className="container footer-inner">
@@ -144,9 +147,16 @@ function AgentPortFooter() {
           <a href={`${publicUrl}/.well-known/agent-card.json`} target="_blank" rel="noopener noreferrer">
             Agent Card ↗
           </a>
-          <a href={`${gatewayUrl}/`} target="_blank" rel="noopener noreferrer">
-            HSP Gateway explorer ↗
-          </a>
+          {(payTo || payment.explorer) && (
+            <a href={payTo ?? (payment.explorer as string)} target="_blank" rel="noopener noreferrer" title="Where call payments arrive">
+              {payment.name} explorer ↗
+            </a>
+          )}
+          {resolver && (
+            <a href={resolver} target="_blank" rel="noopener noreferrer" title="Contract that holds the on-chain reviews">
+              Reviews on {review.name} ↗
+            </a>
+          )}
           <a href={`${publicUrl}/docs`} target="_blank" rel="noopener noreferrer">
             API docs ↗
           </a>
@@ -158,7 +168,7 @@ function AgentPortFooter() {
 
 /** Delego's footer: one quiet centred line, as in AI-assistant apps. */
 function DelegoFooter() {
-  const { gatewayUrl, publicUrl } = useSystem();
+  const { payment, publicUrl } = useSystem();
   return (
     <footer className="dg-footer">
       <p>
@@ -170,9 +180,11 @@ function DelegoFooter() {
         <a href={`${publicUrl}/a2a/delego/.well-known/agent-card.json`} target="_blank" rel="noopener noreferrer">
           Delego Agent Card ↗
         </a>
-        <a href={`${gatewayUrl}/`} target="_blank" rel="noopener noreferrer">
-          HSP Gateway explorer ↗
-        </a>
+        {payment.explorer && (
+          <a href={payment.explorer} target="_blank" rel="noopener noreferrer">
+            {payment.name} explorer ↗
+          </a>
+        )}
       </nav>
     </footer>
   );

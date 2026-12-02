@@ -74,12 +74,21 @@ export function GuardPanel({
   return (
     <div className="g-panel">
       <div className="g-panel-top">
-        <GuardModeBadge mode={overview?.mode} embedded={overview?.embedded} />
+        <GuardModeBadge embedded={overview?.embedded} network={overview?.network?.name} />
         <Link className="ext-link small" to={guardLink(sessionId ? { from: sessionId } : {})}>
           Full console →
         </Link>
       </div>
       <KillSwitch wallet={wallet} onChanged={onWalletChange} compact />
+      {((stats?.signature_wait_sec ?? 0) > 0 || (stats?.unconfirmed ?? 0) > 0) && (
+        <p className="g-panel-note" role="status">
+          <span aria-hidden="true">⏳</span>{" "}
+          {(stats?.signature_wait_sec ?? 0) > 0
+            ? `An earlier signature is valid for about ${Math.max(1, Math.ceil((stats?.signature_wait_sec ?? 0) / 60))} min more — the next payment waits for it (SIGNATURE_OUTSTANDING).`
+            : ""}
+          {(stats?.unconfirmed ?? 0) > 0 ? ` ${stats?.unconfirmed} waiting for HSP to confirm.` : ""}
+        </p>
+      )}
       {overviewError && !overview && (
         <Alert tone="warning" title="Couldn't load the guard overview">
           {overviewError}

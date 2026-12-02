@@ -1,6 +1,7 @@
 // Protocol inspector: the OpenAI-compatible request, SSE chunks, A2A JSON-RPC messages (agent cards, message/send
-// with the x402 payment states), LLM chat.completions steps and every payment step of the conversation, grouped per
-// run — plus the live view of Delego's built-in spend guard ("Guard" tab). Older conversations may show MCP messages.
+// with the x402 payment states), LLM chat.completions steps and every payment step of the conversation (each one
+// tagged with the HSP Agentic Payment MCP call behind it), grouped per run — plus the live view of Delego's built-in
+// spend guard ("Guard" tab). Older conversations may show MCP messages of the agents themselves.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { formatClock, prettyJson, timeAgo } from "../../lib/format";
@@ -9,14 +10,15 @@ import { Badge, CopyButton, cx, Segmented, Tabs } from "../ui";
 import type { EntryKind, InspectorEntry, RunInfo } from "./thread";
 
 export type InspectorTab = "log" | "api" | "guard";
-type Filter = "all" | "a2a" | "llm" | "pay" | "result";
+type Filter = "all" | "a2a" | "hsp" | "llm" | "pay" | "result";
 
 const FILTERS: { id: Filter; label: string; kinds: EntryKind[] | null }[] = [
   { id: "all", label: "All", kinds: null },
   { id: "a2a", label: "A2A·HTTP", kinds: ["request", "stream", "a2a", "mcp", "summary"] },
+  { id: "hsp", label: "HSP MCP", kinds: null },
   { id: "llm", label: "LLM", kinds: ["llm"] },
   { id: "pay", label: "Payments", kinds: ["skill", "payment", "approval"] },
-  { id: "result", label: "Results & budget", kinds: ["result", "spend", "error"] },
+  { id: "result", label: "Results & budget", kinds: ["result", "review", "tool", "spend", "error"] },
 ];
 
 const TAG: Record<EntryKind, string> = {
@@ -27,18 +29,47 @@ const TAG: Record<EntryKind, string> = {
   mcp: "MCP",
   llm: "LLM",
   skill: "Delegate",
+  tool: "Tool",
   payment: "Payment",
   approval: "Approval",
   result: "Result",
+  review: "Review",
   spend: "Budget",
   summary: "SSE",
   error: "Error",
 };
 
+/** Tools of HSP's Agentic Payment MCP server (an `mcp` entry calling one of them is a payment-rail call). */
+const HSP_TOOL_RE =
+  /\b(create_order|get_order|check_order|get_chain_config|prepare_payment|finalize_payment|check_final|submit_payment|query_payment|track_payment|list_tools|tools\/list)\b/;
+
+/** Which HSP MCP call each payment step stands for (the step ids are historical; see PaymentStepper). */
+const PAYMENT_TAG: Record<string, { tag: string; title: string }> = {
+  mandate: { tag: "HSP MCP", title: "create_order — the market opened the HSP order" },
+  guard: { tag: "HSP MCP", title: "get_chain_config · get_order · prepare_payment — read by the Spend Guard before signing" },
+  sign: { tag: "Wallet", title: "EIP-3009 authorization signed by the wallet key (no network call)" },
+  hsp: { tag: "HSP MCP", title: "finalize_payment · submit_payment · query_payment — HSP submits and confirms on chain" },
+  result: { tag: "Redeem", title: "The market checked the payment with HSP (query_payment) and ran the agent" },
+};
+
+/** An entry that touches the HSP payment rail. */
+function isHspEntry(e: InspectorEntry): boolean {
+  if (e.kind === "payment") return (PAYMENT_TAG[e.method ?? ""]?.tag ?? "") === "HSP MCP";
+  if (e.kind === "mcp") return HSP_TOOL_RE.test(`${e.method ?? ""} ${e.title}`);
+  return false;
+}
+
+function tagOf(e: InspectorEntry): { tag: string; title?: string } {
+  if (e.kind === "payment" && e.method && PAYMENT_TAG[e.method]) return PAYMENT_TAG[e.method];
+  if (e.kind === "mcp" && HSP_TOOL_RE.test(`${e.method ?? ""} ${e.title}`)) return { tag: "HSP MCP", title: "HSP Agentic Payment MCP" };
+  return { tag: TAG[e.kind] };
+}
+
 function EntryRow({ e, highlighted }: { e: InspectorEntry; highlighted: boolean }) {
   const [open, setOpen] = useState(false);
   const hasPayload = e.payload !== undefined && e.payload !== null;
   const json = useMemo(() => (open && hasPayload ? prettyJson(e.payload) : ""), [open, hasPayload, e.payload]);
+  const tag = tagOf(e);
   return (
     <li
       className={cx("insp-row", `kind-${e.kind}`, e.tone && `tone-${e.tone}`, highlighted && "is-hl", open && "is-open")}
@@ -55,7 +86,9 @@ function EntryRow({ e, highlighted }: { e: InspectorEntry; highlighted: boolean 
         <span className={cx("insp-dir", e.direction && `dir-${e.direction}`)} aria-hidden="true">
           {e.direction === "out" ? "→" : e.direction === "in" ? "←" : "·"}
         </span>
-        <span className={cx("insp-tag", `tag-${e.kind}`)}>{TAG[e.kind]}</span>
+        <span className={cx("insp-tag", `tag-${e.kind}`, tag.tag === "HSP MCP" && "tag-hsp")} title={tag.title}>
+          {tag.tag}
+        </span>
         <span className="insp-main">
           <span className="insp-title">{e.title}</span>
           {e.detail && <span className="insp-detail">{e.detail}</span>}
@@ -278,7 +311,9 @@ export function Inspector({
 
   const visible = useMemo(() => {
     const kinds = FILTERS.find((f) => f.id === filter)?.kinds ?? null;
-    return entries.filter((e) => (!kinds || kinds.includes(e.kind)) && (!focusCall || e.callId === focusCall));
+    return entries.filter(
+      (e) => (filter === "hsp" ? isHspEntry(e) : !kinds || kinds.includes(e.kind)) && (!focusCall || e.callId === focusCall),
+    );
   }, [entries, filter, focusCall]);
 
   const groups = useMemo(() => {
@@ -318,7 +353,7 @@ export function Inspector({
           <p>
             {tab === "guard"
               ? "Built into Delego · checks the policy right before signing · only people can change it"
-              : "OpenAI-compatible API · A2A · x402 (MandatePay) · HSP"}
+              : "OpenAI-compatible API · A2A · x402 (MandatePay) · HSP Agentic Payment MCP"}
           </p>
         </div>
         <button type="button" className="icon-btn" aria-label="Close inspector" onClick={onClose}>
@@ -377,8 +412,9 @@ export function Inspector({
                 <p className="insp-empty-title">Nothing logged yet</p>
                 <p>
                   Send a message to watch the <strong>OpenAI-compatible request</strong> → <strong>A2A Agent Card</strong> →{" "}
-                  <strong>message/send</strong> → <strong>payment-required</strong> → <strong>guard · signature · HSP settlement</strong> →{" "}
-                  <strong>payment-submitted · receipt</strong> sequence build up in real time.
+                  <strong>message/send</strong> → <strong>payment-required (HSP order)</strong> →{" "}
+                  <strong>pre-signature checks · signature · HSP submit</strong> → <strong>payment-submitted · receipt</strong> → <strong>review</strong>{" "}
+                  sequence build up in real time.
                 </p>
               </div>
             ) : (

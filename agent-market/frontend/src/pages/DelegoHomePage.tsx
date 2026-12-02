@@ -8,7 +8,8 @@ import { api } from "../api";
 import { DelegoMark } from "../components/Brand";
 import { QUICK_PROMPTS } from "../components/chat/prompts";
 import { Icon } from "../components/Icon";
-import { mpStatusInfo } from "../components/chat/thread";
+import { creditFacts, creditView, mpStatusInfo } from "../components/chat/thread";
+import { TierBadge } from "../components/TierBadge";
 import { Money } from "../components/Money";
 import { Alert, Badge, Card, EmptyState, LinkButton, Skeleton, Stat, cx } from "../components/ui";
 import { useAuth } from "../lib/auth";
@@ -21,11 +22,11 @@ import type { A2aRegistryEntry } from "../types";
 // Think, Delegate, and Execute — the six steps of one delegation, by phase
 const HOW: { phase: "Think" | "Delegate" | "Execute"; title: string; desc: string }[] = [
   { phase: "Think", title: "Understand the request", desc: "The LLM decides what to delegate" },
-  { phase: "Think", title: "Find agents", desc: "Agent Cards from the AgentPort A2A registry" },
-  { phase: "Delegate", title: "Delegate over A2A", desc: "Sends the task with message/send" },
-  { phase: "Execute", title: "Policy check & signature", desc: "The built-in Spend Guard checks right before signing" },
-  { phase: "Execute", title: "HSP settlement", desc: "x402 payment-submitted · on chain" },
-  { phase: "Execute", title: "Result & receipt", desc: "The completed task's result and receipt" },
+  { phase: "Think", title: "Find agents", desc: "Agent Cards from the AgentPort A2A registry, with each seller's credit tier" },
+  { phase: "Delegate", title: "Delegate over A2A", desc: "message/send → payment-required with an HSP order" },
+  { phase: "Execute", title: "Checks & signature", desc: "Pre-signature checks and your spend policy, then an EIP-3009 signature" },
+  { phase: "Execute", title: "HSP settles on chain", desc: "HSP submits the payment and confirms it on chain" },
+  { phase: "Execute", title: "Result, receipt & review", desc: "The task's result, the HSP receipt and Delego's review of the seller" },
 ];
 
 // budgets a new conversation can open with (same presets as "New conversation · set budget" in the chat)
@@ -37,14 +38,25 @@ function pricingOf(e: A2aRegistryEntry): string | null {
   return typeof summary === "string" ? summary : null;
 }
 
+/** The seller's credit: the registry entry's own block, else the credit extension of its Agent Card. */
+function creditOf(e: A2aRegistryEntry) {
+  const ext = e.card.capabilities.extensions?.find((x) => x.uri === "urn:agentport:credit:v1");
+  return creditView(e.credit ?? ext?.params ?? null);
+}
+
 function AgentChip({ entry }: { entry: A2aRegistryEntry }) {
+  const credit = creditOf(entry);
   return (
     <Link to={`/agents/${encodeURIComponent(entry.id)}`} className="dg-agent" title={entry.card.description}>
       <span className="dg-agent-icon" aria-hidden="true">
         {entry.icon || "🤖"}
       </span>
       <span className="dg-agent-text">
-        <strong>{entry.name}</strong>
+        <strong className="dg-agent-name">
+          {entry.name}
+          {credit?.tier && <TierBadge tier={credit.tier} seeded={credit.seeded} />}
+        </strong>
+        {credit && creditFacts(credit) && <span className="muted small">{creditFacts(credit)}</span>}
         <span className="muted small">
           {entry.category} · {pricingOf(entry) ?? "See the card for prices"}
         </span>
@@ -118,7 +130,7 @@ export default function DelegoHomePage() {
           </h1>
           <p className="dg-ask-sub">
             Delego <strong>thinks</strong> through your request, <strong>delegates</strong> the work to AgentPort agents over <strong>A2A</strong>,
-            and <strong>executes</strong> it — paying each <strong>x402</strong> request through <strong>HSP</strong> only within your spend policy.
+            and <strong>executes</strong> it — paying each <strong>HSP order</strong> only within your spend policy, then reviewing the seller.
           </p>
 
           <form className="dg-ask-box" onSubmit={onSubmit} aria-label="Delegate to Delego">
@@ -195,7 +207,9 @@ export default function DelegoHomePage() {
               <span className="dg-ask-card-title">
                 <Icon name="shield" size={18} /> Pay within your policy <span className="dg-new">Spend Guard</span>
               </span>
-              <span className="dg-ask-card-desc">Every payment is checked against your limits, the conversation budget and approvals before the wallet signs.</span>
+              <span className="dg-ask-card-desc">
+                Every HSP order is checked against your limits, seller rules, the conversation budget and approvals before the wallet signs.
+              </span>
             </Link>
           </div>
 

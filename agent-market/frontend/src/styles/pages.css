@@ -188,7 +188,7 @@
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 14px;
 }
 
@@ -1098,6 +1098,159 @@
   }
 }
 
+/* ---------------------------------------------------------------- pay from your own wallet (call console) */
+.selfpay {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.selfpay-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  counter-reset: selfpay;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.selfpay-steps li {
+  counter-increment: selfpay;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.selfpay-steps li::before {
+  content: counter(selfpay);
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 10.5px;
+  font-weight: 800;
+}
+
+.selfpay-steps li + li::after {
+  order: -1;
+  content: "→";
+  color: var(--border-strong);
+}
+
+.selfpay-steps li.is-done {
+  color: var(--success-ink);
+}
+
+.selfpay-steps li.is-done::before {
+  content: "✓";
+  background: var(--success-soft);
+  border-color: var(--success);
+}
+
+.selfpay-steps li.is-next {
+  color: var(--text);
+  font-weight: 650;
+}
+
+.selfpay-steps li.is-next::before {
+  border-color: var(--accent);
+  color: var(--accent-700);
+}
+
+.selfpay-form,
+.selfpay-order {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.selfpay-order {
+  padding: 12px 14px;
+  border: 1px solid var(--accent-soft-2);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+/* ---------------------------------------------------------------- wallet page: network, faucet link, reviews */
+.wallet-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.review-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.review-cell-btn {
+  padding: 0;
+}
+
+/* ---------------------------------------------------------------- operator console */
+.op-console .card-body {
+  gap: 14px;
+}
+
+.op-tabs {
+  flex-wrap: wrap;
+}
+
+.op-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.op-pane-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.op-lookup {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.op-lookup input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.op-looked {
+  display: flex;
+  align-items: center;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.rail-row {
+  display: flex;
+  align-items: center;
+  gap: 4px 6px;
+  flex-wrap: wrap;
+  color: var(--text-2);
+}
+
 /* ---------------------------------------------------------------- seller credit / payouts / review queue */
 .quote-cap {
   margin-top: 4px;
@@ -1865,4 +2018,9 @@
 /* ---------------------------------------------------------------- market page (/market) */
 .market-page .catalog {
   margin-top: 0;
+}
+
+/* automatic-settlement line under the providers page intro */
+.auto-settle-note {
+  margin-top: 6px;
 }

@@ -1,23 +1,80 @@
-// AgentPort account wallet & history: the account's custodied wallet (address, balances, 24 h spend, faucet), the payment
-// protection it is under (Delego's spend guard — one policy for every channel) and the paid call history of every
-// channel (web console, A2A, MCP, OpenAI API, HTTP API). Policy, approvals and the decision log live in Delego.
+// AgentPort account wallet & history: the account's testnet wallet (network, address, USDC balance read from the payment
+// chain, link to a public faucet, the wallet the account pays HSP orders from), the payment protection it is under
+// (Delego's spend guard — one policy for every channel) and the paid call history of every channel (web console, A2A,
+// MCP, OpenAI API, HTTP API) with each call's review. Policy, approvals and the decision log live in Delego.
 import { useState } from "react";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
-import { api, errorMessage } from "../api";
-import { GuardModeBadge } from "../components/guard/GuardBadges";
+import { api } from "../api";
+import { GuardModeBadge, NetworkBadge } from "../components/guard/GuardBadges";
 import { PolicySummary } from "../components/guard/GuardParts";
 import { DecisionSplit } from "../components/guard/GuardStats";
 import { guardLink } from "../components/guard/links";
-import { Hash, TxHash } from "../components/Hash";
+import { AddressHash, Hash, TxHash } from "../components/Hash";
 import { Money } from "../components/Money";
-import { InvocationStatusBadge } from "../components/StatusBadge";
-import { Alert, Badge, Button, Card, EmptyState, KV, LinkButton, PageLoader } from "../components/ui";
+import { OnchainRecordPanel, OnchainState, ReviewForm, ReviewItem, Stars } from "../components/Reviews";
+import { InvocationStatusBadge, RefundBadge, CLIENT_LABEL } from "../components/StatusBadge";
+import { Alert, Badge, Button, Card, EmptyState, KV, LinkButton, Modal, PageLoader } from "../components/ui";
 import { useAuth } from "../lib/auth";
+import { networkName } from "../lib/chain";
 import { formatAmount, formatCount, formatDateTime, formatMs, formatUsd, timeAgo, usdcBalance } from "../lib/format";
 import { useAsync, useDocumentTitle, usePolling } from "../lib/hooks";
 import { DELEGO } from "../lib/service";
-import { useToast } from "../lib/toast";
-import type { SpendPolicy, Wallet } from "../types";
+import type { Invocation, Review, SpendPolicy, Wallet } from "../types";
+
+/** Below this many USDC the wallet covers only a few calls. */
+const LOW_BALANCE_USDC = 0.1;
+
+function sameAddress(a: string | null | undefined, b: string | null | undefined): boolean {
+  return !!a && !!b && a.toLowerCase() === b.toLowerCase();
+}
+
+/** A paid call that succeeded and has no review yet: its payer can review it (once). */
+function reviewable(inv: Invocation): boolean {
+  return inv.status === "succeeded" && !inv.review && !!inv.amount && (inv.receipt != null || inv.paid_at != null);
+}
+
+/** The call's review as a full `Review` for the review components (the row carries a short one). */
+function asReview(inv: Invocation): Review | null {
+  const r = inv.review;
+  if (!r) return null;
+  return {
+    id: r.id,
+    invocation_id: inv.id,
+    agent_id: inv.agent_id,
+    provider_id: "",
+    score: r.score,
+    reason: r.reason,
+    status: (r.status as Review["status"]) ?? "recorded",
+    source: (r.source as Review["source"]) ?? "human",
+    flags: [],
+    created_at: inv.completed_at ?? inv.created_at,
+    onchain: r.onchain,
+  };
+}
+
+/** Review dialog of one call: write the review, or see it and (self-custody payers) record it on chain. */
+function ReviewDialog({ inv, walletAddress, onClose, onChanged }: { inv: Invocation; walletAddress: string; onClose: () => void; onChanged: () => void }) {
+  const custodial = sameAddress(inv.receipt?.payer, walletAddress) || !inv.receipt?.payer;
+  const review = asReview(inv);
+  return (
+    <Modal open title={`Review · ${inv.agent_name}`} onClose={onClose}>
+      {review ? (
+        <>
+          <ul className="review-list">
+            <ReviewItem review={review} custodial={custodial} />
+          </ul>
+          {review.status === "held" ? (
+            <p className="muted small">The operator reads this review before it is recorded.</p>
+          ) : (
+            <OnchainRecordPanel review={review} custodial={custodial} onChange={onChanged} />
+          )}
+        </>
+      ) : (
+        <ReviewForm invocationId={inv.id} custodial={custodial} onSubmitted={onChanged} />
+      )}
+    </Modal>
+  );
+}
 
 function GuardSummaryCard({ fallback }: { fallback: Wallet }) {
   const guard = usePolling(() => api.guard(), [], { interval: 10_000 });
@@ -55,7 +112,7 @@ function GuardSummaryCard({ fallback }: { fallback: Wallet }) {
             Active
           </Badge>
         )}
-        <GuardModeBadge mode={ov?.mode} embedded={ov?.embedded} />
+        <GuardModeBadge embedded={ov?.embedded} network={ov?.network?.name} />
       </div>
       {pending > 0 && (
         <Alert tone="warning" title={`${pending} ${pending === 1 ? "payment" : "payments"} awaiting human approval`}>
@@ -82,22 +139,13 @@ function GuardSummaryCard({ fallback }: { fallback: Wallet }) {
   );
 }
 
-const CLIENT_LABEL: Record<string, string> = {
-  web: "Web console",
-  a2a: "A2A",
-  mcp: "MCP",
-  openai: "OpenAI API",
-  api: "HTTP API",
-};
-
 function WalletView() {
   useDocumentTitle("Account wallet & history");
   const [client, setClient] = useState<string>("");
   const { refreshWallet } = useAuth();
-  const toast = useToast();
   const wallet = useAsync(() => api.wallet(), []);
   const invocations = useAsync(() => api.invocations(), []);
-  const [fauceting, setFauceting] = useState(false);
+  const [reviewing, setReviewing] = useState<string | null>(null);
 
   const reloadAll = () => {
     void wallet.reload();
@@ -105,28 +153,6 @@ function WalletView() {
     void refreshWallet();
   };
 
-  const faucet = async () => {
-    setFauceting(true);
-    try {
-      const res = await api.faucet();
-      if (res.skipped) {
-        // HashKey testnet mode: the gateway relayer pays the top-up and could not (no gas or no test USDC)
-        toast.error(`Top-up failed. On-chain top-ups are sent from the gateway relayer's test USDC — ${res.reason ?? "relayer balance too low"}`);
-        return;
-      }
-      toast.success(
-        res.amount
-          ? `Sent ${res.amount} test USDC on chain${res.capped ? " (per-request limit)" : ""}`
-          : "Topped up 10 test USDC",
-      );
-      await wallet.reload();
-      void refreshWallet();
-    } catch (e) {
-      toast.error(errorMessage(e));
-    } finally {
-      setFauceting(false);
-    }
-  };
 
   if (wallet.loading && !wallet.data) return <PageLoader label="Loading wallet…" />;
   if (wallet.error && !wallet.data)
@@ -141,8 +167,15 @@ function WalletView() {
 
   const w = wallet.data.wallet;
   const p = w.policy;
-  const usdc = usdcBalance(w.balances);
+  const net = w.network ?? wallet.data.network;
+  const balances = w.balances ?? wallet.data.balances;
+  const usdc = usdcBalance(balances, net?.name);
+  const faucet = w.faucet_url ?? wallet.data.faucet_url ?? net?.faucet_url ?? null;
+  const payingWallet = w.paying_wallet !== undefined ? w.paying_wallet : wallet.data.paying_wallet;
+  const balanceError = w.balances_error ?? null;
+  const low = usdc !== null && Number(usdc) < LOW_BALANCE_USDC;
   const all = invocations.data ?? [];
+  const reviewInv = reviewing ? all.find((i) => i.id === reviewing) ?? null : null;
   const clients = Array.from(new Set(all.map((i) => i.client ?? "api")));
   const shown = client ? all.filter((i) => (i.client ?? "api") === client) : all;
 
@@ -152,9 +185,9 @@ function WalletView() {
         <div>
           <h1>Account wallet & history</h1>
           <p className="page-sub">
-            This account's wallet and the calls it paid for on every channel (web console, A2A, MCP, OpenAI API, Delego). Agents hold no
-            keys: the wallet key is kept by the Spend Guard built into Delego, which signs (EIP-712) only payments that pass the policy.
-            Manage the policy and human approvals in <Link to={DELEGO.policy}>Delego</Link>.
+            This account's testnet wallet and the calls it paid for on every channel (web console, A2A, MCP, OpenAI API, Delego). Agents hold no
+            keys: the wallet key is kept by the Spend Guard built into Delego, which signs an EIP-3009 authorization for an HSP order only after the
+            pre-signature checks and your spend policy pass. Manage the policy and human approvals in <Link to={DELEGO.policy}>Delego</Link>.
           </p>
         </div>
         <div className="page-head-actions">
@@ -170,15 +203,20 @@ function WalletView() {
           title="Account wallet"
           subtitle={w.label}
           actions={
-            <Button onClick={faucet} loading={fauceting} icon="💧">
-              Top up test USDC
-            </Button>
+            <span className="wallet-card-actions">
+              <NetworkBadge network={net?.name} />
+              {faucet && (
+                <a className="btn btn-secondary btn-sm" href={faucet} target="_blank" rel="noopener noreferrer" title="Public testnet faucet (opens a new tab)">
+                  Get test USDC ↗
+                </a>
+              )}
+            </span>
           }
         >
           <div className="wallet-balance">
             <span className="wallet-balance-label">Balance</span>
             <span className="wallet-balance-value">{usdc !== null ? formatAmount(usdc, 6) : "—"}</span>
-            <span className="wallet-balance-coin">USDC</span>
+            <span className="wallet-balance-coin">{net?.coin ?? "USDC"}</span>
             {w.frozen ? (
               <Badge tone="danger" dot>
                 Frozen
@@ -189,16 +227,52 @@ function WalletView() {
               </Badge>
             )}
           </div>
+          {balanceError && (
+            <Alert tone="warning" title="Could not read the balance from the chain">
+              {balanceError}
+            </Alert>
+          )}
+          {low && (
+            <Alert tone="warning" title="Low balance">
+              Under {LOW_BALANCE_USDC.toFixed(2)} {net?.coin ?? "USDC"} covers only a few calls. Send test {net?.coin ?? "USDC"} on {networkName(net?.name)} to the
+              address below{faucet ? " — the faucet link above gives it for free" : ""}. Balances are read from the chain, so a transfer shows here
+              once it is in a block.
+            </Alert>
+          )}
           <dl className="kv-grid">
             <KV label="Wallet address">
-              <Hash value={w.address} label="Wallet address" head={8} tail={6} />
+              {net?.address_url ? (
+                <Hash value={w.address} href={net.address_url} label="Wallet address" head={8} tail={6} />
+              ) : (
+                <AddressHash address={w.address} label="Wallet address" />
+              )}
+            </KV>
+            <KV label="Network">
+              {networkName(net?.name)} {net?.chain_id ? <span className="muted">(chain {net.chain_id})</span> : null}
+            </KV>
+            <KV label="Pays HSP orders from">
+              {payingWallet ? (
+                sameAddress(payingWallet, w.address) ? (
+                  <span>
+                    This wallet <span className="muted small">· custodial (the Spend Guard signs)</span>
+                  </span>
+                ) : (
+                  <span>
+                    <AddressHash address={payingWallet} chain={net?.chain_id} label="Paying wallet" />{" "}
+                    <span className="muted small">· your own wallet</span>
+                  </span>
+                )
+              ) : (
+                <span className="muted small">Not chosen yet — the first paid call binds the wallet that pays it</span>
+              )}
             </KV>
             <KV label="Spent in 24 h">
               <Money value={w.spent_24h_usd} strong /> <span className="muted">/ {formatUsd(p?.daily_limit_usd)}</span>
             </KV>
-            {(w.balances ?? []).map((b) => (
-              <KV key={`${b.coin}-${b.network}`} label={`${b.coin} · ${b.network ?? ""}`}>
-                {formatAmount(b.balance, 6)}
+            {(balances ?? []).map((b) => (
+              <KV key={`${b.token}-${b.network}`} label={`${b.token} · ${networkName(b.network)}`}>
+                {formatAmount(b.amount, 6)}{" "}
+                {b.contract && <AddressHash address={b.contract} chain={b.chain_id} label={`${b.token} contract`} />}
               </KV>
             ))}
           </dl>
@@ -261,6 +335,7 @@ function WalletView() {
                   </th>
                   <th scope="col">Transaction</th>
                   <th scope="col">Refund</th>
+                  <th scope="col">Review</th>
                 </tr>
               </thead>
               <tbody>
@@ -283,16 +358,37 @@ function WalletView() {
                     </td>
                     <td className="num">{formatMs(inv.duration_ms)}</td>
                     <td>
-                      <TxHash hash={inv.receipt?.tx_hash} flowId={inv.receipt?.flow_id ?? inv.flow_id} />
+                      <TxHash hash={inv.receipt?.tx_hash} chain={inv.receipt?.chain_id ?? "payment"} url={inv.receipt?.explorer_url} />
                     </td>
                     <td>
                       {inv.refund ? (
                         <span className="refund-cell">
-                          <Badge tone={inv.refund.status === "executed" ? "warning" : "danger"}>
-                            {inv.refund.status === "executed" ? "Refunded" : `Refund ${inv.refund.status ?? "failed"}`}
-                          </Badge>
-                          {inv.refund.tx_hash && <TxHash hash={inv.refund.tx_hash} label="Refund transaction" />}
+                          <RefundBadge status={inv.refund.status} />
+                          {inv.refund.tx_hash && <TxHash hash={inv.refund.tx_hash} url={inv.refund.explorer_url} label="Refund transaction" />}
                         </span>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                    </td>
+                    <td>
+                      {inv.review ? (
+                        <span className="review-cell">
+                          <button type="button" className="link-btn review-cell-btn" onClick={() => setReviewing(inv.id)} title={inv.review.reason}>
+                            <Stars score={inv.review.score} />
+                          </button>
+                          {inv.review.status === "held" ? (
+                            <Badge tone="warning">Held for a check</Badge>
+                          ) : (
+                            <OnchainState
+                              onchain={inv.review.onchain}
+                              custodial={sameAddress(inv.receipt?.payer, w.address) || !inv.receipt?.payer}
+                            />
+                          )}
+                        </span>
+                      ) : reviewable(inv) ? (
+                        <Button size="sm" variant="secondary" icon="★" onClick={() => setReviewing(inv.id)}>
+                          Review
+                        </Button>
                       ) : (
                         <span className="muted">—</span>
                       )}
@@ -304,6 +400,15 @@ function WalletView() {
           </div>
         )}
       </Card>
+      {reviewInv && (
+        <ReviewDialog
+          key={reviewInv.id}
+          inv={reviewInv}
+          walletAddress={w.address}
+          onClose={() => setReviewing(null)}
+          onChanged={() => void invocations.reload()}
+        />
+      )}
     </div>
   );
 }

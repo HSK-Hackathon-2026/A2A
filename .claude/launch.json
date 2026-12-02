@@ -1,7 +1,6 @@
 {
   "version": "0.0.1",
   "configurations": [
-    { "name": "hsp-gateway", "runtimeExecutable": "bash", "runtimeArgs": ["scripts/run-gateway.sh"], "port": 4000 },
     { "name": "agent-market", "runtimeExecutable": "bash", "runtimeArgs": ["scripts/run-agent-market.sh"], "port": 4100 }
   ]
 }

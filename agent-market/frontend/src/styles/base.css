@@ -610,6 +610,17 @@ textarea {
   .page-head h1 {
     font-size: 23px;
   }
+
+  .page-head-actions {
+    flex-wrap: wrap;
+  }
+
+  /* a long button label wraps instead of pushing the page sideways */
+  .page-head-actions .btn,
+  .row-actions .btn {
+    white-space: normal;
+    max-width: 100%;
+  }
 }
 
 /* ---------------------------------------------------------------- footer */

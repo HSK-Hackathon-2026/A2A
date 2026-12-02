@@ -11,7 +11,10 @@ spend-policy guard (``agent.py``). This module opens Delego itself to other agen
                                                  and the requests other agents sent to Delego over A2A
 
 Payments made for an A2A caller use the ``a2a`` channel of the spend policy, so the owner can allow, require
-approval for, or block them separately from their own conversations.
+approval for, or block them separately from their own conversations. Each delegation is paid on the HSP MCP rail
+from the account's custodial wallet (Spend Guard: pre-signature checks, spend policy, EIP-3009 signature, HSP submit);
+receipts link the settlement transaction on the payment chain's explorer. A payment HSP has not confirmed yet is
+reported as ``payment_unconfirmed`` (never paid again).
 """
 from __future__ import annotations
 
@@ -39,12 +42,14 @@ DEFAULT_BUDGET = "1.00"
 
 
 class DelegoService:
-    def __init__(self, *, db: Database, chat: ChatService, auth: Auth, ensure_wallet: Any, public_url: str):
+    def __init__(self, *, db: Database, chat: ChatService, auth: Auth, ensure_wallet: Any, public_url: str,
+                 rail: Any = None):
         self.db = db
         self.chat = chat
         self.auth = auth
         self.ensure_wallet = ensure_wallet
         self.public = public_url.rstrip("/")
+        self.rail = rail  # hspkit.rail.RailConfig: what the card says about where and in what Delego pays
 
     # ------------------------------------------------------------------ card
     def card(self) -> dict[str, Any]:
@@ -55,6 +60,11 @@ class DelegoService:
             "description": ("Think, Delegate, and Execute — an AI agent that takes care of work on the user's behalf. It "
                             "understands the request, finds specialist AgentPort agents over A2A and delegates to them, pays on "
                             "HSP within the user's spend policy, and returns the results with receipts."),
+            **({"payment": {"rail": "hsp-mcp", "merchant": self.rail.merchant, "network": self.rail.token.network,
+                            "chainId": self.rail.token.chain_id, "asset": self.rail.token.coin,
+                            "explorer": self.rail.explorer,
+                            "payer": "the calling account's custodial wallet, through its Spend Guard"}}
+               if self.rail is not None else {}),
             "url": url,
             "preferredTransport": "JSONRPC",
             "additionalInterfaces": [{"url": url, "transport": "JSONRPC"}],
@@ -240,7 +250,8 @@ class DelegoService:
                 "protocol": ev.get("protocol") or ("a2a" if ev.get("a2a") else "mcp"),
                 "status": ev.get("status"), "error": ev.get("error"),
                 "amount_usd": rc.get("amountUsd"), "tx_hash": rc.get("txHash"), "flow_id": rc.get("flowId"),
-                "verify_url": rc.get("verifyUrl"), "refunded": bool((ev.get("refund") or {}).get("tx_hash")),
+                "verify_url": rc.get("verifyUrl"), "refund": ev.get("refund"),
+                "refunded": (ev.get("refund") or {}).get("status") == "executed",   # "unconfirmed" carries a tx too
                 "decision_id": d.get("decisionId"), "decision": d.get("summary"), "approval_id": ev.get("approval_id"),
                 "task_id": (ev.get("a2a") or {}).get("taskId"), "arguments": _brief(ev.get("arguments")),
             })
@@ -253,7 +264,9 @@ class DelegoService:
             "items": items, "inbound": inbound,
             "stats": {"delegations": len(items), "succeeded": sum(1 for i in items if i["status"] == "succeeded"),
                       "blocked": sum(1 for i in items if i["status"] not in ("succeeded", "execution_failed", "error",
-                                                                              "invalid_input") and not i["amount_usd"]),
+                                                                              "invalid_input", "payment_unconfirmed")
+                                     and not i["amount_usd"]),
+                      "unconfirmed": sum(1 for i in items if i["status"] == "payment_unconfirmed"),
                       "paid_usd": fmt_amount(total), "agents": len({i["agent_id"] for i in items if i["agent_id"]}),
                       "inbound": len(inbound)},
             "card_url": f"{self.public}/a2a/delego/.well-known/agent-card.json",

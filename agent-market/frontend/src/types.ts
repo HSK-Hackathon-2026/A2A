@@ -199,6 +199,8 @@ export type ReviewStatus = "recorded" | "held" | "dropped";
 /** seed = demo history put in by the platform, nothing was paid for it */
 export type ReviewSource = "human" | "agent" | "seed";
 export type OnchainStatus =
+  /** paid from a wallet whose key the market holds: counts for the tier, never put on-chain (Delego's reviews) */
+  | "market_only"
   | "none"
   | "unsigned"
   /** recorded under the earlier contract (written by the market alone), not in the one in use now */
@@ -225,6 +227,59 @@ export interface ReviewOnchain {
   revoke_tx?: string | null;
   payment_tx?: string | null;
   payment_chain_id?: number | null;
+  /** operator view only (POST /api/v1/admin/reviews/{id}/attest): the last error and how often it was tried */
+  error?: string | null;
+  attempts?: number | null;
+  looks?: number | null;
+}
+
+/** The short review attached to a call: invocation rows, Delego history items and chat call records. */
+export interface ReviewBrief {
+  id: string;
+  score: number;
+  reason: string;
+  status: ReviewStatus | "rejected" | string;
+  source: ReviewSource | string;
+  onchain: ReviewOnchain | null;
+}
+
+/** GET /api/v1/me/reviews — the account's own reviews, newest first. */
+export interface MyReview extends Review {
+  agent_name: string;
+}
+
+/** POST /api/v1/me/reviews/{id}/ticket → 200: what the paying wallet signs (EAS delegated attestation, EIP-712).
+ *  409 `custody_wallet` (the market holds the payer's key: market record only), `onchain_off`, `already_out`,
+ *  `wallet_busy`, `review_not_recorded`, `no_payment_tx`, `payment_not_found`; 502/422 `ticket_failed`. */
+export interface ReviewTicket {
+  review_id: string;
+  invocation_id: string;
+  score: number;
+  reason: string;
+  amount: string;
+  payment_tx: string;
+  payment_chain_id: number;
+  review_chain_id: number;
+  resolver: string;
+  schema: string;
+  recipient: string;
+  /** the paying wallet: the only key whose signature is accepted */
+  attester: string;
+  data: string;
+  nonce: number;
+  /** unix seconds */
+  deadline: number;
+  /** EIP-712 digest to sign (0x…) */
+  digest: string;
+  /** the same message as EIP-712 typed data (eth_signTypedData_v4 input) */
+  typed_data: Record<string, unknown>;
+}
+
+/** POST /api/v1/me/reviews/{id}/signature → 200 (422 `bad_signature`, 409 `no_ticket` / `wallet_busy`);
+ *  also POST /api/v1/admin/reviews/{id}/attest. */
+export interface ReviewOnchainResult {
+  review_id: string;
+  onchain: ReviewOnchain | null;
 }
 
 export interface Review {
@@ -313,6 +368,36 @@ export interface DisputeRecord {
  * `{ dispute, refund? }`. A 202 (refund out, not finished) carries only `dispute`, status approval | unconfirmed | unknown. */
 export type DisputeActionResult = DisputeRecord | { dispute: DisputeRecord; refund?: unknown };
 
+/** GET /api/v1/admin/rail — what the operator has to look at on the HSP MCP rail: paid calls that failed or were
+ *  never collected and whose refund did not go out by itself, runs cut off, `mismatch` orders, and sales whose
+ *  money has not reached the treasury yet (`ledger_status: "rail"` → "Mark as funded"). */
+export interface RailAttention {
+  flow_id: string;
+  invocation_id: string;
+  payer: string | null;
+  amount_usd: string;
+  network: string | null;
+  coin: string | null;
+  tx_hash: string | null;
+  /** open | paid | expired | failed | mismatch */
+  order_status: string;
+  hsp_status: string | null;
+  /** invocation status: failed | running | unredeemed | refund_failed | succeeded | … */
+  call_status: string;
+  error: string | null;
+  refund: Refund | null;
+  agent_id: string;
+  created_at: string;
+  /** null when the call has no ledger entry; "rail" = money still at the receiving address */
+  ledger_status: string | null;
+}
+
+/** POST /api/v1/admin/rail/{invocation_id}/funded → 200 (409 `not_a_rail_earning`). */
+export interface RailFundedResult {
+  invocation_id: string;
+  status: string;
+}
+
 // ------------------------------------------------------------------ system
 export interface MarketStats {
   agents: number;
@@ -323,15 +408,76 @@ export interface MarketStats {
   users: number;
 }
 
+/** `GET /api/v1/system` → `hsp`: the one payment rail (HSP Agentic Payment MCP, public testnet only). No secrets:
+ *  the proxy and RPC URLs are reported only as booleans. */
+export interface RailInfo {
+  rail: "hsp-mcp" | string;
+  /** always "testnet": products run only against public testnets */
+  mode: "testnet" | string;
+  mcp_url: string;
+  /** a fixed-IP proxy is configured (HSP QA admits allow-listed IPs only) */
+  proxy: boolean;
+  /** last probe of the HSP MCP server; null = not asked yet */
+  reachable: boolean | null;
+  /** the MCP tool definitions match the reviewed ones; null = not checked (non-QA URL or not asked yet) */
+  tools_pinned: boolean | null;
+  /** team name HSP attributes payments to */
+  merchant: string;
+  /** receiving address on the payment chain */
+  pay_to: string | null;
+  /** payment network id, e.g. "sepolia" */
+  network: string;
+  chain_id: number;
+  /** e.g. "USDC" */
+  coin: string;
+  /** token contract on the payment chain */
+  token: string;
+  /** HSP status that releases the seller agent, e.g. "payment-included" */
+  confirmation: string;
+  /** block explorer base URL of the payment chain */
+  explorer: string | null;
+  faucet_url?: string | null;
+  payment_rpc?: boolean;
+  gas_key?: boolean;
+  /** the market's custodial treasury wallet (null before start-up finished) */
+  treasury?: string | null;
+  /** the guard holds the key of pay_to: refunds and settlements go out automatically */
+  treasury_custodial?: boolean;
+  /** custodial and a payment-chain node is configured */
+  auto_transfers?: boolean;
+  /** The spend guard runs inside the market backend (no separate service). */
+  guard?: { embedded: boolean; rules: number };
+}
+
+/** `GET /api/v1/system` → `reviews`: where reviews are attested (HashKey Chain testnet). */
+export interface ReviewChainInfo {
+  onchain: boolean;
+  network: string | null;
+  chain_id: number | null;
+  resolver: string | null;
+  schema_uid: string | null;
+  explorer: string | null;
+}
+
+/** `GET /api/v1/system` → `settlement`: automatic provider settlement. */
+export interface SettlementInfo {
+  auto: boolean;
+  /** a treasury exists to pay from */
+  possible: boolean;
+  auto_transfers: boolean;
+  interval_sec: number;
+  min_usd: string;
+  max_age_sec: number;
+  last_run_at: string | null;
+  last_settled: number | null;
+}
+
 export interface SystemInfo {
-  hsp: {
-    mode: string;
-    gateway_url: string;
-    merchant: string;
-    treasury: string | null;
-    /** The spend guard runs inside the market backend (no separate service). */
-    guard: { embedded: boolean; rules: number };
-  };
+  hsp: RailInfo;
+  reviews?: ReviewChainInfo;
+  settlement?: SettlementInfo;
+  /** demo sellers (with seeded review history) are listed */
+  demo_sellers?: boolean;
   llm: {
     provider: string;
     base_url: string;
@@ -384,6 +530,8 @@ export interface A2aRegistryEntry {
   url: string;
   card_url: string;
   card: A2aAgentCard;
+  /** the seller's credit (tier, counted reviews, average, price ceiling) */
+  credit?: CreditBrief | null;
 }
 
 export interface A2aRegistry {
@@ -407,7 +555,9 @@ export interface DelegoHistoryItem {
   error: string | null;
   amount_usd: string | null;
   tx_hash: string | null;
+  /** HSP order id */
   flow_id: string | null;
+  /** block-explorer link of the payment transaction */
   verify_url: string | null;
   refunded: boolean;
   decision_id: string | null;
@@ -415,6 +565,12 @@ export interface DelegoHistoryItem {
   approval_id: string | null;
   task_id: string | null;
   arguments: string | null;
+  invocation_id?: string | null;
+  chain_id?: number | null;
+  /** the review Delego wrote for this purchase (null: not reviewed) */
+  review?: ReviewBrief | null;
+  /** refund of a failed run (executed · unconfirmed · approval · manual) */
+  refund?: Refund | null;
 }
 
 /** A request an external agent sent to Delego over A2A. */
@@ -431,15 +587,19 @@ export interface DelegoInbound {
 export interface DelegoHistory {
   items: DelegoHistoryItem[];
   inbound: DelegoInbound[];
-  stats: { delegations: number; succeeded: number; blocked: number; paid_usd: string; agents: number; inbound: number };
+  stats: { delegations: number; succeeded: number; blocked: number; paid_usd: string; agents: number; inbound: number; unconfirmed?: number };
   card_url: string;
   endpoint: string;
   registry: string;
 }
 
-// ------------------------------------------------------------------ payment flow (x402 / HSP)
+// ------------------------------------------------------------------ payment flow (HSP MCP rail)
+/** Five payment steps (the ids are historical; their meaning follows the HSP MCP rail):
+ *  mandate = HSP order · guard = pre-signature checks + spend policy · sign = wallet signature (EIP-3009) ·
+ *  hsp = HSP submit · confirmed on chain · result = redeem · agent result. */
 export type StepKey = "mandate" | "guard" | "sign" | "hsp" | "result";
-export type StepStatus = "done" | "running" | "blocked" | "approval" | "failed";
+/** `unconfirmed`: HSP has not confirmed the payment yet (the money may have moved; never pay again). */
+export type StepStatus = "done" | "running" | "blocked" | "approval" | "failed" | "unconfirmed";
 
 export interface PolicyCheck {
   code: string;
@@ -460,34 +620,94 @@ export interface PaymentEvent {
   status: StepStatus;
   title: string;
   at?: string;
-  // mandate
+  // mandate (HSP order)
   merchant?: string | null;
   amount?: string;
   token?: string | null;
   network?: string | null;
+  chain_id?: number | null;
   pay_to?: string | null;
+  /** HSP order id */
   flow_id?: string | null;
+  /** the market's call id (= payment id): what redeem / collect take */
+  invocation_id?: string | null;
+  /** when the HSP order stops accepting payment */
+  expires_at?: string | null;
+  /** HSP's own page for the order (self-custody payers) */
+  payment_url?: string | null;
+  /** legacy (sandbox era) */
   cart_mandate_id?: string | null;
+  /** legacy (sandbox era); `expires_at` on the HSP rail */
   cart_expiry?: string | null;
   items?: CartItem[] | null;
   label?: string | null;
-  // guard
+  // guard (pre-signature checks + spend policy)
   detail?: string | null;
   decision_id?: string | null;
   approval_id?: string | null;
   violations?: PolicyCheck[] | null;
+  /** policy rules + the pre-signature check codes (ORDER_*, QUOTE_*, TYPED_DATA_*, PAYLOAD_MATCH, …) */
   checks?: PolicyCheck[] | null;
-  // sign
+  error?: string | null;
+  // sign (EIP-3009 authorization)
   payer?: string | null;
+  /** EIP-712 digest that was signed */
   mandate_hash?: string | null;
+  /** when the signature stops being valid */
+  valid_until?: string | null;
   signature?: string | null;
-  // hsp
+  // hsp (submit · confirmed on chain)
   hsp_status?: string | null;
   tx_hash?: string | null;
+  explorer_url?: string | null;
   block_number?: number | null;
-  // result
+  // result (redeem)
   http_status?: number | null;
 }
+
+/** HSP's own record of a payment (`query_payment.payment` + `status`) or, for transfers, the guard's
+ *  transferWithAuthorization record (`kind: "transfer"`). */
+export interface GuardPayment {
+  status?: string;
+  status_reason?: string | null;
+  // HSP payment (query_payment)
+  payer_address?: string | null;
+  to_pay_address?: string | null;
+  pay_amount?: string | null;
+  amount?: string | null;
+  usd_amount?: string | null;
+  /** CAIP-2, e.g. "eip155:11155111" */
+  chain?: string | null;
+  network?: string | null;
+  token?: string | null;
+  token_address?: string | null;
+  tx_signature?: string | null;
+  gas_fee_advanced?: boolean;
+  // transfer (refund / settlement / payout)
+  kind?: "transfer" | string;
+  authorization?: Record<string, unknown> | null;
+  chain_id?: number | null;
+  sender?: string | null;
+  tx_hash?: string | null;
+  /** included | used_by_another_transaction | reverted | expired */
+  receipt?: string | null;
+  // legacy (sandbox era)
+  block_number?: number | null;
+  history?: PaymentHistoryEntry[] | null;
+  order_amount?: string | null;
+  completed_at?: string | null;
+  hash?: string;
+  value?: string;
+  coin?: string | null;
+  from_addr?: string | null;
+  to_addr?: string | null;
+  fail_reason?: string | null;
+  confirmations?: number;
+  [key: string]: unknown;
+}
+
+/** How the guard's `pay_order` ended for a payment decision. */
+export type PayOutcome = "settled" | "pending" | "unknown" | "blocked" | "declined" | "failed";
 
 export interface DecisionBrief {
   decision_id: string | null;
@@ -503,32 +723,52 @@ export interface DecisionBrief {
   flow_id: string | null;
   signature: string | null;
   mandate_hash: string | null;
+  signed_until?: string | null;
+  pay_outcome?: PayOutcome | string | null;
+  explorer_url?: string | null;
+  payment?: GuardPayment | null;
 }
 
+/** Receipt stored on the invocation (plan §3.2). */
 export interface Receipt {
+  rail?: "hsp-mcp" | string;
+  /** the invocation id */
   payment_id?: string;
   merchant?: string | null;
   amount: string;
   currency?: string;
+  /** coin, e.g. "USDC" */
   token?: string | null;
   network?: string | null;
+  chain_id?: number | null;
   pay_to?: string | null;
   payer?: string | null;
-  cart_mandate_id?: string | null;
-  payment_request_id?: string | null;
+  /** HSP order id */
   flow_id?: string | null;
   status?: string | null;
   tx_hash?: string | null;
-  chain?: string | null;
+  /** block-explorer link of the payment transaction */
+  explorer_url?: string | null;
   paid_at?: string | null;
+  /** legacy (sandbox era) */
+  cart_mandate_id?: string | null;
+  payment_request_id?: string | null;
+  chain?: string | null;
 }
 
+/** executed: refunded on chain · unconfirmed: sent, not seen yet · approval: waits for a person in the guard ·
+ *  manual: the operator refunds by hand (the market holds no key for the receiving address, or no node). */
+export type RefundStatus = "executed" | "unconfirmed" | "approval" | "manual" | "failed" | string;
+
 export interface Refund {
-  status: string | null;
+  status: RefundStatus | null;
   tx_hash?: string | null;
   amount?: string;
   decision_id?: string | null;
   error?: string;
+  reason?: string | null;
+  note?: string | null;
+  explorer_url?: string | null;
 }
 
 export type CallStatus =
@@ -536,9 +776,14 @@ export type CallStatus =
   | "succeeded"
   | "blocked"
   | "approval_pending"
+  | "approval_timeout"
   | "agent_failed"
   | "price_exceeded"
   | "payment_failed"
+  /** HSP has not confirmed yet: the money may have moved. Never pay again — collect the result later. */
+  | "payment_unconfirmed"
+  /** refused before any order: over the seller's price ceiling for its credit tier */
+  | "over_credit_cap"
   | "error"
   | "free";
 
@@ -566,6 +811,12 @@ export interface CallJob {
   invocation_id?: string | null;
   duration_ms?: number | null;
   finished_at?: string;
+  /** the market's error code when the order itself was refused (own_agent, payer_mismatch, hsp_unreachable, …) */
+  code?: string | null;
+  /** seller credit on `over_credit_cap` */
+  credit?: Credit | CreditBrief | null;
+  /** last POST …/collect */
+  collected_at?: string;
 }
 
 export interface CallRequest {
@@ -574,15 +825,95 @@ export interface CallRequest {
   max_price_usd?: string | null;
   scope_id?: string | null;
   client?: string;
+  /** answer with the finished job (still collectable) */
+  wait?: boolean;
+}
+
+// ------------------------------------------------------------------ HSP order paid from the buyer's own wallet
+/** POST /api/v1/agents/{id}/hsp-order (and invoke without payment) → 402: the HSP order to pay (plan §3.1).
+ *  The buyer pays it with its own key (`scripts/hsp-mcp-pay.py`), then redeems the result. */
+export interface HspOrder {
+  error: "payment_required";
+  rail: "hsp-mcp" | string;
+  invocation_id: string;
+  /** = invocation_id */
+  payment_id: string;
+  /** HSP order id */
+  flow_id: string;
+  /** HSP's checkout page for this order */
+  payment_url: string | null;
+  merchant_name: string;
+  pay_to: string;
+  amount_usd: string;
+  /** the wallet that must pay */
+  payer: string;
+  network: string;
+  coin: string;
+  chain_id: number;
+  /** token contract */
+  token: string;
+  expires_at: string | null;
+  confirmation: string;
+  agent: { id: string; name: string };
+  quote: Quote | null;
+  /** ready-made command line for `scripts/hsp-mcp-pay.py` */
+  pay_with: string | null;
+}
+
+/** Error bodies of hsp-order / redeem: 400 payer_required · 403 own_agent / over_credit_cap · 409 payer_mismatch
+ *  (`bound_payer`) / input_mismatch / not_collected · 429 too_many_open_orders · 402 payment_not_confirmed
+ *  (`flow_id`, `hsp_status`) · 404 unknown_order · 502 hsp_unreachable / hsp_order_refused / hsp_bad_answer /
+ *  agent_failed (`refund`, `receipt`) · 503 rail_not_ready. */
+export interface RailError {
+  error: string;
+  message?: string;
+  code?: string;
+  credit?: Credit | CreditBrief | null;
+  bound_payer?: string | null;
+  flow_id?: string | null;
+  hsp_status?: string | null;
+  refund?: Refund | null;
+  receipt?: Receipt | null;
+}
+
+/** POST /api/v1/invocations/{id}/redeem → 200: the agent's result once HSP reports the payment. */
+export interface RedeemResult {
+  invocation_id: string;
+  agent: AgentRef;
+  result: unknown;
+  quote: Quote | null;
+  duration_ms: number | null;
+  receipt: Receipt | null;
+  status: string;
 }
 
 // ------------------------------------------------------------------ wallet / guard
+/** One token balance read from the payment chain (plan §3.6). */
 export interface Balance {
-  token_address?: string;
-  coin: string;
-  network?: string;
-  units?: string;
-  balance: string;
+  network: string;
+  chain_id: number;
+  /** coin symbol, e.g. "USDC" */
+  token: string;
+  /** token contract address */
+  contract: string;
+  /** decimal amount */
+  amount: string;
+  /** atomic units */
+  raw: string;
+}
+
+/** Where a wallet's money is (`wallet.network`, `GET /api/v1/me/wallet` → `network`). */
+export interface WalletNetwork {
+  /** network id, e.g. "sepolia" */
+  name: string;
+  chain_id: number;
+  coin?: string;
+  /** token contract */
+  token?: string;
+  explorer: string | null;
+  faucet_url: string | null;
+  /** explorer page of this wallet's address */
+  address_url: string | null;
 }
 
 export interface SpendPolicy {
@@ -610,7 +941,21 @@ export interface SpendPolicy {
   /** Method — payment channels; a missing channel is allowed */
   channel_rules?: Partial<Record<PolicyChannel, PolicyAction>>;
   time_window?: TimeWindow | null;
+  /** Seller rules (payments only; each runs only when set) — who Delego may pay */
+  /** sellers below this tier are not paid (RESTRICTED never is) */
+  min_seller_tier?: SellerTier | null;
+  /** sellers whose average is below this (0 < x ≤ 5) are not paid, once they have `min_seller_reviews` reviews */
+  min_seller_score?: string | null;
+  /** reviews needed before `min_seller_score` applies (default 3) */
+  min_seller_reviews?: number;
+  /** a smaller price ceiling for sellers nobody has reviewed yet */
+  new_seller_max_usd?: string | null;
+  /** > 0: the seller's on-chain review record is checked too (fewer on-chain reviews count as a new seller) */
+  min_onchain_reviews?: number;
 }
+
+/** Tiers a policy can require (`SELLER_TIERS` in hspkit.policy, lowest first). */
+export type SellerTier = "RESTRICTED" | "NEW" | "BRONZE" | "SILVER" | "GOLD";
 
 export type PolicyAction = "allow" | "approval" | "block";
 export type PolicyChannel = "chat" | "a2a" | "mcp" | "openai" | "web" | "api";
@@ -720,47 +1065,26 @@ export interface Wallet {
   frozen: boolean;
   policy: SpendPolicy;
   spent_24h_usd: string;
+  /** signed (not necessarily settled) in the last 24 h, from the guard's signature book */
+  signed_24h_usd?: string;
+  /** seconds until this wallet's live signature expires (one live signature per wallet); 0/null = none */
+  signature_wait_sec?: number | null;
   created_at: string;
+  /** read from the payment chain (wallet endpoints only) */
   balances?: Balance[];
-}
-
-/** Test-USDC top-up. Simulated chain: a mint (no amount echoed). HashKey testnet: an ERC-20 transfer from the
- *  gateway relayer, capped per request; `skipped` when the relayer cannot pay (no gas / no test USDC). */
-export interface FaucetResult {
-  tx_hash: string | null;
-  amount?: string;
-  capped?: boolean;
-  skipped?: boolean;
-  reason?: string;
-  explorer_url?: string;
+  /** why the balance could not be read (no node, node did not answer) */
+  balances_error?: string | null;
+  network?: WalletNetwork;
+  faucet_url?: string | null;
+  /** the address the account pays the HSP rail from (its custodial wallet, or a bound self-custody wallet);
+   *  null while the account has named none */
+  paying_wallet?: string | null;
 }
 
 export interface PaymentHistoryEntry {
   status: string;
   at: string;
   reason?: string;
-}
-
-/** HSP gateway payment record (payments) or simulated chain tx (transfers) attached to a decision. */
-export interface GuardPayment {
-  status?: string;
-  status_reason?: string | null;
-  tx_signature?: string | null;
-  block_number?: number | null;
-  history?: PaymentHistoryEntry[] | null;
-  pay_amount?: string | null;
-  order_amount?: string | null;
-  token?: string | null;
-  completed_at?: string | null;
-  // chain tx (transfer decisions)
-  hash?: string;
-  value?: string;
-  coin?: string | null;
-  from_addr?: string | null;
-  to_addr?: string | null;
-  fail_reason?: string | null;
-  confirmations?: number;
-  [key: string]: unknown;
 }
 
 /** A verified refund credited back to the decision's budget (`context.refunds`). */
@@ -811,21 +1135,39 @@ export interface GuardDecision {
   summary: string;
   context?: GuardDecisionContext | null;
   items?: CartItem[] | null;
+  /** EIP-712 digest that was signed */
   mandate_hash?: string | null;
   signature?: string | null;
+  /** executing | executed | unconfirmed | blocked | awaiting_approval | rejected | failed | manual (transfers) */
   execution_status: string | null;
   payment?: GuardPayment | null;
   tx_hash: string | null;
+  /** block-explorer link of tx_hash */
+  explorer_url?: string | null;
   error: string | null;
   approval_id: string | null;
+  /** the terms the buyer agreed to (merchant_name, pay_to, amount_usd, network, coin) */
+  expected?: Record<string, string> | null;
+  /** when the HSP order expires */
+  cart_expiry?: string | null;
+  /** HSP status the payment had to reach */
+  wait_for?: string | null;
+  pay_outcome?: PayOutcome | string | null;
+  /** a signature made in this decision stays valid until … (null: none) */
+  signed_until?: string | null;
+  /** transfer replay of an already-used batch id */
+  replayed?: boolean;
   created_at: string;
   updated_at?: string;
 }
 
 export interface WalletResponse {
   wallet: Wallet;
+  balances?: Balance[];
+  network?: WalletNetwork;
+  faucet_url?: string | null;
+  paying_wallet?: string | null;
   decisions: GuardDecision[];
-  gateway_url: string;
 }
 
 /** PUT /api/v1/me/policy — only the fields to change. 400 `{detail}` on invalid input. */
@@ -852,6 +1194,14 @@ export interface PolicyUpdate {
   channel_rules?: Partial<Record<PolicyChannel, PolicyAction>>;
   /** null clears (no time restriction) */
   time_window?: TimeWindow | null;
+  /** null clears */
+  min_seller_tier?: SellerTier | null;
+  /** null clears */
+  min_seller_score?: string | null;
+  min_seller_reviews?: number;
+  /** null clears */
+  new_seller_max_usd?: string | null;
+  min_onchain_reviews?: number;
 }
 
 export interface Approval {
@@ -906,7 +1256,11 @@ export interface GuardStats {
   approved?: number;
   pending_approvals: number;
   executed: number;
+  /** paid or maybe paid, HSP has not confirmed yet (spend stays reserved) */
+  unconfirmed?: number;
   failed: number;
+  /** seconds until the wallet's live signature expires */
+  signature_wait_sec?: number | null;
   spent_usd: string;
   blocked_usd: string;
   /** verified refunds credited back (sent by the backend, not in the original contract) */
@@ -949,8 +1303,10 @@ export interface GuardOverview {
   rules: GuardRule[];
   merchants: GuardMerchant[];
   default_policy: SpendPolicy;
-  mode: string;
-  gateway_url: string;
+  /** the payment rail, as in `GET /api/v1/system` → `hsp` */
+  rail: RailInfo;
+  /** where this wallet's money is */
+  network: WalletNetwork;
   embedded: boolean;
 }
 
@@ -977,7 +1333,9 @@ export interface Invocation {
   quote: Quote | null;
   amount: string | null;
   payment_id: string | null;
+  /** HSP order id */
   flow_id: string | null;
+  /** succeeded | running | failed | refunded | refund_failed | unredeemed | payment_required | expired */
   status: string;
   result: unknown;
   error: string | null;
@@ -990,6 +1348,8 @@ export interface Invocation {
   completed_at: string | null;
   agent_name: string;
   agent_icon: string | null;
+  /** this call's review (any status), null when not reviewed */
+  review?: ReviewBrief | null;
 }
 
 // ------------------------------------------------------------------ installs / tokens / MCP
@@ -1074,7 +1434,10 @@ export interface MpReceipt {
   status?: string | null;
   txHash?: string | null;
   paidAt?: string | null;
+  chainId?: number | null;
+  /** block-explorer link of the payment transaction */
   verifyUrl?: string | null;
+  explorerUrl?: string | null;
 }
 
 export interface MpViolation {
@@ -1238,12 +1601,28 @@ export interface LedgerProvider {
   payout_address: string | null;
 }
 
+/** executed · failed · blocked · rejected (closed) · approval / unknown / unconfirmed (the operator can resolve them
+ *  as sent / not sent) · manual (no node: nothing was sent) · awaiting_approval */
+export type SettlementStatus =
+  | "executed"
+  | "failed"
+  | "blocked"
+  | "rejected"
+  | "approval"
+  | "unknown"
+  | "unconfirmed"
+  | "manual"
+  | "awaiting_approval"
+  | string;
+
 export interface Settlement {
   id: string;
   provider_id: string;
   amount: string;
   entries: number | null;
-  status: string;
+  status: SettlementStatus;
+  /** "auto" (settlement loop) or "manual" (operator) */
+  mode?: string | null;
   tx_hash: string | null;
   decision_id: string | null;
   error: string | null;
@@ -1362,6 +1741,26 @@ export interface ToolCallEvent extends EventBase {
   /** legacy */
   args?: Record<string, unknown>;
   mode?: string;
+  /** the seller's credit when the tool is a purchase or `seller_info` */
+  credit?: CreditBrief | null;
+  /** false for free tools (`seller_info`, `review`, `spend_guard_status`): no payment follows */
+  paid?: boolean;
+}
+
+/** Delego reviewed a purchase of this run (plan §3.8). Persisted; the same object rides on the call record. */
+export interface ReviewChatEvent extends EventBase {
+  type: "review";
+  call_id?: string | null;
+  invocation_id?: string | null;
+  agent_id?: string | null;
+  score?: number | null;
+  reason?: string | null;
+  /** recorded · held (kept for the operator) · rejected (not stored; `error` says why) */
+  status: "recorded" | "held" | "rejected" | string;
+  review_id?: string | null;
+  onchain?: ReviewOnchain | null;
+  source?: "agent" | string;
+  error?: string | null;
 }
 
 export type PaymentChatEvent = PaymentEvent & {
@@ -1406,6 +1805,10 @@ export interface ToolResultEvent extends EventBase {
   protocol?: string;
   agent_url?: string | null;
   a2a?: { taskId?: string | null; contextId?: string | null; state?: string | null; paymentStatus?: string | null } | null;
+  /** the review Delego wrote for this purchase */
+  review?: ReviewBrief | ReviewChatEvent | null;
+  /** seller credit (e.g. on `over_credit_cap` or a seller-rule refusal) */
+  credit?: CreditBrief | null;
   /** legacy */
   summary?: string;
   data?: unknown;
@@ -1473,6 +1876,7 @@ export type ChatEvent =
   | PaymentChatEvent
   | ApprovalRequiredEvent
   | ToolResultEvent
+  | ReviewChatEvent
   | LegacyCallEvent
   | AssistantEvent
   | SpendEvent

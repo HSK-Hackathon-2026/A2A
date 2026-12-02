@@ -495,6 +495,88 @@
   border-left-color: var(--warning);
 }
 
+.call-card.call-spend_policy_blocked,
+.call-card.call-approval_rejected,
+.call-card.call-approval_timeout,
+.call-card.call-over_credit_cap,
+.call-card.call-execution_failed {
+  border-left-color: var(--danger);
+}
+
+/* paid, HSP has not confirmed yet: not a failure */
+.call-card.call-payment_unconfirmed,
+.call-card.call-approval_required {
+  border-left-color: var(--warning);
+}
+
+.call-name .call-tier {
+  flex-shrink: 0;
+}
+
+/* pre-signature checks · spend policy, one line under the stepper */
+.call-checks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.call-credit-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+
+/* the review Delego (or the person) wrote for this purchase */
+.call-review {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.call-review-held {
+  border-color: #f3d9a4;
+  background: #fffaf0;
+}
+
+.call-review-rejected {
+  border-color: #f4bcc2;
+  background: #fff6f7;
+}
+
+.call-review-empty {
+  padding: 0;
+  background: none;
+  border: 0;
+  font-size: 12.5px;
+}
+
+.call-review-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.call-review-title {
+  font-size: 12px;
+  font-weight: 750;
+  color: var(--text-2);
+}
+
+.call-review-reason {
+  font-size: 13px;
+  color: var(--text);
+  white-space: pre-wrap;
+}
+
 .call-card.call-running {
   border-left-color: var(--accent);
   box-shadow: 0 1px 2px rgba(18, 21, 40, 0.04), 0 8px 26px rgba(91, 76, 240, 0.12);
@@ -1361,6 +1443,17 @@ a.proto-badge:hover {
 .insp-tag.tag-mcp {
   background: var(--info-soft);
   color: var(--info-ink);
+}
+
+.insp-tag.tag-review {
+  background: var(--success-soft);
+  color: var(--success-ink);
+}
+
+/* calls of HSP's Agentic Payment MCP server (order, pre-signature reads, submit) */
+.insp-tag.tag-hsp {
+  background: #e7f0ff;
+  color: #1d4ed8;
 }
 
 .insp-tag.tag-llm {

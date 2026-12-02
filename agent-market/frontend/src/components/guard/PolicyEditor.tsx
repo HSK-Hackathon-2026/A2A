@@ -1,27 +1,40 @@
-// Spend policy editor (human-only): diff-based PUT /api/v1/me/policy, chips for merchants/tokens,
-// optional monthly limit and approval threshold, and a reset to the demo default policy.
+// Spend policy editor (human-only): diff-based PUT /api/v1/me/policy, chips for merchants/tokens, the seller rules
+// (tier, rating, new-seller limit, on-chain reviews), optional monthly limit and approval threshold, and a reset to the
+// demo default policy.
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, errorMessage } from "../../api";
 import { formatDuration, formatUsd } from "../../lib/format";
 import { useToast } from "../../lib/toast";
-import type { GuardMerchant, PolicyUpdate, SpendPolicy, Wallet } from "../../types";
+import type { GuardMerchant, PolicyUpdate, SellerTier, SpendPolicy, Wallet } from "../../types";
 import { Alert, Button, Modal, Toggle, cx } from "../ui";
 import { ChipInput } from "./ChipInput";
 import { policyValue } from "./decision";
 import { AgentReadOnlyNote } from "./GuardParts";
-import { KNOWN_TOKENS } from "./labels";
+import { KNOWN_TOKENS, SELLER_TIERS, SELLER_TIER_LABEL } from "./labels";
 
-type MoneyKey = "max_per_tx_usd" | "daily_limit_usd" | "monthly_limit_usd" | "require_approval_over_usd";
-type IntKey = "max_cart_ttl_sec" | "min_remaining_sec" | "velocity_max_tx" | "velocity_window_sec";
+type MoneyKey = "max_per_tx_usd" | "daily_limit_usd" | "monthly_limit_usd" | "require_approval_over_usd" | "new_seller_max_usd";
+type IntKey = "max_cart_ttl_sec" | "min_remaining_sec" | "velocity_max_tx" | "velocity_window_sec" | "min_seller_reviews" | "min_onchain_reviews";
 type ListKey = "allowed_merchants" | "allowed_tokens";
 type BoolKey = "enabled" | "block_duplicate_cart" | "require_merchant_signature";
-type Draft = Record<MoneyKey | IntKey, string> & Record<ListKey, string[]> & Record<BoolKey, boolean>;
+/** seller rules kept as text: "" = not set (null on the server) */
+type TextKey = "min_seller_tier" | "min_seller_score";
+type Draft = Record<MoneyKey | IntKey | TextKey, string> & Record<ListKey, string[]> & Record<BoolKey, boolean>;
 type DraftKey = keyof Draft;
 
-const MONEY_KEYS: MoneyKey[] = ["max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd", "require_approval_over_usd"];
-const NULLABLE_MONEY = new Set<MoneyKey>(["monthly_limit_usd", "require_approval_over_usd"]);
-const INT_KEYS: IntKey[] = ["max_cart_ttl_sec", "min_remaining_sec", "velocity_max_tx", "velocity_window_sec"];
-const INT_MIN: Record<IntKey, number> = { max_cart_ttl_sec: 1, min_remaining_sec: 0, velocity_max_tx: 1, velocity_window_sec: 1 };
+const MONEY_KEYS: MoneyKey[] = ["max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd", "require_approval_over_usd", "new_seller_max_usd"];
+const NULLABLE_MONEY = new Set<MoneyKey>(["monthly_limit_usd", "require_approval_over_usd", "new_seller_max_usd"]);
+const INT_KEYS: IntKey[] = ["max_cart_ttl_sec", "min_remaining_sec", "velocity_max_tx", "velocity_window_sec", "min_seller_reviews", "min_onchain_reviews"];
+const INT_MIN: Record<IntKey, number> = {
+  max_cart_ttl_sec: 1,
+  min_remaining_sec: 0,
+  velocity_max_tx: 1,
+  velocity_window_sec: 1,
+  min_seller_reviews: 0,
+  min_onchain_reviews: 0,
+};
+/** server defaults of the seller fields (an older policy may not carry them) */
+const INT_DEFAULT: Partial<Record<IntKey, number>> = { min_seller_reviews: 3, min_onchain_reviews: 0 };
+const SCORE_RE = /^\d(\.\d{1,2})?$/;
 const LIST_KEYS: ListKey[] = ["allowed_merchants", "allowed_tokens"];
 const BOOL_KEYS: BoolKey[] = ["enabled", "block_duplicate_cart", "require_merchant_signature"];
 const MONEY_RE = /^\d+(\.\d{1,6})?$/;
@@ -43,6 +56,11 @@ function toDraft(p: SpendPolicy): Draft {
     min_remaining_sec: intText(p.min_remaining_sec),
     velocity_max_tx: intText(p.velocity_max_tx),
     velocity_window_sec: intText(p.velocity_window_sec),
+    new_seller_max_usd: p.new_seller_max_usd ?? "",
+    min_seller_reviews: intText(p.min_seller_reviews ?? INT_DEFAULT.min_seller_reviews),
+    min_onchain_reviews: intText(p.min_onchain_reviews ?? INT_DEFAULT.min_onchain_reviews),
+    min_seller_tier: p.min_seller_tier ?? "",
+    min_seller_score: p.min_seller_score ?? "",
     allowed_merchants: [...(p.allowed_merchants ?? [])],
     allowed_tokens: [...(p.allowed_tokens ?? [])],
   };
@@ -96,9 +114,23 @@ function diffPolicy(base: SpendPolicy, d: Draft): Diff {
       errors[k] = `Enter a whole number of ${INT_MIN[k]} or more`;
       continue;
     }
-    if (Number(v) !== raw[k]) {
+    if (Number(v) !== (raw[k] ?? INT_DEFAULT[k])) {
       patch[k] = Number(v);
       changed.add(k);
+    }
+  }
+  {
+    const tier = d.min_seller_tier;
+    if (tier !== ((raw.min_seller_tier as string | null | undefined) ?? "")) {
+      patch.min_seller_tier = tier || null;
+      changed.add("min_seller_tier");
+    }
+    const score = d.min_seller_score.trim();
+    const cur = (raw.min_seller_score as string | null | undefined) ?? "";
+    if (score && (!SCORE_RE.test(score) || !(Number(score) > 0 && Number(score) <= 5))) errors.min_seller_score = "Enter a score above 0 and at most 5";
+    else if (score ? !cur || Number(score) !== Number(cur) : cur !== "") {
+      patch.min_seller_score = score || null;
+      changed.add("min_seller_score");
     }
   }
   for (const k of LIST_KEYS) {
@@ -408,17 +440,74 @@ export function PolicyEditor({
       </fieldset>
 
       <fieldset className="g-fieldset">
-        <legend>Cart Mandate expiry & merchant signature</legend>
+        <legend>Sellers</legend>
         <div className="g-fields">
-          {intField("max_cart_ttl_sec", "Maximum cart validity", "CART_TTL_TOO_LONG", "sec", "Blocks carts valid for longer than this from issue to expiry")}
-          {intField("min_remaining_sec", "Minimum remaining validity", "CART_EXPIRING", "sec", "Blocks carts with less time than this left before expiry")}
+          <PField
+            id={fid("min_seller_tier")}
+            label="Minimum seller tier"
+            code="SELLER_TIER"
+            hint="Pays only sellers at or above this credit tier (a restricted seller never) · sellers run by the market pass"
+            changed={changed.has("min_seller_tier")}
+          >
+            <select
+              id={fid("min_seller_tier")}
+              value={draft.min_seller_tier}
+              aria-describedby={`${fid("min_seller_tier")}-msg`}
+              onChange={(e) => set("min_seller_tier", e.target.value as SellerTier | "")}
+            >
+              <option value="">Any tier</option>
+              {SELLER_TIERS.filter((t) => t !== "RESTRICTED").map((t) => (
+                <option key={t} value={t}>
+                  {SELLER_TIER_LABEL[t]} or better
+                </option>
+              ))}
+            </select>
+          </PField>
+          <PField
+            id={fid("min_seller_score")}
+            label="Minimum seller rating"
+            code="SELLER_SCORE"
+            hint="Average score out of 5, once the seller has the number of reviews below · leave empty to turn off"
+            error={errors.min_seller_score}
+            changed={changed.has("min_seller_score")}
+          >
+            <div className="input-affix">
+              <span aria-hidden="true">★</span>
+              <input
+                id={fid("min_seller_score")}
+                inputMode="decimal"
+                value={draft.min_seller_score}
+                placeholder="Leave empty to turn off"
+                aria-describedby={`${fid("min_seller_score")}-msg`}
+                aria-invalid={errors.min_seller_score ? true : undefined}
+                onChange={(e) => set("min_seller_score", e.target.value)}
+              />
+            </div>
+          </PField>
+          {intField("min_seller_reviews", "Reviews before the rating counts", "SELLER_SCORE", "reviews", "Sellers with fewer reviews are judged by tier only")}
+          {moneyField("new_seller_max_usd", "New-seller limit", "SELLER_NEW_CAP", "Largest purchase from a seller nobody has reviewed yet · leave empty to turn off")}
+          {intField(
+            "min_onchain_reviews",
+            "Minimum on-chain reviews",
+            "SELLER_ONCHAIN",
+            "reviews",
+            "Above 0, the guard also reads the seller's review record on chain; sellers with fewer count as new",
+          )}
+        </div>
+      </fieldset>
+
+      <fieldset className="g-fieldset">
+        <legend>HSP order expiry & checks</legend>
+        <div className="g-fields">
+          {intField("max_cart_ttl_sec", "Maximum order validity", "CART_TTL_TOO_LONG", "sec", "Blocks HSP orders valid for longer than this from issue to expiry")}
+          {intField("min_remaining_sec", "Minimum remaining validity", "CART_EXPIRING", "sec", "Blocks orders with less time than this left before expiry")}
           {toggleField(
             "require_merchant_signature",
-            "Require merchant signature",
+            "Require a known merchant",
             "MERCHANT_SIGNATURE",
-            "ES256K JWT must verify",
-            "Allowed even if it can't be verified (logged as info)",
-            "Verifies the merchant signature on the Cart Mandate",
+            "The HSP order checks must pass and the merchant must be in the guard directory",
+            "Unknown merchants allowed (logged as info)",
+            "The guard reads each order at HSP and checks its merchant, recipient, amount and token",
           )}
         </div>
       </fieldset>
@@ -428,7 +517,7 @@ export function PolicyEditor({
         <div className="g-fields">
           {intField("velocity_max_tx", "Max payments per window", "VELOCITY", "tx", "Most payments allowed within the window below")}
           {intField("velocity_window_sec", "Rate window", "VELOCITY", "sec", "Counts the payments made in this recent period")}
-          {toggleField("block_duplicate_cart", "Block duplicate carts", "DUPLICATE_CART", "Blocked", "Allowed", "Stops a Cart Mandate that was already signed from being signed again")}
+          {toggleField("block_duplicate_cart", "Block duplicate orders", "DUPLICATE_CART", "Blocked", "Allowed", "Stops an HSP order that was already signed from being signed again")}
         </div>
       </fieldset>
 

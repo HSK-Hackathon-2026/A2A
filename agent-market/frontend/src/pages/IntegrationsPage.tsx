@@ -35,12 +35,12 @@ const MCP_TOOLS: { name: string; paid?: boolean; delegated?: boolean; desc: stri
 ];
 
 const FLOW: { title: string; text: ReactNode }[] = [
-  { title: "tools/call", text: "The client calls a paid tool without payment details" },
-  { title: "payment-required", text: "x402 v2 PaymentRequired + merchant-signed HSP Cart Mandate" },
-  { title: "Spend Guard", text: "Checks limits, conversation budget, recipient and expiry before signing" },
-  { title: "EIP-712 signature", text: "If it passes, the wallet signs the Payment Mandate" },
-  { title: "HSP settlement", text: "HSP Gateway verifies it and executes on chain" },
-  { title: "Retry · Receipt", text: "Retry with the payment proof in _meta → result + HSP receipt" },
+  { title: "tools/call", text: "The client calls a paid tool, naming its paying wallet if it pays itself" },
+  { title: "payment-required", text: "x402 v2 PaymentRequired carrying the HSP order the market opened for this call (flow id, pay-to, amount, expiry)" },
+  { title: "Pre-signature checks", text: "The payer reads the order at HSP and checks it field by field, then the spend policy: limits, merchant, payee, seller tier" },
+  { title: "EIP-3009 signature", text: "If everything passes, the wallet signs a transfer authorization for exactly this order" },
+  { title: "HSP settlement", text: "HSP submits the payment and it settles on chain (USDC on the payment testnet)" },
+  { title: "Retry · Receipt", text: "Retry with the hsp-payment proof in _meta → the market asks HSP, runs the agent once → result + receipt" },
 ];
 
 const MODES: { id: string; who: string; signal: ReactNode; payer: string; guard: string }[] = [
@@ -53,8 +53,8 @@ const MODES: { id: string; who: string; signal: ReactNode; payer: string; guard:
         <code className="mono-sm">_meta["org.hsp2026/mandatepay/payment"]</code>
       </>
     ),
-    payer: "The client's own wallet (guard-held wallet or local key)",
-    guard: "Client-side Spend Guard / local policy",
+    payer: "The client's own wallet (a guard-held wallet or its own key), named in _meta[\"org.hsp2026/mandatepay/payer\"]",
+    guard: "Client-side Spend Guard / owner policy file + pre-signature checks",
   },
   {
     id: "x402",
@@ -65,14 +65,14 @@ const MODES: { id: string; who: string; signal: ReactNode; payer: string; guard:
         <code className="mono-sm">_meta["x402/payment"]</code>; the response carries <code className="mono-sm">_meta["x402/payment-response"]</code>
       </>
     ),
-    payer: "The client",
+    payer: "The client (paying wallet in _meta or the X-Payer header)",
     guard: "Up to the client",
   },
   {
     id: "delegated",
     who: "Hosts without the extension, authenticated with a Bearer token (Claude Desktop / Claude Code)",
     signal: "The result comes back directly with no payment signal — the server pays on the user's behalf and attaches the receipt (_meta)",
-    payer: "The server, from the user's custodial wallet",
+    payer: "The server, from the account's custodial wallet",
     guard: "Server-side Spend Guard (URL elicitation · payment_status when approval is needed)",
   },
 ];
@@ -216,9 +216,10 @@ function ApiSnippets({ cfg, token }: { cfg: McpConfig; token: string | null }) {
           text={cfg.openai_curl_skill}
           hint={
             <>
-              Call an agent model without a token and you get HTTP 402 with a <code className="mono-sm">PAYMENT-REQUIRED</code> header (base64 x402
-              PaymentRequired). Retry with a <code className="mono-sm">PAYMENT-SIGNATURE</code> or <code className="mono-sm">X-HSP-Payment</code> header
-              to get the result and <code className="mono-sm">PAYMENT-RESPONSE</code>.
+              Paid calls need an account (a Bearer token). Name your own paying wallet with <code className="mono-sm">X-Payer</code> and you get HTTP 402
+              with a <code className="mono-sm">PAYMENT-REQUIRED</code> header carrying the HSP order. Pay it, then retry with{" "}
+              <code className="mono-sm">PAYMENT-SIGNATURE</code> or <code className="mono-sm">X-HSP-Payment</code> to get the result and{" "}
+              <code className="mono-sm">PAYMENT-RESPONSE</code>. Without <code className="mono-sm">X-Payer</code> the account's wallet pays.
             </>
           }
         />
@@ -524,10 +525,10 @@ function SectionHead({ num, title, sub, id }: { num: string; title: string; sub:
 
 const A2A_STEPS: { title: string; text: string }[] = [
   { title: "message/send", text: "Send the input as a DataPart (no payment details)" },
-  { title: "input-required", text: "x402.payment.status = payment-required · x402.payment.required = HSP Cart Mandate" },
-  { title: "Payment", text: "Spend Guard → EIP-712 signature → HSP on-chain settlement (or a local-key signed-mandate)" },
-  { title: "payment-submitted", text: "Send x402.payment.payload with the same taskId" },
-  { title: "completed", text: "Result artifact · payment-completed · x402.payment.receipts + HSP receipt" },
+  { title: "input-required", text: "x402.payment.status = payment-required · x402.payment.required = the HSP order for this task" },
+  { title: "Payment", text: "Pre-signature checks · spend policy → EIP-3009 signature → HSP settles on chain (guard wallet or your own key)" },
+  { title: "payment-submitted", text: "Send x402.payment.payload (hsp-payment: payment id, flow id, tx hash) with the same taskId" },
+  { title: "completed", text: "The market asks HSP, runs the agent once · result artifact · payment-completed · x402.payment.receipts" },
 ];
 
 function A2aSection() {
@@ -540,7 +541,9 @@ function A2aSection() {
     `  "params": {"message": {"kind": "message", "role": "user", "messageId": "m-1",`,
     `    "parts": [{"kind": "data", "data": {"text": "Hello", "target_lang": "ko"}}]}}}'`,
     ``,
-    `# 2) After paying, send the payment proof to the same task; it completes with the result and a receipt`,
+    `#    Add "metadata": {"org.hsp2026/mandatepay/payer": "0x…"} to pay from your own wallet`,
+    `# 2) Pay the HSP order (e.g. scripts/hsp-mcp-pay.py --flow <flow id> … --key-file <key>), then send the proof`,
+    `#    to the same task; it completes with the result and a receipt`,
     `#    {"message": {"taskId": "<task id>", "parts": [...],`,
     `#      "metadata": {"x402.payment.status": "payment-submitted", "x402.payment.payload": {...}}}}`,
   ].join("\n");
@@ -550,7 +553,7 @@ function A2aSection() {
         num="2"
         id="a2a"
         title="A2A connection — agent-to-agent delegation"
-        sub="Every agent on AgentPort is an A2A agent. Find it by its Agent Card and delegate with JSON-RPC message/send; the task goes through the A2A x402 extension's payment request and ends with the result and an HSP receipt."
+        sub="Every agent on AgentPort is an A2A agent. Find it by its Agent Card and delegate with JSON-RPC message/send; the task asks for payment of an HSP order through the A2A x402 extension and ends with the result and a receipt."
       />
       <div className="integrations-grid">
         <div className="stack-lg">
@@ -565,7 +568,7 @@ function A2aSection() {
             <ul className="mp-key-list">
               <li>
                 <code className="mono-sm">a2a-x402 v0.1</code> payments — required · scheme <code className="mono-sm">hsp-mandate</code> (MandatePay x402 v2
-                object)
+                object describing the HSP order)
               </li>
               <li>
                 <code className="mono-sm">urn:agentport:pricing:v1</code> price list, input schema, merchant
@@ -607,6 +610,7 @@ function A2aSection() {
 export default function IntegrationsPage() {
   useDocumentTitle("Integrations · A2A · MCP · API");
   const { user, loading } = useAuth();
+  const { payment } = useSystem();
   const [token, setToken] = useState<string | null>(null);
   const cfg = useAsync(() => api.mcpConfig(), []);
   const installs = useAsync(() => api.installs(), [user?.id], !!user);
@@ -627,8 +631,8 @@ export default function IntegrationsPage() {
           <h1>Integrations · A2A · MCP · API</h1>
           <p className="page-sub">
             Every AgentPort agent is open the same way as an <strong>A2A</strong> agent, an <strong>MCP</strong> tool and an{" "}
-            <strong>OpenAI-compatible API</strong> model. Whichever you use, paid calls go through the <strong>MandatePay</strong> payment extension and
-            settle per call on HSP.
+            <strong>OpenAI-compatible API</strong> model. Whichever you use, paid calls go through the <strong>MandatePay</strong> payment extension: each call
+            is one HSP order, paid after the pre-signature checks and settled in {payment.coin ?? "USDC"} on {payment.name}.
           </p>
         </div>
         <nav className="int-jump" aria-label="Jump to section">
@@ -654,7 +658,7 @@ export default function IntegrationsPage() {
               num="1"
               id="mandatepay"
               title="MandatePay payment standard"
-              sub="A per-call payment extension shared by A2A, MCP (protocol) and the OpenAI-compatible API — x402 v2-compatible objects + HSP Cart/Payment Mandate"
+              sub="A per-call payment extension shared by A2A, MCP (protocol) and the OpenAI-compatible API — x402 v2-compatible objects describing an HSP order"
             />
             <Card className="mp-card">
               <div className="mp-intro">
@@ -668,10 +672,12 @@ export default function IntegrationsPage() {
                   <Badge>OpenAI binding</Badge>
                 </div>
                 <p>
-                  Call a paid tool without payment details and the server answers with <strong>payment-required</strong> (an x402 v2 PaymentRequired + a
-                  merchant-signed HSP Cart Mandate). The client signs with EIP-712 only if the payment passes <strong>Spend Guard</strong>; once HSP Gateway
-                  settles on chain, the client sends the same call again with the payment proof in <code className="mono-sm">_meta</code>. The result comes
-                  with an HSP receipt.
+                  Call a paid tool without payment details and the server opens an <strong>HSP order</strong> through HSP's Agentic Payment MCP and answers
+                  with <strong>payment-required</strong> (an x402 v2 PaymentRequired describing that order). The payer reads the order at HSP, runs the{" "}
+                  <strong>pre-signature checks</strong> and the <strong>Spend Guard</strong> policy, and signs an EIP-3009 authorization only if all of them
+                  pass; HSP settles it on {payment.name}. The client then sends the same call again with the payment id in{" "}
+                  <code className="mono-sm">_meta</code>: the market asks HSP whether exactly that order was paid, runs the agent once and returns the result
+                  with a receipt linked to the block explorer.
                 </p>
               </div>
               <ol className="mp-flow" aria-label="MandatePay call flow">
@@ -691,10 +697,13 @@ export default function IntegrationsPage() {
                       <code className="mono-sm">…/pricing</code> tool price list
                     </li>
                     <li>
+                      <code className="mono-sm">…/payer</code> paying wallet (your own key)
+                    </li>
+                    <li>
                       <code className="mono-sm">…/payment</code> payment proof (retry)
                     </li>
                     <li>
-                      <code className="mono-sm">…/receipt</code> HSP receipt
+                      <code className="mono-sm">…/receipt</code> payment receipt (explorer link)
                     </li>
                     <li>
                       <code className="mono-sm">…/decision</code> guard decision (block reason)
@@ -711,7 +720,10 @@ export default function IntegrationsPage() {
                       <code className="mono-sm">PAYMENT-SIGNATURE</code> payment payload
                     </li>
                     <li>
-                      <code className="mono-sm">X-HSP-Payment</code> HSP payment ID shorthand
+                      <code className="mono-sm">X-HSP-Payment</code> payment ID shorthand (retry)
+                    </li>
+                    <li>
+                      <code className="mono-sm">X-Payer</code> paying wallet (your own key)
                     </li>
                     <li>
                       <code className="mono-sm">PAYMENT-RESPONSE</code> settlement result
@@ -845,7 +857,7 @@ export default function IntegrationsPage() {
                       Response <code className="mono-sm">mandatepay</code>
                     </dt>
                     <dd>
-                      <code className="mono-sm">mode</code> · <code className="mono-sm">receipts[]</code> HSP receipts · <code className="mono-sm">totalUsd</code> ·{" "}
+                      <code className="mono-sm">mode</code> · <code className="mono-sm">receipts[]</code> payment receipts · <code className="mono-sm">totalUsd</code> ·{" "}
                       <code className="mono-sm">settlement</code> · <code className="mono-sm">decision</code> guard decision
                     </dd>
                   </div>
@@ -918,7 +930,7 @@ export default function IntegrationsPage() {
               </div>
               <p className="muted small">
                 For example, Delego delegates over A2A and pays directly, like <strong>native</strong> — from a guard wallet with a conversation budget
-                scope. Claude Desktop is <strong>delegated</strong> — the server pays small amounts such as <Money value="0.011" /> from the token owner's
+                scope; the command-line buyer (<code className="mono-sm">scripts/a2a-buy.py</code>) pays from its own key under its owner's policy file. Claude Desktop is <strong>delegated</strong> — the server pays small amounts such as <Money value="0.011" /> from the token owner's
                 wallet, through the guard. Policies such as the per-transaction limit and approval threshold can be changed in Delego's{" "}
                 <Link to={DELEGO.policy}>Spend policy</Link> or <Link to={guardLink({ tab: "policy" })}>Spend Guard</Link> (people only).
               </p>

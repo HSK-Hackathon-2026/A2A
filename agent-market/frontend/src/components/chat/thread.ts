@@ -3,7 +3,10 @@
 // One reducer consumes the same event objects from three sources:
 //   * the OpenAI-compatible SSE stream (`chunk.mandatepay.event`, content deltas, final summary),
 //   * the polling endpoint used to re-attach to a running run (`GET /api/v1/chat/runs/{id}`),
-//   * persisted history rows (`assistant`, `tool_result`, `spend`, `error`; legacy `call`).
+//   * persisted history rows (`assistant`, `tool_result`, `review`, `spend`, `error`; legacy `call`).
+//
+// A paid delegation becomes one SkillItem (its payment steps, result and the review Delego wrote). Free tools
+// (`seller_info`, `review`, `spend_guard_status`) never get a delegation card: they show as notes and log entries.
 import { fromMicro, toMicro } from "../../lib/pricing";
 import type {
   ApprovalRequiredEvent,
@@ -11,9 +14,12 @@ import type {
   ChatCompletionRequest,
   ChatEvent,
   ChatSessionDetail,
+  CreditBrief,
   LegacyCallEvent,
   MpRunSummary,
   PaymentEvent,
+  ReviewBrief,
+  ReviewChatEvent,
   SpendItem,
   TokenUsage,
   ToolCallEvent,
@@ -57,8 +63,15 @@ export interface SkillItem {
   approval: (ApprovalRequiredEvent & { receivedAt: number }) | null;
   result: ToolResultEvent | null;
   legacy: LegacyCallEvent | null;
+  /** the seller's credit when the purchase was chosen (tier, reviews, price ceiling) */
+  credit: CreditBrief | null;
+  /** the review Delego wrote for this purchase (from a `review` event or the call record) */
+  review: ReviewBrief | ReviewChatEvent | null;
   at: string | null;
 }
+
+/** Tools that never pay: no delegation card, only a note and an inspector entry. */
+const FREE_TOOLS = new Set(["seller_info", "review", "spend_guard_status"]);
 
 export interface AssistantItem {
   kind: "assistant";
@@ -87,9 +100,11 @@ export type EntryKind =
   | "mcp"
   | "llm"
   | "skill"
+  | "tool"
   | "payment"
   | "approval"
   | "result"
+  | "review"
   | "spend"
   | "summary"
   | "error";
@@ -120,6 +135,8 @@ export interface ChatState {
   status: string | null;
   budget: Budget | null;
   counter: number;
+  /** call ids of free tool calls (`run:call` → tool), so their results do not open a delegation card */
+  freeCalls: Record<string, string>;
 }
 
 export const EMPTY_STATE: ChatState = {
@@ -130,6 +147,7 @@ export const EMPTY_STATE: ChatState = {
   status: null,
   budget: null,
   counter: 0,
+  freeCalls: {},
 };
 
 // ------------------------------------------------------------------ labels
@@ -140,39 +158,92 @@ const MP_STATUS: Record<string, { label: string; tone: Tone }> = {
   approval_required: { label: "Awaiting approval", tone: "warning" },
   approval_timeout: { label: "Approval timed out", tone: "danger" },
   approval_rejected: { label: "Approval rejected", tone: "danger" },
-  price_exceeded: { label: "Price cap exceeded", tone: "danger" },
-  execution_failed: { label: "Failed · refunded", tone: "danger" },
+  price_exceeded: { label: "Over max price", tone: "danger" },
+  over_credit_cap: { label: "Over the seller's price ceiling", tone: "danger" },
+  execution_failed: { label: "Agent failed · refund", tone: "danger" },
   payment_invalid: { label: "Payment verification failed", tone: "danger" },
-  payment_pending: { label: "Payment pending", tone: "warning" },
+  payment_pending: { label: "Waiting for HSP", tone: "warning" },
+  /** HSP has not confirmed yet: the money may have moved; never bought again */
+  payment_unconfirmed: { label: "Waiting for HSP", tone: "warning" },
   payment_expired: { label: "Payment expired", tone: "danger" },
   settlement_failed: { label: "Settlement failed", tone: "danger" },
   input_mismatch: { label: "Input mismatch", tone: "danger" },
   failed: { label: "Payment failed", tone: "danger" },
+  invalid_input: { label: "Input refused", tone: "danger" },
+  refused: { label: "Not delegated", tone: "neutral" },
   error: { label: "Error", tone: "danger" },
   interrupted: { label: "Interrupted", tone: "neutral" },
   // legacy (HTTP x402 era)
   blocked: { label: "Blocked by guard", tone: "danger" },
   approval_pending: { label: "Awaiting approval", tone: "warning" },
-  agent_failed: { label: "Failed · refunded", tone: "danger" },
+  agent_failed: { label: "Agent failed · refund", tone: "danger" },
   payment_failed: { label: "Payment failed", tone: "danger" },
   free: { label: "Free", tone: "neutral" },
 };
+
+/** Review outcome (`review` event / call record status). */
+export const REVIEW_STATUS: Record<string, { label: string; tone: Tone }> = {
+  recorded: { label: "Review recorded", tone: "success" },
+  held: { label: "Review held for the operator", tone: "warning" },
+  rejected: { label: "Review rejected", tone: "danger" },
+  dropped: { label: "Review dropped", tone: "neutral" },
+};
+
+/** A seller's credit as the UI shows it. Chat events carry the market's `CreditBrief` (snake_case); A2A registry
+ *  entries carry the credit card extension's params (camelCase: `reviews`, `priceCeilingUsd`). Both are read. */
+export interface CreditView {
+  tier: string | null;
+  exempt: boolean;
+  seeded: boolean;
+  reviews: number | null;
+  average: string | null;
+  /** highest seller price per call (fee excluded); null for sellers run by the market */
+  ceiling: string | null;
+}
+
+export function creditView(c: unknown): CreditView | null {
+  if (!c || typeof c !== "object") return null;
+  const o = c as Record<string, unknown>;
+  const tier = typeof o.tier === "string" && o.tier ? o.tier : null;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  const text = (v: unknown) => (typeof v === "string" && v ? v : typeof v === "number" ? String(v) : null);
+  if (!tier && o.exempt == null) return null;
+  return {
+    tier,
+    exempt: o.exempt === true,
+    seeded: o.seeded === true,
+    reviews: num(o.counted) ?? num(o.reviews),
+    average: text(o.average),
+    ceiling: text(o.max_price_usd) ?? text(o.priceCeilingUsd),
+  };
+}
+
+/** "Bronze · 4 reviews · avg 4.5" style summary (without the tier, which the badge shows). */
+export function creditFacts(c: CreditView | null): string {
+  if (!c) return "";
+  if (c.exempt) return "run by the market";
+  const parts: string[] = [];
+  if (c.reviews !== null) parts.push(`${c.reviews} ${c.reviews === 1 ? "review" : "reviews"}`);
+  if (c.average) parts.push(`avg ${c.average}`);
+  return parts.join(" · ");
+}
 
 export function mpStatusInfo(status: string | null | undefined): { label: string; tone: Tone } {
   return MP_STATUS[status ?? ""] ?? { label: status || "—", tone: "neutral" };
 }
 
+/** Payment step names (same labels as the stepper: STEP_LABELS in PaymentStepper). */
 export const STEP_NAMES: Record<string, string> = {
-  mandate: "payment-required",
-  guard: "Spend Guard",
+  mandate: "HSP order",
+  guard: "Pre-signature checks · spend policy",
   sign: "Wallet signature",
-  hsp: "HSP settlement",
-  result: "payment-submitted · result",
+  hsp: "HSP submit · on-chain",
+  result: "Redeem · result",
 };
 
 function toneOfPayment(status: string): EntryTone {
   if (status === "done") return "ok";
-  if (status === "approval") return "warn";
+  if (status === "approval" || status === "unconfirmed") return "warn";
   if (status === "blocked" || status === "failed") return "danger";
   return "info";
 }
@@ -209,6 +280,7 @@ function draftOf(s: ChatState): Draft {
     entries: s.entries.slice(),
     runs: s.runs.slice(),
     lastSeq: { ...s.lastSeq },
+    freeCalls: { ...(s.freeCalls ?? {}) },
     now: Date.now(),
   };
 }
@@ -278,6 +350,8 @@ function upsertSkill(d: Draft, runKey: string, callId: string, init: Partial<Ski
     approval: null,
     result: null,
     legacy: null,
+    credit: null,
+    review: null,
     at: null,
     ...init,
   };
@@ -403,6 +477,28 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
         break;
       }
       const callId = ev.call_id;
+      if (ev.paid === false || FREE_TOOLS.has(ev.tool)) {
+        d.freeCalls[`${runKey}:${callId}`] = ev.tool;
+        const who = ev.agent_id ?? (typeof ev.arguments?.agent_id === "string" ? ev.arguments.agent_id : null);
+        const text =
+          ev.tool === "seller_info"
+            ? `🔎 Checked the seller${who ? ` of ${who}` : ""}${ev.credit?.tier ? ` · tier ${ev.credit.tier}` : ""}`
+            : ev.tool === "spend_guard_status"
+              ? "🛡 Checked the Spend Guard status"
+              : ev.tool === "review"
+                ? `⭐ Reviewing a purchase ${argsPreview(ev.arguments, 40)}`
+                : `🔧 ${ev.tool} ${argsPreview(ev.arguments, 40)}`;
+        d.items.push({ kind: "note", key: `${runKey}:n:${callId}`, runKey, text });
+        addEntry(d, runKey, {
+          kind: "tool",
+          callId,
+          title: `Free tool · ${ev.title ?? ev.tool}`,
+          detail: `${ev.tool}(${argsPreview(ev.arguments, 40)})`,
+          payload: ev,
+          at,
+        });
+        break;
+      }
       upsertSkill(d, runKey, callId, { at }, (s) => ({
         ...s,
         tool: ev.tool || s.tool,
@@ -412,6 +508,7 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
         price: ev.price ?? s.price,
         protocol: ev.protocol ?? s.protocol,
         agentUrl: ev.agent_url ?? s.agentUrl,
+        credit: ev.credit ?? s.credit,
         at: s.at ?? at,
       }));
       d.status = ev.protocol === "a2a" ? "Delegating over A2A…" : "Calling a paid agent…";
@@ -468,9 +565,33 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
         break;
       }
       const callId = ev.call_id;
+      if (d.freeCalls[`${runKey}:${callId}`] || FREE_TOOLS.has(ev.tool)) {
+        // seller_info answers with the seller's credit: complete the note written at tool_call time
+        const cv = creditView(ev.credit);
+        if (cv?.tier && (ev.tool === "seller_info" || d.freeCalls[`${runKey}:${callId}`] === "seller_info")) {
+          const ni = d.items.findIndex((it) => it.key === `${runKey}:n:${callId}`);
+          const who = ev.title ?? ev.agent_id ?? null;
+          const facts = creditFacts(cv);
+          const text = `🔎 Checked the seller${who ? ` of ${who}` : ""} · tier ${cv.tier}${facts ? ` · ${facts}` : ""}`;
+          if (ni >= 0) d.items[ni] = { kind: "note", key: `${runKey}:n:${callId}`, runKey, text };
+        }
+        addEntry(d, runKey, {
+          kind: "tool",
+          callId,
+          direction: "in",
+          title: `${ev.title ?? ev.tool} · ${ev.status ? mpStatusInfo(ev.status).label : "done"}`,
+          detail: ev.error ?? null,
+          tone: ev.error ? "danger" : "ok",
+          payload: ev,
+          at,
+        });
+        break;
+      }
       upsertSkill(d, runKey, callId, { tool: ev.tool, at }, (s) => ({
         ...s,
         result: ev,
+        review: ev.review ?? s.review,
+        credit: ev.credit ?? s.credit,
         tool: s.tool || ev.tool,
         agentId: s.agentId ?? ev.agent_id ?? null,
         title: s.title ?? ev.title ?? null,
@@ -509,6 +630,31 @@ function applyEvent(d: Draft, runKey: string, ev: ChatEvent, fallbackId: string)
         at,
       });
       if (d.status === "Calling a paid agent…" || d.status === "Delegating over A2A…") d.status = "Reviewing the results…";
+      break;
+    }
+    case "review": {
+      // the purchase it belongs to: by call id, else by invocation id (a review may name either)
+      let i = ev.call_id ? findSkill(d, runKey, ev.call_id) : -1;
+      if (i < 0 && ev.invocation_id) {
+        for (let j = d.items.length - 1; j >= 0; j--) {
+          const it = d.items[j];
+          if (it.kind === "skill" && (it.result?.invocation_id === ev.invocation_id || it.legacy?.invocation_id === ev.invocation_id)) {
+            i = j;
+            break;
+          }
+        }
+      }
+      if (i >= 0) d.items[i] = { ...(d.items[i] as SkillItem), review: ev };
+      const info = REVIEW_STATUS[ev.status] ?? { label: `Review ${ev.status}`, tone: "neutral" as Tone };
+      addEntry(d, runKey, {
+        kind: "review",
+        callId: ev.call_id ?? null,
+        title: `${info.label}${typeof ev.score === "number" ? ` · ${ev.score}/5` : ""}${ev.agent_id ? ` · ${ev.agent_id}` : ""}`,
+        detail: ev.reason ?? ev.error ?? null,
+        tone: ev.status === "recorded" ? "ok" : ev.status === "held" ? "warn" : ev.status === "rejected" ? "danger" : "info",
+        payload: ev,
+        at,
+      });
       break;
     }
     case "call": {

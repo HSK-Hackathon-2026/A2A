@@ -13,7 +13,7 @@ class PaymentRequiredResult(mt.Result):
 
     Only sent to clients that advertised the MandatePay extension at initialize. ``call`` echoes the
     tool name and arguments so the client can retry the identical call with a payment credential
-    (the Cart Mandate is bound to the hash of these arguments).
+    (the HSP order is bound to the hash of these arguments).
     """
 
     result_type: Literal["org.hsp2026/mandatepay/payment-required"] = RESULT_PAYMENT_REQUIRED

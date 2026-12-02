@@ -4,10 +4,17 @@
     POST /v1/chat/completions          OpenAI Chat Completions (stream / non-stream)
 
 Models
-  ``skill/<agent_id>``   one paid skill call.
-                         * no credentials           → HTTP 402 + ``PAYMENT-REQUIRED`` (x402 v2 PaymentRequired);
-                           retry with ``PAYMENT-SIGNATURE`` (base64 PaymentPayload) or ``X-HSP-Payment``
-                         * ``Authorization: Bearer`` → delegated: paid from the caller's guard wallet
+  ``skill/<agent_id>``   one paid skill call. Every paid call needs ``Authorization: Bearer <API token, pay scope>``.
+                         * Bearer only               → delegated: paid from the account's custodial wallet through
+                           its Spend Guard
+                         * Bearer + ``X-Payer: 0x…`` → HTTP 402 + ``PAYMENT-REQUIRED`` (x402 v2 PaymentRequired: the
+                           HSP order, bound to that wallet); pay it through HSP, then retry with ``PAYMENT-SIGNATURE``
+                           (base64 PaymentPayload) or ``X-HSP-Payment: <payment id>``
+                         * no credentials            → 401 ``unauthorized``
+                         * Bearer + ``X-HSP-Payment-Rejected: <payment id>`` → the payer will not pay that order:
+                           it is closed (409 ``payment_rejected``) and stops counting against the open orders
+                         Only ``payment_required`` is a challenge (402 + ``PAYMENT-REQUIRED``); ``price_exceeded``
+                         (``mandatepay.max_price_usd`` below the price) closes the order and carries no challenge.
   ``delego/auto``       Delego, the user's AI agent (requires Bearer; ``agent-market/auto`` is an alias). It delegates
                          to AgentPort agents over A2A and pays each task (x402 / MandatePay) within
                          ``mandatepay.budget_usd`` (or the Delego conversation budget), streaming its events.
@@ -89,8 +96,8 @@ def build_router(*, market: Market, backend: MarketBackend, chat: ChatService, a
         return {"id": AGENT_MODEL, "object": "model", "created": created, "owned_by": "delego",
                 mp.OPENAI_FIELD: {"kind": "agent", "llm": llm.model, "llmApi": llm.info().get("api"),
                                   "aliases": sorted(AGENT_ALIASES - {AGENT_MODEL}),
-                                  "payment": "delegated (Bearer) — delegates to AgentPort agents over A2A, pays each task "
-                                             "(x402 / MandatePay) within a budget",
+                                  "payment": "delegated (Bearer): delegates to AgentPort agents over A2A, pays each task "
+                                             "(x402 / MandatePay on HSP) from the account's wallet within a budget",
                                   "options": ["budget_usd", "session_id", "max_price_usd", "approval_wait_sec"]}}
 
     @r.get("/v1/models")
@@ -118,7 +125,7 @@ def build_router(*, market: Market, backend: MarketBackend, chat: ChatService, a
         ctx = auth.context(request)  # expired / revoked tokens resolve to nobody
         if ctx and not ctx.can("pay"):
             return _err("insufficient_scope", "This API token does not have payment (pay) permission. Use a token with "
-                        "payment permission, or pay with x402 (PAYMENT-SIGNATURE) without a token.", status=403)
+                        "payment permission.", status=403)
         user = await ensure_wallet(ctx.user) if ctx else None
         if model_id in AGENT_ALIASES:
             return await agent_completion(request, body, messages, opts, user)
@@ -135,14 +142,20 @@ def build_router(*, market: Market, backend: MarketBackend, chat: ChatService, a
             return _err("model_not_found", f"Agent '{agent_id}' not found", status=404)
         view = market.view(a, detail=True)
         input_ = opts.get("input") if isinstance(opts.get("input"), dict) else input_from_messages(view, messages)
+        rejected = request.headers.get(mp.HEADER_REJECTED)
+        if rejected:      # the client's payer refused this order: close it, nothing runs
+            return render_skill(await backend.reject(user, rejected), model_id, view, mp.MODE_X402, False)
         payment = ob.read_payment_header(request.headers)
         if payment and payment.get("_invalid"):
             return _err(mp.Codes.PAYMENT_INVALID, f"Could not parse the {mp.HEADER_SIGNATURE} header (base64 JSON PaymentPayload)")
         if not payment and request.headers.get(mp.HEADER_HSP_PAYMENT):
             payment = {"x402Version": mp.X402_VERSION, "payload": {"type": mp.PAYLOAD_HSP_PAYMENT,
                                                                    "paymentId": request.headers[mp.HEADER_HSP_PAYMENT]}}
-        mode = mp.MODE_X402 if payment or not user else mp.MODE_DELEGATED
-        c = PaidCall(tool=tool_name(agent_id), arguments=input_, mode=mode, payment=payment, principal=user,
+        payer = request.headers.get(mp.HEADER_PAYER) or None
+        # a client that names its own paying wallet (or brings a payment) pays itself; otherwise the account's
+        # custodial wallet pays through the Spend Guard
+        mode = mp.MODE_X402 if payment or payer or not user else mp.MODE_DELEGATED
+        c = PaidCall(tool=tool_name(agent_id), arguments=input_, mode=mode, payment=payment, principal=user, payer=payer,
                      max_price_usd=str(opts["max_price_usd"]) if opts.get("max_price_usd") else None)
         if mode == mp.MODE_DELEGATED:
             o = await backend.delegated(c, a, input_, approval_hold_sec=float(opts.get("approval_wait_sec") or 0),
@@ -156,9 +169,12 @@ def build_router(*, market: Market, backend: MarketBackend, chat: ChatService, a
     def render_skill(o: PaidOutcome, model_id: str, view: dict[str, Any], mode: str, stream: bool) -> Any:
         if o.kind == "payment_required":
             amount = mp.requirement_amount_usd(o.payment_required or {})
+            ref = mp.hsp_ref(o.payment_required or {})
             return _err(mp.Codes.PAYMENT_REQUIRED, f"One call to {view['name']} requires a payment of ${amount} "
-                        f"(retry with the {mp.HEADER_SIGNATURE} or {mp.HEADER_HSP_PAYMENT} header)",
-                        ext={"paymentRequired": o.payment_required, "quote": o.quote, "mode": mode})
+                        f"(HSP order {ref.get('flowId')}): pay it through HSP, then retry with the {mp.HEADER_SIGNATURE} "
+                        f"or {mp.HEADER_HSP_PAYMENT} header",
+                        ext={"paymentRequired": o.payment_required, "quote": o.quote, "mode": mode,
+                             "status": o.status})
         ext = {"mode": mode, "decision": o.decision, "refund": o.refund, "status": o.status}
         if o.kind == "error":
             if o.payment_required:

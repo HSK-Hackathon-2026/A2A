@@ -2021,3 +2021,103 @@ a.onchain-link:hover {
     animation: none;
   }
 }
+
+/* ---------------------------------------------------------------- on-chain review record (self-custody payers) */
+.onchain-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.onchain-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 6px 10px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+}
+
+.record-stages {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.record-stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.record-stage-dot {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 10.5px;
+  font-weight: 800;
+}
+
+.record-stage.is-done {
+  color: var(--success-ink);
+}
+
+.record-stage.is-done .record-stage-dot {
+  background: var(--success-soft);
+  border-color: var(--success);
+}
+
+.record-stage.is-next {
+  color: var(--text);
+  font-weight: 650;
+}
+
+.record-stage.is-next .record-stage-dot {
+  border-color: var(--accent);
+  color: var(--accent-700);
+}
+
+.onchain-sign {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.onchain-sign input {
+  width: 100%;
+}
+
+.onchain-ticket {
+  max-height: 220px;
+  overflow: auto;
+}
+
+.onchain-cli summary {
+  cursor: pointer;
+  color: var(--text-2);
+}
+
+.onchain-cli .snippet {
+  margin-top: 6px;
+}
+
+/* refund that is out but not finished, or left to the operator */
+.refund-pending {
+  background: var(--info-soft);
+  border-color: var(--border);
+  color: var(--info-ink);
+}

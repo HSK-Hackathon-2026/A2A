@@ -1,6 +1,8 @@
 // Small status badges for the spend guard (every state carries a text label, never color alone).
+import { networkName } from "../../lib/chain";
+import { useSystem } from "../../lib/system";
 import { Badge, cx } from "../ui";
-import { APPROVAL_STATUS, CHANNEL_ICON, CHANNEL_LABEL, EXEC_STATUS, SEVERITY_LABEL, TX_STATUS, infoOf, labelOf } from "./labels";
+import { APPROVAL_STATUS, CHANNEL_ICON, CHANNEL_LABEL, EXEC_STATUS, PAY_OUTCOME, SEVERITY_LABEL, TX_STATUS, infoOf, labelOf } from "./labels";
 
 export function ExecBadge({ status }: { status: string | null | undefined }) {
   if (!status) return <span className="muted">—</span>;
@@ -52,13 +54,34 @@ export function ChannelBadge({ channel, label, className }: { channel: string | 
   );
 }
 
-export function GuardModeBadge({ mode, embedded }: { mode: string | null | undefined; embedded?: boolean }) {
-  const live = !!mode && mode !== "sandbox";
+export function PayOutcomeBadge({ outcome }: { outcome: string | null | undefined }) {
+  if (!outcome) return <span className="muted">—</span>;
+  const s = infoOf(PAY_OUTCOME, outcome);
+  return (
+    <Badge tone={s.tone} dot title={`pay_order: ${outcome}`}>
+      {s.label}
+    </Badge>
+  );
+}
+
+/** Network chip from the system payload: "TESTNET · Sepolia" for the payment chain (default), or another network
+ *  by name (e.g. a wallet's `network.name`). Never "live": these are public testnets. */
+export function NetworkBadge({ network, className }: { network?: string | null; className?: string }) {
+  const { payment, envLabel, envTitle } = useSystem();
+  const name = network ? networkName(network) : payment.name;
+  const label = network && network !== payment.network ? `TESTNET · ${name}` : envLabel;
+  return (
+    <Badge tone="info" className={className} title={network && network !== payment.network ? `Network: ${name}` : envTitle}>
+      {label}
+    </Badge>
+  );
+}
+
+/** Network chip + "Built-in guard" (the guard runs inside the market backend). */
+export function GuardModeBadge({ embedded, network }: { embedded?: boolean; network?: string | null }) {
   return (
     <span className="g-mode-badges">
-      <Badge tone={live ? "success" : "info"} title={`HSP settlement mode: ${mode ?? "sandbox"}`}>
-        {live ? "LIVE" : "SANDBOX"}
-      </Badge>
+      <NetworkBadge network={network} />
       {embedded !== false && (
         <Badge tone="accent" title="The guard runs inside Delego (no separate service)">
           Built-in guard

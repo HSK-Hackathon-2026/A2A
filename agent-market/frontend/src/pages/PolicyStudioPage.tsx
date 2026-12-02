@@ -1,15 +1,22 @@
-// Delego spend policy — the user decides the scope (what, how much) and the method (which channel, when) of the
-// spending Delego (and every other channel of the account wallet) may do. Natural language → validated draft (gemma4 or the rule parser), direct parameter controls, a live
+// Delego spend policy — the user decides the scope (what, how much), the sellers (whom: credit tier, rating, on-chain
+// review record, merchants) and the method (which channel, when) of the spending Delego (and every other channel of
+// the account wallet) may do. Natural language → validated draft (gemma4 or the rule parser), direct parameter controls, a live
 // preview from the guard's own policy engine, then a human applies it (PUT /api/v1/me/policy, CSRF on cookies).
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { api, errorMessage } from "../api";
+import { ChipInput } from "../components/guard/ChipInput";
+import { SELLER_TIERS, SELLER_TIER_LABEL } from "../components/guard/labels";
+import { TierBadge } from "../components/TierBadge";
 import { Alert, Badge, Button, Card, Field, LinkButton, PageLoader, Segmented, Toggle, cx, type Tone } from "../components/ui";
 import { formatUsd } from "../lib/format";
-import { useDocumentTitle } from "../lib/hooks";
+import { useAsync, useDocumentTitle } from "../lib/hooks";
 import { DELEGO } from "../lib/service";
+import { useSystem } from "../lib/system";
 import { useToast } from "../lib/toast";
 import type {
+  AgentSummary,
+  SellerTier,
   PolicyAction,
   PolicyChannel,
   PolicyDraft,
@@ -41,6 +48,7 @@ const RESULT: Record<SimResult, { label: string; glyph: string; cls: string }> =
   approval_required: { label: "Needs approval", glyph: "!", cls: "sim-approval" },
   deny: { label: "Blocked", glyph: "✕", cls: "sim-deny" },
 };
+const SCORE_RE = /^\d(\.\d{1,2})?$/;
 const DEFAULT_WINDOW: TimeWindow = { start_hour: 9, end_hour: 18, weekdays: [0, 1, 2, 3, 4], outside: "block", tz_offset_hours: 9 };
 
 type Approval = "none" | "threshold" | "all";
@@ -53,6 +61,12 @@ function normalize(p: SpendPolicy): SpendPolicy {
     default_skill_action: p.default_skill_action ?? "allow",
     channel_rules: { ...(p.channel_rules ?? {}) },
     time_window: p.time_window ?? null,
+    allowed_merchants: [...(p.allowed_merchants ?? [])],
+    min_seller_tier: p.min_seller_tier ?? null,
+    min_seller_score: p.min_seller_score ?? null,
+    min_seller_reviews: p.min_seller_reviews ?? 3,
+    new_seller_max_usd: p.new_seller_max_usd ?? null,
+    min_onchain_reviews: p.min_onchain_reviews ?? 0,
   };
 }
 
@@ -100,6 +114,13 @@ function validate(p: SpendPolicy): Record<string, string> {
     if (!w.weekdays.length) e.time_window = "Choose at least one day";
   }
   if (!(p.velocity_max_tx >= 1) || !(p.velocity_window_sec >= 1)) e.velocity = "Must be 1 or more";
+  const score = p.min_seller_score;
+  if (score !== null && score !== undefined && score !== "" && (!SCORE_RE.test(score) || !(Number(score) > 0 && Number(score) <= 5)))
+    e.min_seller_score = "Enter a score above 0 and at most 5";
+  if (!Number.isInteger(p.min_seller_reviews ?? 3) || (p.min_seller_reviews ?? 3) < 0) e.min_seller_reviews = "Enter a whole number of 0 or more";
+  const cap = p.new_seller_max_usd;
+  if (cap !== null && cap !== undefined && cap !== "" && !MONEY_RE.test(cap)) e.new_seller_max_usd = "Enter an amount or turn the limit off";
+  if (!Number.isInteger(p.min_onchain_reviews ?? 0) || (p.min_onchain_reviews ?? 0) < 0) e.min_onchain_reviews = "Enter a whole number of 0 or more";
   return e;
 }
 
@@ -118,6 +139,12 @@ function toUpdate(p: SpendPolicy): PolicyUpdate {
     time_window: p.time_window ?? null,
     velocity_max_tx: p.velocity_max_tx,
     velocity_window_sec: p.velocity_window_sec,
+    allowed_merchants: p.allowed_merchants ?? [],
+    min_seller_tier: p.min_seller_tier ?? null,
+    min_seller_score: p.min_seller_score || null,
+    min_seller_reviews: p.min_seller_reviews ?? 3,
+    new_seller_max_usd: p.new_seller_max_usd || null,
+    min_onchain_reviews: p.min_onchain_reviews ?? 0,
   };
 }
 
@@ -133,6 +160,18 @@ const SECTIONS: { key: string; label: string; pick: (p: SpendPolicy) => unknown 
       [...(p.skill_rules ?? [])]
         .map((r) => `${r.match}:${r.value}:${r.action}:${r.max_per_tx_usd || ""}`)
         .sort(),
+    ],
+  },
+  {
+    key: "sellers",
+    label: "Sellers",
+    pick: (p) => [
+      p.min_seller_tier ?? null,
+      p.min_seller_score || null,
+      p.min_seller_reviews ?? 3,
+      p.new_seller_max_usd || null,
+      p.min_onchain_reviews ?? 0,
+      [...(p.allowed_merchants ?? [])].sort(),
     ],
   },
   { key: "channels", label: "Payment channels", pick: (p) => Object.entries(p.channel_rules ?? {}).filter(([, v]) => v !== "allow").sort() },
@@ -251,10 +290,11 @@ export default function PolicyStudioPage() {
           <NaturalLanguage studio={studio} draft={draft} onDraft={(p) => setDraft(normalize(p))} />
           <LimitsCard draft={draft} set={set} errors={errors} />
           <ScopeCard studio={studio} draft={draft} setDraft={setDraft} errors={errors} />
+          <SellersCard draft={draft} set={set} errors={errors} />
           <MethodCard studio={studio} draft={draft} set={set} errors={errors} />
         </div>
         <aside className="policy-aside">
-          <PreviewCard sim={sim} studio={studio} />
+          <PreviewCard sim={sim} studio={studio} sellerRules={hasSellerRules(draft)} />
         </aside>
       </div>
 
@@ -699,6 +739,215 @@ function CapInput({
   );
 }
 
+// ---------------------------------------------------------------------------------------------- sellers
+/** Any seller rule is set (each runs only when set). */
+function hasSellerRules(p: SpendPolicy): boolean {
+  return !!p.min_seller_tier || !!p.min_seller_score || !!p.new_seller_max_usd || (p.min_onchain_reviews ?? 0) > 0;
+}
+
+const TIER_OPTIONS: { id: SellerTier | "any"; label: string }[] = [
+  { id: "any", label: "Any" },
+  ...SELLER_TIERS.filter((t) => t !== "RESTRICTED").map((t) => ({ id: t, label: SELLER_TIER_LABEL[t] })),
+];
+
+/** Rough reading of today's listing under the draft (tier and rating only; the guard decides with live credit). */
+function sellerVerdict(p: SpendPolicy, a: AgentSummary): { ok: boolean; why: string } {
+  const c = a.credit;
+  if (!c) return { ok: true, why: "No credit reported" };
+  if (c.exempt || c.tier === "PLATFORM") return { ok: true, why: "Run by the market — seller rules do not apply" };
+  const tier = (c.tier ?? "").toUpperCase() as SellerTier;
+  if (tier === "RESTRICTED" && p.min_seller_tier) return { ok: false, why: "Restricted sellers are never paid" };
+  if (p.min_seller_tier) {
+    const have = SELLER_TIERS.indexOf(tier);
+    if (have < SELLER_TIERS.indexOf(p.min_seller_tier)) return { ok: false, why: `Below ${SELLER_TIER_LABEL[p.min_seller_tier]}` };
+  }
+  const reviews = c.counted ?? 0;
+  if (p.min_seller_score && reviews >= (p.min_seller_reviews ?? 3) && c.average && Number(c.average) < Number(p.min_seller_score))
+    return { ok: false, why: `Average ${c.average} is under ${p.min_seller_score}` };
+  if (p.new_seller_max_usd && reviews === 0) return { ok: true, why: `New seller — at most ${formatUsd(p.new_seller_max_usd)} per purchase` };
+  return { ok: true, why: "Passes the tier and rating rules" };
+}
+
+function SellersCard({ draft, set, errors }: { draft: SpendPolicy; set: (p: Partial<SpendPolicy>) => void; errors: Record<string, string> }) {
+  const { system, payment, review } = useSystem();
+  const agents = useAsync(() => api.agents(), []);
+  const merchant = system?.hsp.merchant ?? null;
+  const merchants = draft.allowed_merchants ?? [];
+  const payees = draft.allowed_recipients ?? [];
+  const scoreOn = draft.min_seller_score !== null && draft.min_seller_score !== undefined;
+  const capOn = draft.new_seller_max_usd !== null && draft.new_seller_max_usd !== undefined;
+  const onchainOn = (draft.min_onchain_reviews ?? 0) > 0;
+  const sellers = useMemo(() => {
+    const seen = new Map<string, AgentSummary>();
+    for (const a of agents.data ?? []) {
+      const key = a.provider?.id ?? a.id;
+      if (!seen.has(key)) seen.set(key, a);
+    }
+    return [...seen.values()];
+  }, [agents.data]);
+
+  return (
+    <Card
+      title="Sellers — who Delego may pay"
+      subtitle="Rules about the seller behind each agent: its credit tier and review score on AgentPort, its review record on chain, and which HSP merchants and receiving addresses a payment may go to. Each rule runs only when it is set; sellers run by the market itself always pass."
+      className="policy-card sellers-card"
+    >
+      <div className="seller-row">
+        <div className="seller-row-label">
+          <strong>Minimum seller tier</strong>
+          <span className="small muted">Tiers come from reviews of paid calls. A restricted seller is never paid once this is set.</span>
+        </div>
+        <Segmented<SellerTier | "any">
+          label="Minimum seller tier"
+          value={draft.min_seller_tier ?? "any"}
+          onChange={(v) => set({ min_seller_tier: v === "any" ? null : v })}
+          options={TIER_OPTIONS}
+        />
+      </div>
+
+      <div className="limits-grid seller-grid">
+        <Field
+          label={
+            <span className="field-with-toggle">
+              Minimum rating <Toggle checked={scoreOn} label="Use a minimum rating" onChange={(on) => set({ min_seller_score: on ? "3.5" : null })} />
+            </span>
+          }
+          htmlFor="pol-score"
+          error={errors.min_seller_score}
+          hint="Average review score out of 5"
+        >
+          <div className={cx("money-input", errors.min_seller_score && "is-invalid", !scoreOn && "is-disabled")}>
+            <span aria-hidden="true">★</span>
+            <input
+              id="pol-score"
+              inputMode="decimal"
+              value={draft.min_seller_score ?? ""}
+              disabled={!scoreOn}
+              aria-invalid={!!errors.min_seller_score || undefined}
+              onChange={(e) => set({ min_seller_score: e.target.value.trim() })}
+            />
+          </div>
+        </Field>
+        <Field label="Reviews before the rating counts" htmlFor="pol-reviews" error={errors.min_seller_reviews} hint="Sellers with fewer reviews are judged by tier only">
+          <input
+            id="pol-reviews"
+            type="number"
+            min={0}
+            value={draft.min_seller_reviews ?? 3}
+            disabled={!scoreOn}
+            onChange={(e) => set({ min_seller_reviews: Number(e.target.value) })}
+          />
+        </Field>
+        <Field
+          label={
+            <span className="field-with-toggle">
+              New-seller limit <Toggle checked={capOn} label="Use a new-seller limit" onChange={(on) => set({ new_seller_max_usd: on ? "0.05" : null })} />
+            </span>
+          }
+          htmlFor="pol-newcap"
+          error={errors.new_seller_max_usd}
+          hint="Largest purchase from a seller nobody has reviewed yet"
+        >
+          <div className={cx("money-input", errors.new_seller_max_usd && "is-invalid", !capOn && "is-disabled")}>
+            <span aria-hidden="true">$</span>
+            <input
+              id="pol-newcap"
+              inputMode="decimal"
+              value={draft.new_seller_max_usd ?? ""}
+              disabled={!capOn}
+              aria-invalid={!!errors.new_seller_max_usd || undefined}
+              onChange={(e) => set({ new_seller_max_usd: e.target.value.trim() })}
+            />
+          </div>
+        </Field>
+      </div>
+
+      <div className="seller-row">
+        <div className="seller-row-label">
+          <strong>
+            Reviews on {review.name} <Toggle checked={onchainOn} label="Check the on-chain review record" onChange={(on) => set({ min_onchain_reviews: on ? 1 : 0 })} />
+          </strong>
+          <span className="small muted">
+            The guard reads the seller's reviews from the review contract itself: the market may not claim more than the chain holds, and
+            sellers with fewer on-chain reviews than this count as new (the new-seller limit applies).
+            {!review.onchain && " On-chain review records are off on this server, so this rule would refuse every seller that is not run by the market."}
+          </span>
+        </div>
+        <div className="seller-count">
+          <input
+            id="pol-onchain"
+            type="number"
+            min={0}
+            value={draft.min_onchain_reviews ?? 0}
+            disabled={!onchainOn}
+            aria-label="Minimum reviews on chain"
+            aria-invalid={!!errors.min_onchain_reviews || undefined}
+            onChange={(e) => set({ min_onchain_reviews: Number(e.target.value) })}
+          />
+          <span className="small muted">reviews</span>
+        </div>
+        {errors.min_onchain_reviews && <p className="field-error">{errors.min_onchain_reviews}</p>}
+      </div>
+
+      <h3 className="policy-subhead">Merchants and receiving addresses</h3>
+      <div className="method-grid seller-merchants">
+        <Field
+          label="Allowed merchants"
+          htmlFor="pol-merchants"
+          hint={`The team name HSP attributes the order to${merchant ? ` (AgentPort: ${merchant})` : ""}. Empty = any merchant.`}
+        >
+          <ChipInput
+            id="pol-merchants"
+            label="Allowed merchants"
+            values={merchants}
+            onChange={(next) => set({ allowed_merchants: next })}
+            suggestions={merchant ? [merchant] : []}
+            placeholder="Merchant name, Enter to add"
+          />
+        </Field>
+        <Field label="Allowed receiving addresses" hint={`Where the ${payment.coin ?? "USDC"} may go on ${payment.name}. Set by the operator; read-only here.`}>
+          {payees.length ? (
+            <ul className="chips seller-payees">
+              {payees.map((a) => (
+                <li key={a} className="chip chip-sm mono-sm" title={a}>
+                  {a.length > 14 ? `${a.slice(0, 8)}…${a.slice(-4)}` : a}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="small muted">Any address the HSP order names, as long as the merchant is allowed.</p>
+          )}
+        </Field>
+      </div>
+
+      {sellers.length > 0 && (
+        <details className="seller-preview">
+          <summary>
+            Sellers on AgentPort today · {sellers.filter((a) => sellerVerdict(draft, a).ok).length} of {sellers.length} pass the tier and rating rules
+          </summary>
+          <ul className="seller-list">
+            {sellers.map((a) => {
+              const v = sellerVerdict(draft, a);
+              return (
+                <li key={a.id} className={cx("seller-item", !v.ok && "is-out")}>
+                  <span className="seller-name">{a.provider?.name ?? a.name}</span>
+                  <TierBadge tier={a.credit?.tier} seeded={a.credit?.seeded} />
+                  <span className="small muted">
+                    {a.credit?.counted != null ? `${a.credit.counted} ${a.credit.counted === 1 ? "review" : "reviews"}` : ""}
+                    {a.credit?.average ? ` · avg ${a.credit.average}` : ""}
+                  </span>
+                  <span className={cx("small", v.ok ? "success-text" : "danger-text")}>{v.why}</span>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="small muted">An estimate from the listing. At payment time the guard checks the seller's live credit and on-chain record.</p>
+        </details>
+      )}
+    </Card>
+  );
+}
+
 // ---------------------------------------------------------------------------------------------- method
 function MethodCard({
   studio,
@@ -711,6 +960,7 @@ function MethodCard({
   set: (p: Partial<SpendPolicy>) => void;
   errors: Record<string, string>;
 }) {
+  const { payment } = useSystem();
   const w = draft.time_window;
   const setW = (patch: Partial<TimeWindow>) => set({ time_window: { ...(w ?? DEFAULT_WINDOW), ...patch } });
   const tokens = draft.allowed_tokens ?? [];
@@ -807,7 +1057,7 @@ function MethodCard({
 
       <h3 className="policy-subhead">Payment tokens and frequency</h3>
       <div className="method-grid">
-        <Field label="Payment tokens" error={errors.allowed_tokens} hint="HashKey Chain testnet (hashkey-testnet)">
+        <Field label="Payment tokens" error={errors.allowed_tokens} hint={`HSP settles ${payment.coin ?? "USDC"} on ${payment.name} (${payment.network})`}>
           <div className="token-checks">
             {["USDC", "USDT"].map((t) => (
               <label key={t} className="checkbox">
@@ -853,9 +1103,11 @@ function MethodCard({
 function PreviewCard({
   sim,
   studio,
+  sellerRules,
 }: {
   sim: { data: PolicySimulation | null; loading: boolean; error: string | null; stale: boolean };
   studio: PolicyStudio;
+  sellerRules: boolean;
 }) {
   const [picked, setPicked] = useState<{ row: string; ch: string } | null>(null);
   const data = sim.data;
@@ -962,6 +1214,12 @@ function PreviewCard({
         ) : (
           <p className="small muted">Click a cell to see the reasons behind the result.</p>
         )}
+        {sellerRules && data.rows.some((r) => Object.values(r.cells).some((c) => c.codes.some((x) => x.startsWith("SELLER_")))) && (
+          <Alert tone="info">
+            Seller rules are marked as failing here because the preview has no seller credit to check. At payment time the guard checks each
+            seller's live tier, reviews and on-chain record.
+          </Alert>
+        )}
         <ul className="sim-describe">
           {data.describe.map((x) => (
             <li key={x}>{x}</li>
@@ -969,7 +1227,7 @@ function PreviewCard({
         </ul>
         <p className="small muted">
           Calculated with {formatUsd(data.context.spent_24h_usd)} already spent in the last 24 hours (daily limit). Real payments are also checked
-          against the conversation budget, cart expiry and merchant signature.
+          against the conversation budget, the seller rules, the HSP order and the pre-signature checks.
         </p>
       </>
     );

@@ -75,12 +75,6 @@ class HspRuntime:
         """Refunds and payouts go out by themselves: the key is held and a node of the payment chain is configured."""
         return self.custodial and bool(self.rail.rpc_url)
 
-    @property
-    def gateway_url(self) -> str | None:
-        """Where a receipt can be checked: the payment chain's explorer. Kept for the MandatePay bindings, which
-        still read this name (being renamed); there is no gateway any more."""
-        return self.rail.explorer
-
     async def stop(self) -> None:
         return None
 

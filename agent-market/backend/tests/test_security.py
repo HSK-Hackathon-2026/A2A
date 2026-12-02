@@ -99,9 +99,8 @@ def test_read_only_token_reads_but_never_pays(stack):
     orders = len(stack["hsp"].orders)
     names, ws, paid, inst = asyncio.run(mcp())
     assert "wallet_status" in names and json.loads(ws.content[0].text)["policy"]["max_per_tx_usd"] == "1.00"
-    # no delegated payment without the pay scope: the call is refused and nothing is paid (the x402 view of an
-    # anonymous MCP client's order is the MandatePay binding's, layer C3)
-    assert paid.is_error
+    # no payment without the pay scope: the call is refused as unauthorized before any order, and nothing is paid
+    assert paid.is_error and paid.structured_content["error"] == "unauthorized"
     assert guard_db.scalar("SELECT COUNT(*) FROM decisions WHERE wallet_id = ?", (wallet_id,)) == decisions
     assert len(stack["hsp"].orders) == orders  # no HSP order was opened, the guard was never asked
     assert "payment (pay)" in inst.content[0].text

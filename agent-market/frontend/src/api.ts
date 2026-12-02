@@ -28,15 +28,16 @@ import type {
   Dispute,
   DisputeAction,
   DisputeActionResult,
-  FaucetResult,
   GuardDecision,
   GuardOverview,
+  HspOrder,
   InstalledAgent,
   Invocation,
   Ledger,
   MandatePaySpec,
   McpConfig,
   MeResponse,
+  MyReview,
   OpenAIModelList,
   PolicyDraft,
   PolicySimulation,
@@ -45,9 +46,14 @@ import type {
   ProviderDashboard,
   ProviderPayout,
   Quote,
+  RailAttention,
+  RailFundedResult,
+  RedeemResult,
   RegisterResult,
   Review,
+  ReviewOnchainResult,
   ReviewSubmitted,
+  ReviewTicket,
   Settlement,
   SpendPolicy,
   SystemInfo,
@@ -239,14 +245,37 @@ export const api = {
   quote: (id: string, input: Record<string, unknown>, signal?: AbortSignal) =>
     post<Quote>(`/api/v1/agents/${enc(id)}/quote`, { input }, { signal }),
 
-  // paid calls
+  // paid calls (the account's custodial wallet pays through the Spend Guard)
   startCall: (body: CallRequest) => post<CallJob>("/api/v1/me/calls", { client: "web", ...body }),
   getCall: (id: string) => get<CallJob>(`/api/v1/me/calls/${enc(id)}`),
+  /** A call that ended `payment_unconfirmed`: ask for its result again. Never pays twice; returns the updated job. */
+  collectCall: (id: string) => post<CallJob>(`/api/v1/me/calls/${enc(id)}/collect`),
   invocations: () => get<Invocation[]>("/api/v1/me/invocations"),
+  /** One call record (its buyer or the operator only; 404 to anyone else). */
+  invocation: (id: string) => get<Invocation>(`/api/v1/invocations/${enc(id)}`),
+
+  // HSP order paid from the buyer's own wallet (self-custody): order → pay with the key → redeem
+  /** Opens the HSP order for one call. The backend answers 402 with the order: this resolves with it. Any other
+   *  answer rejects with ApiError whose `detail` is a `RailError` (payer_required, payer_mismatch, own_agent,
+   *  over_credit_cap, too_many_open_orders, hsp_unreachable, …). */
+  hspOrder: async (agentId: string, input: Record<string, unknown>, payer?: string | null): Promise<HspOrder> => {
+    try {
+      return await post<HspOrder>(`/api/v1/agents/${enc(agentId)}/hsp-order`, { input, payer: payer || null });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 402 && isRecord(e.detail) && e.detail.error === "payment_required") {
+        return e.detail as unknown as HspOrder;
+      }
+      throw e;
+    }
+  },
+  /** The result once HSP reports the payment. 402 `payment_not_confirmed` (not yet; ask again), 404
+   *  `unknown_order`, 409 `not_collected` (refunded by the sweep), 502 `agent_failed` / `hsp_unreachable` reject
+   *  with ApiError (`detail` = RailError). Never pays. */
+  redeem: (invocationId: string) => post<RedeemResult>(`/api/v1/invocations/${enc(invocationId)}/redeem`),
 
   // wallet & embedded spend guard (only the signed-in user's wallet; policy changes and approvals are human-only)
+  /** The account wallet with its balance read from the payment chain, network, faucet link and paying wallet. */
   wallet: () => get<WalletResponse>("/api/v1/me/wallet"),
-  faucet: () => post<FaucetResult>("/api/v1/me/faucet"),
   guard: (signal?: AbortSignal) => get<GuardOverview>("/api/v1/me/guard", { signal }),
   decisions: (query: DecisionQuery = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
@@ -312,15 +341,35 @@ export const api = {
   /** Only the payer of a succeeded paid call, once. 403/422 carry `{ error, violations }`. */
   submitReview: (invocation_id: string, score: number, reason: string) =>
     post<ReviewSubmitted>("/api/v1/me/reviews", { invocation_id, score, reason }),
+  /** The account's own reviews, newest first (with the agent's name). */
+  myReviews: () => get<MyReview[]>("/api/v1/me/reviews"),
+  /** What the paying wallet signs to put this review on-chain (EAS typed data). 409 `custody_wallet` = the market
+   *  holds that wallet's key: market record only. Other 409s: onchain_off, already_out, wallet_busy, … */
+  reviewTicket: (reviewId: string) => post<ReviewTicket>(`/api/v1/me/reviews/${enc(reviewId)}/ticket`),
+  /** The paying wallet's signature over the ticket (0x + 130 hex). The market then carries the review on-chain. */
+  reviewSignature: (reviewId: string, signature: string) =>
+    post<ReviewOnchainResult>(`/api/v1/me/reviews/${enc(reviewId)}/signature`, { signature }),
   // operator (admin) only
   heldReviews: () => get<Review[]>("/api/v1/admin/reviews/held"),
   acceptReview: (id: string) => post<Review>(`/api/v1/admin/reviews/${enc(id)}/accept`),
   dropReview: (id: string) => post<Review>(`/api/v1/admin/reviews/${enc(id)}/drop`),
+  /** Where a review's on-chain record stands (with the error); `retry` starts a failed / skipped / stuck one over
+   *  (a stuck one may still land: retrying can send a second transaction). 409 when on-chain records are off. */
+  attestReview: (id: string, retry = false) =>
+    post<ReviewOnchainResult>(`/api/v1/admin/reviews/${enc(id)}/attest${retry ? "?retry=true" : ""}`),
   /** Payments a bad review keeps back from the seller. */
   disputes: () => get<Dispute[]>("/api/v1/admin/disputes"),
   /** 4xx/5xx carry `{ error, message, dispute? }`; a refund that is out but not finished answers 202. */
   decideDispute: (invocationId: string, action: DisputeAction) =>
     post<DisputeActionResult>(`/api/v1/admin/disputes/${enc(invocationId)}/${action}`),
+  /** A settlement the market could not follow (approval / unknown / unconfirmed): the operator says how it ended.
+   *  409 `nothing_to_resolve`, `settlement_has_transaction`, `settlement_not_refused`. */
+  resolveSettlement: (settlementId: string, outcome: "sent" | "not-sent") =>
+    post<Settlement>(`/api/v1/admin/settlements/${enc(settlementId)}/${outcome}`),
+  /** HSP rail: paid calls whose refund did not go out by itself, cut-off runs, mismatches, sales not yet funded. */
+  adminRail: () => get<RailAttention[]>("/api/v1/admin/rail"),
+  /** The operator moved a rail sale's money into the treasury: the seller's entry joins normal settlement. */
+  markRailFunded: (invocationId: string) => post<RailFundedResult>(`/api/v1/admin/rail/${enc(invocationId)}/funded`),
 
   // chat
   chatSessions: () => get<ChatSession[]>("/api/v1/chat/sessions"),

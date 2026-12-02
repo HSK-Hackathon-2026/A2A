@@ -11,7 +11,7 @@ import { mpStatusInfo } from "./thread";
 
 /** Header badges: which LLM API, payment protocol and settlement rail this chat uses. */
 export function ProtocolBadges({ llmModel }: { llmModel: string | null }) {
-  const { system, gatewayUrl } = useSystem();
+  const { system, payment, envTitle } = useSystem();
   const available = system ? system.llm.available && !system.llm.disabled : true;
   const model = llmModel ?? system?.llm.model ?? "gemma4";
   const short = model === "rule-based-fallback" ? "Rule-based fallback" : model.split(":")[0];
@@ -27,13 +27,13 @@ export function ProtocolBadges({ llmModel }: { llmModel: string | null }) {
         <span className="proto-key">Protocol</span> A2A + x402
       </Link>
       <a
-        href={`${gatewayUrl}/`}
+        href={payment.explorer ?? undefined}
         target="_blank"
         rel="noopener noreferrer"
         className="proto-badge"
-        title={`Settlement: HSP Gateway (${system?.hsp.mode ?? "sandbox"}) — Cart Mandate → Payment Mandate → on chain`}
+        title={`Settlement: ${envTitle} — HSP order → pre-signature checks → EIP-3009 signature → on chain`}
       >
-        <span className="proto-key">Settlement</span> HSP
+        <span className="proto-key">Settlement</span> HSP · {payment.name}
       </a>
     </div>
   );
@@ -56,8 +56,13 @@ export function SpendCard({ items, total }: { items: SpendItem[]; total: string 
               <span className="spend-agent">{it.agent ?? it.agent_id}</span>
               <Badge tone={s.tone}>{s.label}</Badge>
               {it.refunded && <Badge tone="warning">Refunded</Badge>}
+              {it.status === "payment_unconfirmed" && (
+                <span className="muted small" title="The payment may have moved; Delego does not pay again">
+                  not confirmed by HSP yet
+                </span>
+              )}
               <Money value={it.amount} />
-              <TxHash hash={it.tx_hash} flowId={it.flow_id} />
+              <TxHash hash={it.tx_hash} />
             </li>
           );
         })}

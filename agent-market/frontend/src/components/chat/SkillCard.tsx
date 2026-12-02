@@ -1,25 +1,30 @@
 // "Delegation card": one task Delego delegated to an AgentPort agent over A2A (or a paid MCP tools/call in older
-// conversations) — x402 payment stepper, human approval, guard block reasons (with the full guard decision one
-// click away), result preview, the HSP receipt and the A2A task id.
+// conversations) — the seller's tier, the HSP MCP payment stepper (order → pre-signature checks · spend policy →
+// wallet signature → HSP submit → redeem), human approval, refusal reasons (with the full guard decision one click
+// away), the result, the HSP receipt with its explorer link, and the review Delego wrote for the purchase.
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { errorMessage } from "../../api";
+import { ApiError, api, errorMessage } from "../../api";
+import { networkName } from "../../lib/chain";
 import { formatDateTime, formatMs } from "../../lib/format";
 import { useNow } from "../../lib/hooks";
 import { toMicro } from "../../lib/pricing";
-import { useSystem } from "../../lib/system";
+import { useSystem, type ChainRef } from "../../lib/system";
 import { useToast } from "../../lib/toast";
-import type { MpDecision, MpReceipt, MpViolation, PaymentEvent, PolicyCheck, Receipt } from "../../types";
+import type { MpDecision, MpReceipt, MpViolation, PaymentEvent, PolicyCheck, Receipt, RedeemResult, ReviewOnchain } from "../../types";
 import { RefundView } from "../CallOutcome";
-import { Hash } from "../Hash";
+import { AddressHash, Hash, OrderId, TxHash } from "../Hash";
 import { Money } from "../Money";
 import { PaymentStepper } from "../PaymentStepper";
 import { ViolationList } from "../PolicyChecks";
 import { ResultView } from "../ResultView";
+import { OnchainState, ReviewForm, ReviewSourceBadge, Stars } from "../Reviews";
 import { HspStatusBadge } from "../StatusBadge";
+import { TierBadge } from "../TierBadge";
+import { BLOCK_KIND_TITLE, blockKindOf, splitChecks } from "../guard/decision";
 import { guardLink } from "../guard/links";
 import { Badge, Button, cx, KV } from "../ui";
-import { argsPreview, mpStatusInfo, skillStatus, type SkillItem } from "./thread";
+import { REVIEW_STATUS, argsPreview, creditFacts, creditView, mpStatusInfo, skillStatus, type CreditView, type SkillItem } from "./thread";
 
 export type DecideHandler = (approvalId: string, approve: boolean) => Promise<void>;
 export type ShowDecisionHandler = (decisionId: string) => void;
@@ -36,12 +41,16 @@ const ICONS: Record<string, string> = {
 };
 
 const BLOCK_TITLES: Record<string, string> = {
-  spend_policy_blocked: "Blocked at signing · not signed",
-  blocked: "Blocked at signing · not signed",
+  spend_policy_blocked: "Blocked before signing · not signed",
+  blocked: "Blocked before signing · not signed",
   approval_rejected: "Payment rejected by a person · not signed",
   approval_timeout: "Approval timed out · not signed",
-  price_exceeded: "Price cap exceeded · not paid",
+  price_exceeded: "Over the max price · not paid",
+  over_credit_cap: "Over the seller's price ceiling · no order opened",
 };
+
+/** Statuses whose block title depends on which checks failed (seller rules, pre-signature checks, policy, …). */
+const BY_CODES = new Set(["spend_policy_blocked", "blocked"]);
 
 const MODE_LABEL: Record<string, string> = {
   native: "MandatePay native",
@@ -90,6 +99,8 @@ function legacyReceipt(r: Receipt | null | undefined): MpReceipt | null {
     status: r.status ?? null,
     txHash: r.tx_hash ?? null,
     paidAt: r.paid_at ?? null,
+    chainId: r.chain_id ?? null,
+    explorerUrl: r.explorer_url ?? null,
   };
 }
 
@@ -182,6 +193,7 @@ function BlockedPanel({
   guard,
   error,
   decisionId,
+  credit,
   onShowDecision,
 }: {
   status: string;
@@ -189,9 +201,13 @@ function BlockedPanel({
   guard: PaymentEvent | undefined;
   error: string | null | undefined;
   decisionId: string | null;
+  credit: CreditView | null;
   onShowDecision?: ShowDecisionHandler;
 }) {
   const violations = toChecks(decision?.violations?.length ? decision.violations : guard?.violations);
+  const kind = BY_CODES.has(status) ? blockKindOf(violations) : null;
+  const title = kind ? BLOCK_KIND_TITLE[kind] : (BLOCK_TITLES[status] ?? "Not paid · not signed");
+  const sellerRefusal = kind === "seller" || status === "over_credit_cap";
   return (
     <div className="flow-box flow-box-blocked" role="alert">
       <div className="flow-box-head">
@@ -199,10 +215,27 @@ function BlockedPanel({
           🛡️
         </span>
         <div>
-          <p className="flow-box-title">{BLOCK_TITLES[status] ?? "Not paid · not signed"}</p>
+          <p className="flow-box-title">{title}</p>
           <p className="flow-box-text">{decision?.summary ?? guard?.detail ?? error ?? "The Spend Guard did not allow this payment."}</p>
         </div>
       </div>
+      {sellerRefusal && credit && (
+        <p className="call-credit-line">
+          <span className="muted">Seller</span> <TierBadge tier={credit.tier} seeded={credit.seeded} />
+          {creditFacts(credit) && <span className="muted small">{creditFacts(credit)}</span>}
+          {credit.ceiling && (
+            <span className="muted small">
+              · price ceiling <Money value={credit.ceiling} /> per call
+            </span>
+          )}
+        </p>
+      )}
+      {kind === "signature" && (
+        <p className="flow-box-note">
+          One live signature per wallet: Delego signs again once HSP settles the earlier payment or its signature expires. Nothing to change in
+          your policy.
+        </p>
+      )}
       {violations.length > 0 && <ViolationList violations={violations} />}
       <p className="flow-box-meta">
         {decisionId && (
@@ -210,7 +243,7 @@ function BlockedPanel({
             Guard decision <Hash value={decisionId} label="Decision ID" head={8} tail={4} /> ·
           </>
         )}{" "}
-        Wallet signature: {decision?.signed ? "yes" : "none"} · no on-chain payment
+        {status === "over_credit_cap" ? "No HSP order was opened · nothing signed" : <>Wallet signature: {decision?.signed ? "yes" : "none"} · no on-chain payment</>}
         {decisionId && onShowDecision && (
           <button type="button" className="link-btn flow-box-link" onClick={() => onShowDecision(decisionId)} aria-haspopup="dialog">
             Why was it blocked? →
@@ -221,9 +254,9 @@ function BlockedPanel({
   );
 }
 
-function ReceiptBox({ receipt, flowFallback }: { receipt: MpReceipt; flowFallback: (flowId?: string | null) => string }) {
+function ReceiptBox({ receipt, txUrl }: { receipt: MpReceipt; txUrl: (hash: string | null | undefined, chain?: ChainRef) => string | undefined }) {
   const [open, setOpen] = useState(false);
-  const verify = receipt.verifyUrl || (receipt.flowId ? flowFallback(receipt.flowId) : null);
+  const verify = receipt.verifyUrl || receipt.explorerUrl || txUrl(receipt.txHash, receipt.chainId) || null;
   return (
     <div className="receipt receipt-compact">
       <div className="receipt-line">
@@ -244,26 +277,179 @@ function ReceiptBox({ receipt, flowFallback }: { receipt: MpReceipt; flowFallbac
         <dl className="kv-grid kv-compact">
           <KV label="Merchant">{receipt.merchant ?? "—"}</KV>
           <KV label="Payer">
-            <Hash value={receipt.payer} label="Payer address" />
+            <AddressHash address={receipt.payer} chain={receipt.chainId ?? "payment"} label="Payer address" />
           </KV>
-          <KV label="Recipient address">
-            <Hash value={receipt.payTo} label="Recipient address" />
+          <KV label="Pay to">
+            <AddressHash address={receipt.payTo} chain={receipt.chainId ?? "payment"} label="Receiving address" />
           </KV>
-          <KV label="Network">{receipt.network ?? "—"}</KV>
-          <KV label="Cart Mandate">
-            <Hash value={receipt.cartMandateId} label="Cart Mandate ID" head={10} tail={4} />
+          <KV label="Network">
+            {receipt.network ? networkName(receipt.network) : "—"}
+            {receipt.chainId ? <span className="muted"> · chain {receipt.chainId}</span> : null}
           </KV>
-          <KV label="HSP payment">
-            <Hash value={receipt.paymentId} label="payment ID" head={10} tail={4} />
+          <KV label="HSP order">
+            <OrderId flowId={receipt.flowId} />
+          </KV>
+          <KV label="Market call">
+            <Hash value={receipt.paymentId} label="Call ID" head={10} tail={4} />
           </KV>
           <KV label="Paid at">{formatDateTime(receipt.paidAt)}</KV>
         </dl>
       )}
       {verify && (
         <a className="ext-link" href={verify} target="_blank" rel="noopener noreferrer">
-          Verify in the HSP Gateway explorer <span aria-hidden="true">↗</span>
+          View on the block explorer <span aria-hidden="true">↗</span>
         </a>
       )}
+    </div>
+  );
+}
+
+/** One line under the stepper: how many pre-signature checks and spend-policy rules the payment passed. */
+function ChecksLine({ guard }: { guard: PaymentEvent | undefined }) {
+  const { presign, policy } = splitChecks(guard?.checks);
+  if (!presign.length && !policy.length) return null;
+  const part = (label: string, list: PolicyCheck[]) => {
+    if (!list.length) return null;
+    const failed = list.filter((c) => !c.ok && c.severity === "block").length;
+    const warn = list.filter((c) => !c.ok && c.severity === "approval").length;
+    const passed = list.filter((c) => c.ok).length;
+    const tone = failed ? "danger" : warn ? "warning" : "success";
+    return (
+      <Badge tone={tone} title={list.filter((c) => !c.ok).map((c) => `${c.code}: ${c.detail}`).join("\n") || `${label}: all passed`}>
+        {label} {passed}/{list.length}
+      </Badge>
+    );
+  };
+  return (
+    <p className="call-checks" aria-label="Checks before signing">
+      <span className="muted small">Before signing</span>
+      {part("Pre-signature checks", presign)}
+      {part("Spend policy", policy)}
+    </p>
+  );
+}
+
+/** HSP has not confirmed the payment yet: it may have moved, so Delego never pays again. The buyer can ask the
+ *  market to check with HSP and collect the result (POST /api/v1/invocations/{id}/redeem — never pays). */
+function UnconfirmedPanel({ item, invocationId }: { item: SkillItem; invocationId: string | null }) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const [collected, setCollected] = useState<RedeemResult | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const hsp = lastOf(item.payments, "hsp");
+  const mandate = lastOf(item.payments, "mandate");
+  const flowId = hsp?.flow_id ?? mandate?.flow_id ?? item.result?.receipt?.flowId ?? null;
+  const tx = hsp?.tx_hash ?? item.result?.receipt?.txHash ?? null;
+
+  const collect = async () => {
+    if (!invocationId) return;
+    setBusy(true);
+    setNote(null);
+    try {
+      const res = await api.redeem(invocationId);
+      setCollected(res);
+      toast.success("HSP confirmed the payment — result collected");
+    } catch (e) {
+      const d = e instanceof ApiError && e.detail && typeof e.detail === "object" ? (e.detail as Record<string, unknown>) : null;
+      if (d?.error === "payment_not_confirmed") {
+        setNote(`HSP has not confirmed it yet${typeof d.hsp_status === "string" ? ` (${d.hsp_status})` : ""} — check again in a moment.`);
+      } else if (d?.error === "not_collected") {
+        setNote("The market already refunded this call because nobody collected it in time.");
+      } else {
+        toast.error(errorMessage(e));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flow-box flow-box-pending" role="status">
+      <div className="flow-box-head">
+        <span className="flow-box-icon" aria-hidden="true">
+          ⏳
+        </span>
+        <div>
+          <p className="flow-box-title">Waiting for HSP to confirm the payment</p>
+          <p className="flow-box-text">
+            The payment was signed and submitted, but HSP has not confirmed it yet. The money may already have moved, so Delego does not buy
+            again — the Spend Guard keeps asking HSP and the spend stays reserved until it does.
+          </p>
+        </div>
+      </div>
+      <dl className="kv-grid kv-compact">
+        <KV label="HSP status">{hsp?.hsp_status ? <HspStatusBadge status={hsp.hsp_status} /> : <span className="muted">Not reported yet</span>}</KV>
+        <KV label="Transaction">
+          <TxHash hash={tx} chain={hsp?.chain_id ?? "payment"} url={hsp?.explorer_url} />
+        </KV>
+        <KV label="HSP order">
+          <OrderId flowId={flowId} />
+        </KV>
+        {invocationId && (
+          <KV label="Market call">
+            <Hash value={invocationId} label="Call ID" head={10} tail={4} />
+          </KV>
+        )}
+      </dl>
+      {collected ? (
+        <div className="call-result">
+          <ResultView result={collected.result} compact />
+        </div>
+      ) : invocationId ? (
+        <div className="flow-box-actions">
+          <Button size="sm" variant="secondary" loading={busy} onClick={() => void collect()}>
+            Check payment and get the result
+          </Button>
+          {note && <span className="small muted">{note}</span>}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+type ReviewShown = {
+  score?: number | null;
+  reason?: string | null;
+  status?: string | null;
+  source?: string | null;
+  onchain?: ReviewOnchain | null;
+  error?: string | null;
+};
+
+/** The review of this purchase: written by Delego (source "agent"), or by the person from this card. */
+function ReviewBox({ item, status, invocationId }: { item: SkillItem; status: string; invocationId: string | null }) {
+  const [mine, setMine] = useState<ReviewShown | null>(null);
+  const [open, setOpen] = useState(false);
+  const review: ReviewShown | null = mine ?? (item.review as ReviewShown | null) ?? (item.result?.review as ReviewShown | null) ?? null;
+
+  if (!review) {
+    if (status !== "succeeded" || !invocationId) return null;
+    return (
+      <div className="call-review call-review-empty">
+        {open ? (
+          <ReviewForm invocationId={invocationId} onSubmitted={(r) => setMine({ ...r, source: r.source ?? "human" })} />
+        ) : (
+          <button type="button" className="link-btn" onClick={() => setOpen(true)}>
+            <span aria-hidden="true">☆</span> Rate this result
+          </button>
+        )}
+      </div>
+    );
+  }
+  const st = review.status ?? "recorded";
+  const info = REVIEW_STATUS[st];
+  return (
+    <div className={cx("call-review", `call-review-${st}`)} aria-label="Review of this purchase">
+      <div className="call-review-head">
+        <span className="call-review-title">{review.source === "agent" ? "Delego's review" : "Review"}</span>
+        {typeof review.score === "number" && <Stars score={review.score} />}
+        <ReviewSourceBadge source={review.source ?? "agent"} />
+        {st !== "recorded" && info && <Badge tone={info.tone}>{info.label}</Badge>}
+        <OnchainState onchain={review.onchain ?? null} />
+      </div>
+      {review.reason && <p className="call-review-reason">{review.reason}</p>}
+      {st === "rejected" && review.error && <p className="small danger-text">{review.error}</p>}
+      {st === "held" && <p className="small muted">Held for the operator: it counts for the seller's tier once accepted.</p>}
     </div>
   );
 }
@@ -284,7 +470,7 @@ export function SkillCard({
   /** opens the guard decision (DecisionDetail) behind this payment */
   onShowDecision?: ShowDecisionHandler;
 }) {
-  const { flowUrl } = useSystem();
+  const { txUrl } = useSystem();
   const status = skillStatus(item, live);
   const info = mpStatusInfo(status);
   const r = item.result;
@@ -299,11 +485,14 @@ export function SkillCard({
   const name = item.title ?? legacy?.agent?.name ?? agentId ?? item.tool;
   const awaitingApproval = running && guard?.status === "approval";
   const blockedStatus = status in BLOCK_TITLES;
+  const unconfirmed = !running && status === "payment_unconfirmed";
+  const credit = creditView(item.credit ?? r?.credit);
+  const invocationId = r?.invocation_id ?? legacy?.invocation_id ?? lastOf(item.payments, "result")?.invocation_id ?? lastOf(item.payments, "mandate")?.invocation_id ?? null;
   const decision = r?.decision ?? null;
   const decisionId = decisionIdOf(item);
   const result = r ? (r.status === "succeeded" ? r.result : undefined) : legacy?.status === "succeeded" ? legacy.result : undefined;
   const refund = r?.refund ?? legacy?.refund ?? null;
-  const errorText = r && r.status !== "succeeded" && !blockedStatus ? (r.error ?? null) : legacy && legacy.status !== "succeeded" ? legacy.error : null;
+  const errorText = r && r.status !== "succeeded" && !blockedStatus && !unconfirmed ? (r.error ?? null) : legacy && legacy.status !== "succeeded" ? legacy.error : null;
   const priceList = item.price?.list ?? [];
   const chosen = mandate?.amount ? toMicro(String(mandate.amount)) : null;
   const viaA2a = item.protocol === "a2a";
@@ -319,8 +508,10 @@ export function SkillCard({
         ? "A2A delegation complete"
         : "Paid agent call"
       : status === "execution_failed" || status === "agent_failed"
-        ? "Failed after payment · refunded automatically"
-        : status === "interrupted"
+        ? "Failed after payment · refund below"
+        : status === "payment_unconfirmed"
+          ? "Paid · waiting for HSP to confirm"
+          : status === "interrupted"
           ? "Interrupted delegation"
           : "Unpaid delegation";
   const taskId = item.result?.a2a?.taskId ?? null;
@@ -335,6 +526,7 @@ export function SkillCard({
           <span className="call-kicker">{kicker}</span>
           <span className="call-name">
             {agentId ? <Link to={`/agents/${encodeURIComponent(agentId)}`}>{name}</Link> : <span>{name}</span>}
+            {credit?.tier && <TierBadge tier={credit.tier} seeded={credit.seeded} className="call-tier" />}
             {item.tool && <code className="mono-sm muted">{item.tool}</code>}
             {taskId && (
               <code className="mono-sm muted" title="A2A task id (look it up with tasks/get)">
@@ -371,6 +563,7 @@ export function SkillCard({
       )}
 
       <PaymentStepper events={item.payments} running={running} finalStatus={status} compact variant={viaA2a ? "a2a" : "mcp"} hideBoxes />
+      <ChecksLine guard={guard} />
 
       {awaitingApproval && <ApprovalPanel item={item} guard={guard} onDecide={onDecide} />}
       {!running && blockedStatus && (
@@ -380,9 +573,11 @@ export function SkillCard({
           guard={guard}
           error={r?.error ?? legacy?.error}
           decisionId={decisionId}
+          credit={credit}
           onShowDecision={onShowDecision}
         />
       )}
+      {unconfirmed && <UnconfirmedPanel item={item} invocationId={invocationId} />}
 
       {result !== undefined && result !== null && (
         <div className="call-result">
@@ -391,7 +586,8 @@ export function SkillCard({
       )}
       {errorText && <p className="call-error">{errorText}</p>}
       {refund && <RefundView refund={refund} />}
-      {receipt?.amountUsd && <ReceiptBox receipt={receipt} flowFallback={flowUrl} />}
+      {receipt?.amountUsd && <ReceiptBox receipt={receipt} txUrl={txUrl} />}
+      {!running && <ReviewBox item={item} status={status} invocationId={invocationId} />}
 
       {(r || legacy || onInspect || (decisionId && onShowDecision)) && (
         <footer className="call-card-foot">

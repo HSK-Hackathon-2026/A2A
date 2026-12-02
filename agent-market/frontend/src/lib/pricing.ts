@@ -2,7 +2,6 @@
 // Amounts are handled as integer micro-USD (6 decimals) to avoid float drift.
 import type { PriceRow, PricingModel } from "../types";
 
-export const PLATFORM_FEE_RATE = 0.1;
 const FEE_BASIS_POINTS = 1000; // 0.10 = 1000 / 10000
 const MIN_CHARGE_MICRO = 1000; // $0.001
 

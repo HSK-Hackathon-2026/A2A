@@ -336,9 +336,10 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     mcp_app = mcp_server.streamable_http_app(streamable_http_path="/mcp")
     agentport_a2a = AgentPortA2A(db=db, market=market, backend=backend, public_url=public)
     # Delego: LLM over the OpenAI-compatible API, delegation to AgentPort agents over A2A (the registry at /a2a/agents)
-    agent_runtime = UserAgent(llm, rt, public)
+    agent_runtime = UserAgent(llm, rt, public, auth=auth)
     chat = ChatService(db, rt, agent_runtime)
-    delego = DelegoService(db=db, chat=chat, auth=auth, ensure_wallet=ensure_user_wallet, public_url=public)
+    delego = DelegoService(db=db, chat=chat, auth=auth, ensure_wallet=ensure_user_wallet, public_url=public,
+                           rail=rail)
 
     # demo agents a user published (one Python upload, one external HTTP API); also the reference for migrate_en
     seed_agents: dict[str, dict[str, Any]] = {
@@ -475,6 +476,7 @@ def create_app(data_dir: str | Path | None = None, public_url: str | None = None
     app.state.rail = rail
     app.state.rt = rt
     app.state.calls = calls
+    app.state.backend = backend  # MandatePay bindings (MCP / OpenAI / A2A)
     app.state.guard = guard
     app.state.auth = auth
     app.add_middleware(McpDispatch, mcp_app=mcp_app)

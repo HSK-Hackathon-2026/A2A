@@ -5,9 +5,10 @@ Per turn Delego
 1. discovers the agents listed in the AgentPort A2A registry (one Agent Card each: skill, price list, input schema)
    and exposes them to the LLM as functions (``delegate_*``),
 2. for every delegation sends A2A ``message/send``; the agent answers ``input-required`` with the x402
-   ``payment-required`` (HSP Cart Mandate); the built-in Spend Guard checks the policy and the conversation budget,
-   signs the EIP-712 Payment Mandate and the HSP Gateway executes it on chain; Delego then sends
-   ``payment-submitted`` on the same task and gets the result as an artifact with the receipt,
+   ``payment-required`` (the HSP order it opened for the call); the built-in Spend Guard runs the pre-signature
+   checks, the spend policy and the conversation budget, signs the EIP-3009 authorization and HSP submits it on the
+   payment chain; Delego then sends ``payment-submitted`` on the same task and gets the result as an artifact with
+   the receipt (``payment_unconfirmed`` while HSP has not confirmed the payment: never paid again),
 3. answers with results only from completed tasks; the spend footer is computed from real HSP receipts.
 
 The Spend Guard is part of Delego but outside the model's control: the model gets one read-only tool
@@ -90,10 +91,13 @@ def openai_tool(card: dict[str, Any]) -> dict[str, Any]:
 class UserAgent:
     """Delego's agent loop (the class name is kept for the OpenAI-compatible agent model and the tests)."""
 
-    def __init__(self, llm: LlmClient, rt: HspRuntime, agentport_url: str):
+    def __init__(self, llm: LlmClient, rt: HspRuntime, agentport_url: str, auth: Any = None):
         self.llm = llm
         self.rt = rt
         self.agentport_url = agentport_url.rstrip("/")
+        # agent_market.auth.Auth: AgentPort's paid A2A tasks are ordered for an account, so each run calls AgentPort
+        # with a short-lived call token of the user it works for (the user's custodial wallet pays)
+        self.auth = auth
 
     async def wallet_snapshot(self, user: dict[str, Any], scope_id: str | None) -> dict[str, Any]:
         assert self.rt.guard
@@ -164,7 +168,18 @@ class UserAgent:
         # agent that called Delego over A2A ("a2a") — never something the model or a request body can choose
         payer = GuardPayer(self.rt.guard, user["wallet_id"], scope_id=scope_id, agent=f"{channel}:{user['username']}",
                            purpose="agent-call", approval_wait_sec=approval_wait, on_approval=on_approval)
-        client = A2AClient(self.agentport_url, on_message=on_message)
+        token = self.auth.call_token(user["id"], ttl_sec=approval_wait + 1800) if self.auth is not None else None
+        try:
+            return await self._run(user, scope_id, history, text, emit, payer, on_message, on_payment, calls, cur,
+                                   {"Authorization": f"Bearer {token}"} if token else {})
+        finally:
+            if token:
+                self.auth.drop_call_token(token)
+
+    async def _run(self, user: dict[str, Any], scope_id: str | None, history: list[dict[str, Any]], text: str, emit: Any,
+                   payer: GuardPayer, on_message: Any, on_payment: Any, calls: list[dict[str, Any]],
+                   cur: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+        client = A2AClient(self.agentport_url, on_message=on_message, headers=headers)
         emit({"type": "status", "text": "Looking up agents in the AgentPort A2A registry…"})
         try:
             cards = await client.discover()
@@ -304,7 +319,10 @@ def record_from_task(base: dict[str, Any], out: dict[str, Any]) -> dict[str, Any
     if state == "completed":
         rec.update({"status": "succeeded", "result": data.get("result"), "text": a2a.artifact_text(task)[:4000],
                     "invocation_id": data.get("invocationId"), "duration_ms": data.get("durationMs")})
-    elif res is not None and res.status != "paid":           # the guard (or the client cap) refused to pay
+    elif meta.get(a2a.X402_STATUS) == a2a.PAYMENT_PENDING:   # paid (or maybe), HSP has not confirmed it yet
+        rec.update({"status": "payment_unconfirmed", "error": a2a.status_text(task)[:600],
+                    "invocation_id": (mp.hsp_ref(out["required"]).get("paymentId") if out.get("required") else None)})
+    elif res is not None and not res.submitted:              # the guard (or the client cap) refused to pay
         rec.update({"status": res.status, "error": res.message})
         if (res.decision or {}).get("approval_id"):
             rec["approval_id"] = res.decision["approval_id"]

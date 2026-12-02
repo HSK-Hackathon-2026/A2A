@@ -1,13 +1,16 @@
 """AgentPort MCP server — MandatePay (``org.hsp2026/mandatepay``) over Streamable HTTP at ``/mcp``.
 
 Every market skill is an MCP tool ``skill_<id>`` whose ``_meta["org.hsp2026/mandatepay/pricing"]`` publishes
-the price list. Calls are paid per call through the MandatePay extension:
+the price list. Calls are paid per call on the HSP MCP rail through the MandatePay extension. Every paid call needs
+an AgentPort account (``Authorization: Bearer <API token with the pay scope>``):
 
-* MandatePay clients (e.g. the market's own gemma4 user agent) receive a claimed ``payment-required`` result,
-  pay with their own policy-guarded wallet and retry with ``_meta[".../payment"]``.
-* x402 v2 MCP clients receive the ``isError`` PaymentRequired and may retry with ``_meta["x402/payment"]``.
-* Authenticated hosts without the extension (Claude Desktop / Code with a market token) use delegated
-  payment from the user's custodied wallet — the spend-policy guard still decides before any signature.
+* MandatePay clients receive a claimed ``payment-required`` result (the HSP order of the call), pay that order
+  through HSP themselves (a ``GuardPayer`` for the account's custodial wallet, a ``LocalKeyPayer`` for an own key,
+  whose address the client advertises at initialize) and retry with ``_meta[".../payment"]``.
+* x402 v2 MCP clients that name their paying wallet in ``_meta[".../payer"]`` receive the ``isError``
+  PaymentRequired and retry with ``_meta["x402/payment"]``.
+* Authenticated hosts without the extension that name no wallet (Claude Desktop / Code with a market token) use
+  delegated payment from the account's custodial wallet: the Spend Guard still decides before any signature.
 
 Run modes
   mounted   ``/mcp`` inside the AgentPort app (``create_app``)                     (streamable HTTP)
@@ -28,10 +31,11 @@ from mcp.server.mcpserver import Context, MCPServer
 from .mcp_bridge import SKILL_PREFIX, MarketBackend, tool_name
 
 INSTRUCTIONS = """AgentPort (The Gateway to Agent Economy): pay-per-call AI agents (search, translation, image generation, summarisation, uploaded agents)
-settled on HSP (HashKey Settlement Platform) with the MandatePay extension (org.hsp2026/mandatepay).
+paid through HSP (HashKey Settlement Platform) with the MandatePay extension (org.hsp2026/mandatepay), in testnet USDC.
 - skill_* tools are PAID per call; the price list is in each tool's _meta and description. Use market_quote for an exact quote.
-- Each paid call: Cart Mandate (payment-required) → spend-policy guard check → EIP-712 wallet signature → HSP Gateway on-chain
-  settlement → result with an HSP receipt (_meta).
+- Each paid call: HSP order (payment-required) → pre-signature checks and the spend policy → EIP-3009 wallet signature →
+  HSP settles it on chain → result with a receipt (_meta) that links the settlement transaction.
+- If HSP has not confirmed a payment yet, do not call again (that would pay again): use payment_status later.
 - If the guard blocks a call, explain the reason (violations) to the user instead of retrying. If human approval is required,
   give the approval link and use payment_status(call_id) afterwards.
 - Never invent results, prices or transaction hashes."""
@@ -46,12 +50,20 @@ def _set_schema(server: MCPServer, name: str, schema: dict[str, Any]) -> None:
 
 
 def build_server(backend: MarketBackend) -> MCPServer:
-    settings = {**default_settings(gateway=backend.gateway_public, network="hashkey-testnet", assets=["USDC", "USDT"]),
-                "merchant": backend.merchant_name, "spec": f"{backend.public_url}/standards/mandatepay"}
+    def settings() -> dict[str, Any]:
+        # read when a client initializes: the receiving address is known only once the treasury exists
+        tok = backend.rail.token
+        out = {**default_settings(network=tok.network, asset=tok.coin, chain_id=tok.chain_id),
+               "merchant": backend.merchant_name, "spec": f"{backend.public_url}/standards/mandatepay"}
+        out["settlement"] = {**out["settlement"], "payTo": backend.rail.pay_to, "explorer": backend.rail.explorer,
+                             "confirmation": backend.rail.confirmation}
+        return out
+
+    ext = MandatePayServer(backend, settings=settings, principal=backend.principal)
     server = MCPServer(name="agent-market", title="AgentPort (MandatePay · HSP pay-per-call)", version="2.0.0",
                        instructions=INSTRUCTIONS, website_url=backend.public_url,
-                       extensions=[MandatePayServer(backend, settings=settings, principal=backend.principal)],
-                       middleware=[ToolListFilter(backend)])
+                       extensions=[ext], middleware=[ToolListFilter(backend)])
+    _EXTENSIONS[id(server)] = ext
 
     async def principal(ctx: Context, scope: str = "pay") -> dict[str, Any] | None:
         return await backend.principal_from_headers({k.lower(): v for k, v in (ctx.headers or {}).items()}, scope)
@@ -79,8 +91,9 @@ def build_server(backend: MarketBackend) -> MCPServer:
             return json.dumps({"error": "not_found"})
         return json.dumps(backend.market.quote(a, input or {}), ensure_ascii=False)
 
-    @server.tool(description="Status / result of a paid call: pass call_id (delegated calls waiting for approval) or "
-                             "payment_id (an HSP payment that was paid but whose result was not yet received).",
+    @server.tool(description="Status / result of a paid call, never pays: pass call_id (a delegated call waiting for "
+                             "approval or for HSP's confirmation) or payment_id (a paid order whose result was not "
+                             "received yet).",
                  structured_output=False)
     async def payment_status(ctx: Context, call_id: str | None = None, payment_id: str | None = None) -> mt.CallToolResult:
         from hspkit.mandatepay.server import PaidCall, render_outcome
@@ -102,7 +115,8 @@ def build_server(backend: MarketBackend) -> MCPServer:
             return json.dumps({"error": "unauthorized", "message": "Authorization: Bearer <market token> is required"})
         w = await backend.rt.guard.get_wallet(user["wallet_id"])
         return json.dumps({"address": w["address"], "balances": w.get("balances"), "spent_24h_usd": w.get("spent_24h_usd"),
-                           "frozen": w.get("frozen"), "policy": {k: (w.get("policy") or {}).get(k) for k in (
+                           "frozen": w.get("frozen"), "network": backend.rail.network_view(w["address"]),
+                           "policy": {k: (w.get("policy") or {}).get(k) for k in (
                                "max_per_tx_usd", "daily_limit_usd", "require_approval_over_usd", "allowed_merchants")}},
                           ensure_ascii=False, indent=1)
 
@@ -160,7 +174,7 @@ def build_server(backend: MarketBackend) -> MCPServer:
         return "handled by the MandatePay extension"
 
     server.add_tool(market_call, name="market_call", title="Buy & call any skill",
-                    description="Buy and call any skill once by agent_id (pay-per-call via HSP; price depends on the skill "
+                    description="Buy and call any skill once by agent_id (pay-per-call on HSP; price depends on the skill "
                                 "— see market_search / market_quote). max_price_usd caps the price incl. fees.",
                     meta={mp.META_PRICING: {"version": mp.VERSION, "model": "dynamic", "quoteTool": "market_quote",
                                             "merchant": backend.merchant_name, "currency": "USD"}},
@@ -170,11 +184,15 @@ def build_server(backend: MarketBackend) -> MCPServer:
 
 
 _SKILL_SIGNATURES: dict[int, dict[str, str]] = {}
+_EXTENSIONS: dict[int, MandatePayServer] = {}
 
 
 def sync_skills(server: MCPServer, backend: MarketBackend) -> int:
     """Register one priced tool per active market skill; only tools whose definition changed are replaced."""
     rows = backend.refresh_catalog()
+    ext = _EXTENSIONS.get(id(server))
+    if ext is not None:
+        ext.refresh_settings()   # the receiving address is known only after start-up: advertise the current one
     sigs = _SKILL_SIGNATURES.setdefault(id(server), {})
     current = {n for n in server._tool_manager._tools if n.startswith(SKILL_PREFIX)}  # noqa: SLF001
     wanted = set()
@@ -186,9 +204,10 @@ def sync_skills(server: MCPServer, backend: MarketBackend) -> int:
         wanted.add(name)
         schema = loads_schema(a)
         description = (f"[Paid · {v['price_summary']} · provider {v['provider']['name']}] {v['summary']} "
-                       "Paid per call via MandatePay/HSP; the spend-policy guard may block over-limit calls.")
+                       "Paid per call on HSP (MandatePay); the spend policy may block over-limit calls.")
         meta = {mp.META_PRICING: backend.pricing(v), mp.IDENTIFIER + "/skill": {
-            "agentId": v["id"], "category": v["category"], "provider": v["provider"]["name"], "icon": v.get("icon")}}
+            "agentId": v["id"], "category": v["category"], "provider": v["provider"]["name"], "icon": v.get("icon")},
+            mp.IDENTIFIER + "/credit": credit_of(backend, v)}
         sig = json.dumps([v["name"], description, meta, schema], ensure_ascii=False, sort_keys=True, default=str)
         if name in current and sigs.get(name) == sig:
             continue
@@ -206,6 +225,17 @@ def sync_skills(server: MCPServer, backend: MarketBackend) -> int:
         server.remove_tool(stale)
         sigs.pop(stale, None)
     return len(wanted)
+
+
+def credit_of(backend: MarketBackend, v: dict[str, Any]) -> dict[str, Any] | None:
+    """The seller's credit tier and reviews (the same block as the A2A cards' credit extension)."""
+    rep = backend.market.reputation
+    pid = (v.get("provider") or {}).get("id")
+    if rep is None or not pid:
+        return None
+    c = rep.credit_view(pid)
+    return {"tier": c.get("tier"), "exempt": bool(c.get("exempt")), "reviews": c.get("counted"),
+            "average": None if c.get("average") is None else str(c["average"]), "priceCeilingUsd": c.get("max_price_usd")}
 
 
 def loads_schema(a: dict[str, Any]) -> dict[str, Any]:

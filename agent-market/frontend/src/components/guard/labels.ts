@@ -1,4 +1,5 @@
 // Display labels and tones for codes and statuses returned by the embedded Spend Guard.
+import type { SellerTier } from "../../types";
 import type { Tone } from "../ui";
 
 export type Labels = Record<string, string>;
@@ -13,12 +14,14 @@ export function infoOf(map: Record<string, ToneInfo>, key: string | null | undef
   return (key && map[key]) || { label: key || "—", tone: "neutral" };
 }
 
-export const RESULT_LABEL: Labels = { allow: "Allowed", deny: "Blocked", approval_required: "Needs approval" };
-
 /** execution_status of a decision (guard values + legacy market values). */
 export const EXEC_STATUS: Record<string, ToneInfo> = {
   executing: { label: "Executing", tone: "info" },
   executed: { label: "Executed", tone: "success" },
+  /** paid, or may be: HSP has not confirmed yet; spend stays reserved and it is never paid again */
+  unconfirmed: { label: "Waiting for HSP", tone: "warning" },
+  /** transfer with no executor (no node): nothing was sent, the operator sends it by hand */
+  manual: { label: "Left to the operator", tone: "warning" },
   failed: { label: "Execution failed", tone: "danger" },
   blocked: { label: "Signing blocked", tone: "danger" },
   awaiting_approval: { label: "Awaiting approval", tone: "warning" },
@@ -85,7 +88,6 @@ export const PAYMENT_FLOW = [
   "payment-finalized",
 ];
 export const PAYMENT_SUCCESS = new Set(["payment-included", "payment-safe", "payment-finalized"]);
-export const PAYMENT_IN_PROGRESS = new Set(["payment-submitted", "payment-verified", "payment-processing"]);
 export const PAYMENT_STATUS_LABEL: Labels = {
   "payment-required": "Awaiting payment",
   "payment-submitted": "Submitted",
@@ -109,6 +111,20 @@ export const PAYMENT_SHORT: Labels = {
 export const TX_STATUS: Record<string, ToneInfo> = {
   pending: { label: "Pending", tone: "warning" },
   included: { label: "Included in a block", tone: "success" },
+  /** the authorization was used by another transaction first: the money moved */
+  used_by_another_transaction: { label: "Included (by another transaction)", tone: "success" },
+  reverted: { label: "Reverted", tone: "danger" },
+  expired: { label: "Expired unused", tone: "neutral" },
+  failed: { label: "Failed", tone: "danger" },
+};
+
+/** How the guard's pay_order ended (decision `pay_outcome`). */
+export const PAY_OUTCOME: Record<string, ToneInfo> = {
+  settled: { label: "Settled", tone: "success" },
+  pending: { label: "Waiting for HSP", tone: "warning" },
+  unknown: { label: "Outcome unknown", tone: "warning" },
+  blocked: { label: "Blocked", tone: "danger" },
+  declined: { label: "Declined", tone: "danger" },
   failed: { label: "Failed", tone: "danger" },
 };
 
@@ -122,7 +138,17 @@ export const VIOLATION_LABEL: Labels = {
   TOKEN_NOT_ALLOWED: "Token not allowed",
   RECIPIENT_BLOCKED: "Blocked recipient",
   RECIPIENT_NOT_ALLOWED: "Recipient not allowed",
-  MERCHANT_SIGNATURE: "Merchant signature failed",
+  MERCHANT_SIGNATURE: "HSP order checks failed",
+  TOOLS_PINNED: "HSP MCP tools changed",
+  CHAIN_CHECK: "Payment chain check failed",
+  SIGNATURE_VALIDITY: "Signature valid too long",
+  ORDER_STATUS: "Order not payable",
+  SIGNATURE_OUTSTANDING: "Earlier signature still live",
+  PAYMENT_UNRESOLVED: "Earlier payment unresolved",
+  SELLER_TIER: "Seller below the minimum tier",
+  SELLER_SCORE: "Seller rating too low",
+  SELLER_NEW_CAP: "Over the new-seller limit",
+  SELLER_ONCHAIN: "On-chain review record too thin",
   CART_EXPIRED: "Cart expired",
   CART_EXPIRING: "Cart about to expire",
   CART_TTL_TOO_LONG: "Cart validity too long",
@@ -137,6 +163,32 @@ export const VIOLATION_LABEL: Labels = {
   REFERENCE_CHECK: "Reference transaction mismatch",
   APPROVAL_THRESHOLD: "Over approval threshold",
   FLOW_CONSUMED: "Cart already paid",
+  // pre-signature checks (HSP order, quote, typed data, final payload)
+  CONFIG_MISMATCH: "Server configuration mismatch",
+  ORDER_AMOUNT: "Order amount differs",
+  ORDER_MERCHANT: "Order merchant differs",
+  ORDER_PAYEE: "Order recipient differs",
+  ORDER_TOKEN: "Order token differs",
+  PERMIT2_CONTRACT: "Unexpected Permit2 contract",
+  PERMIT2_PAYEE_UNBOUND: "Recipient not bound",
+  PERMIT2_SPENDER: "Unexpected Permit2 spender",
+  QUOTE_EXPIRED: "Quote expired",
+  QUOTE_PAYEE: "Quote recipient differs",
+  QUOTE_PAYER: "Quote payer differs",
+  TOKEN_MAINNET: "Mainnet token refused",
+  TOKEN_UNKNOWN: "Unknown token",
+  TYPED_DATA_AMOUNT_OVER: "Signed amount over the cap",
+  TYPED_DATA_CHAIN: "Signed chain differs",
+  TYPED_DATA_DOMAIN: "Token signing domain differs",
+  TYPED_DATA_FROM: "Signed payer differs",
+  TYPED_DATA_TO: "Signed recipient differs",
+  TYPED_DATA_TOKEN: "Signed token differs",
+  TYPED_DATA_TYPE: "Unexpected signature type",
+  TYPED_DATA_VALIDITY: "Signature validity out of range",
+  TYPED_DATA_VALUE: "Signed amount differs",
+  PAYLOAD_MATCH: "Payload differs from the quote",
+  FINAL_MATCH: "Final payload differs",
+  ATTRIBUTION: "Not attributed to the team",
   SKILL_RULE: "Agent scope rule",
   SKILL_LIMIT: "Per-agent limit exceeded",
   CHANNEL_RULE: "Payment channel rule",
@@ -168,7 +220,7 @@ export const RULE_GROUP_LABEL: Labels = {
   merchant: "Recipients & merchants",
   network: "Networks & tokens",
   token: "Networks & tokens",
-  cart: "Cart Mandate",
+  cart: "HSP order",
   expiry: "Expiry",
   velocity: "Frequency & duplicates",
   duplicate: "Frequency & duplicates",
@@ -202,8 +254,64 @@ export const POLICY_FIELD_LABEL: Labels = {
   default_skill_action: "Agents without a rule",
   channel_rules: "Payment channel rules",
   time_window: "Allowed hours",
+  min_seller_tier: "Minimum seller tier",
+  min_seller_score: "Minimum seller rating",
+  min_seller_reviews: "Reviews before the rating counts",
+  new_seller_max_usd: "New-seller limit",
+  min_onchain_reviews: "Minimum on-chain reviews",
+};
+
+/** Codes of the HSP pre-signature checks (hsp_mcp_checks), as opposed to spend-policy rules. */
+export const PRESIGN_CODES = new Set([
+  "CONFIG_MISMATCH",
+  "ORDER_AMOUNT",
+  "ORDER_MERCHANT",
+  "ORDER_PAYEE",
+  "ORDER_TOKEN",
+  "PERMIT2_CONTRACT",
+  "PERMIT2_PAYEE_UNBOUND",
+  "PERMIT2_SPENDER",
+  "QUOTE_EXPIRED",
+  "QUOTE_PAYEE",
+  "QUOTE_PAYER",
+  "TOKEN_MAINNET",
+  "TOKEN_UNKNOWN",
+  "TYPED_DATA_AMOUNT_OVER",
+  "TYPED_DATA_CHAIN",
+  "TYPED_DATA_DOMAIN",
+  "TYPED_DATA_FROM",
+  "TYPED_DATA_TO",
+  "TYPED_DATA_TOKEN",
+  "TYPED_DATA_TYPE",
+  "TYPED_DATA_VALIDITY",
+  "TYPED_DATA_VALUE",
+  "PAYLOAD_MATCH",
+  "FINAL_MATCH",
+  "ATTRIBUTION",
+  // order checks and the payment-chain questions asked before signing
+  "MERCHANT_SIGNATURE",
+  "ORDER_STATUS",
+  "CHAIN_CHECK",
+  "TOOLS_PINNED",
+]);
+
+/** Seller rules (policy fields min_seller_*, new_seller_max_usd, min_onchain_reviews). */
+export const SELLER_RULE_CODES = new Set(["SELLER_TIER", "SELLER_SCORE", "SELLER_NEW_CAP", "SELLER_ONCHAIN"]);
+
+/** The one-live-signature-per-wallet rule: not a policy setting; it clears by itself. */
+export const SIGNATURE_HOLD_CODES = new Set(["SIGNATURE_OUTSTANDING", "PAYMENT_UNRESOLVED"]);
+
+/** Tiers a spend policy can require, lowest first (`SELLER_TIERS` in hspkit.policy). */
+export const SELLER_TIERS: SellerTier[] = ["RESTRICTED", "NEW", "BRONZE", "SILVER", "GOLD"];
+export const SELLER_TIER_LABEL: Record<SellerTier, string> = {
+  RESTRICTED: "Restricted",
+  NEW: "New",
+  BRONZE: "Bronze",
+  SILVER: "Silver",
+  GOLD: "Gold",
 };
 
 export const POLICY_ACTION_LABEL: Labels = { allow: "Auto-pay", approval: "Pay after human approval", block: "Block" };
 
-export const KNOWN_TOKENS = ["USDC", "USDT", "HSK"];
+/** Token suggestions for the allow list (the payment rail settles USDC). */
+export const KNOWN_TOKENS = ["USDC", "USDT"];

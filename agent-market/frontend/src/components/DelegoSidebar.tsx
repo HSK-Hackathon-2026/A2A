@@ -36,7 +36,7 @@ export function DelegoSidebar({
   onCloseDrawer: () => void;
 }) {
   const { user, balance, loading, logout } = useAuth();
-  const { system } = useSystem();
+  const { system, envLabel, envTitle } = useSystem();
   const toast = useToast();
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
@@ -59,12 +59,14 @@ export function DelegoSidebar({
       <div className="dg-side-top">
         <Link to={DELEGO.home} className="dg-side-brand" aria-label="Delego home" title={rail ? "Delego" : undefined}>
           <DelegoMark size={28} />
-          <span className="dg-side-name">Delego</span>
-          {system && (
-            <span className="brand-env dg-side-env" title={`HSP ${system.hsp.mode}`}>
-              {system.hsp.mode === "sandbox" ? "SANDBOX" : system.hsp.mode.toUpperCase()}
-            </span>
-          )}
+          <span className="dg-side-brand-text">
+            <span className="dg-side-name">Delego</span>
+            {system && (
+              <span className="brand-env dg-side-env" title={envTitle}>
+                {envLabel}
+              </span>
+            )}
+          </span>
         </Link>
         {canFold && (
           <button type="button" className="dg-side-icon dg-side-fold" onClick={onFold} aria-label={rail ? "Expand sidebar" : "Collapse sidebar"} title={rail ? "Expand sidebar" : "Collapse sidebar"}>

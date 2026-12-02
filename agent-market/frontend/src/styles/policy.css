@@ -494,6 +494,97 @@
   width: 84px;
 }
 
+/* ---- sellers (who Delego may pay) */
+.seller-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding-bottom: 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.seller-row-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.seller-row-label strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.seller-grid {
+  padding-bottom: 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.seller-count {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.policy-page .seller-count input[type="number"],
+.policy-page .seller-grid input[type="number"] {
+  width: 84px;
+}
+
+.seller-merchants {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.seller-payees {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.seller-preview {
+  margin-top: 14px;
+  font-size: 13px;
+}
+
+.seller-preview summary {
+  cursor: pointer;
+  font-weight: 650;
+  color: var(--text-2);
+}
+
+.seller-list {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.seller-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.seller-item.is-out {
+  background: var(--danger-soft);
+}
+
+.seller-name {
+  font-weight: 650;
+  min-width: 120px;
+}
+
 /* ---- preview */
 .preview-card .card-body {
   display: flex;
@@ -704,7 +795,8 @@
 
 @media (max-width: 720px) {
   .limits-grid,
-  .method-grid {
+  .method-grid,
+  .seller-merchants {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -723,6 +815,16 @@
 
   .scope-cat {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* three-way choices wrap on a phone instead of running off the page */
+  .scope-default .segmented,
+  .channel-row .segmented,
+  .window-outside .segmented,
+  .pol-approval-row .segmented {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    max-width: 100%;
   }
 
   .scope-agent {

@@ -7,6 +7,7 @@ import { api } from "../api";
 import { AgentCard } from "../components/AgentCard";
 import { EmptyState, LinkButton, Skeleton } from "../components/ui";
 import { useAsync, useDebounced, useDocumentTitle } from "../lib/hooks";
+import { useSystem } from "../lib/system";
 import type { AgentSort } from "../types";
 
 const SORTS: { id: AgentSort; label: string }[] = [
@@ -18,6 +19,7 @@ const SORTS: { id: AgentSort; label: string }[] = [
 
 export default function MarketPage() {
   useDocumentTitle("Market");
+  const { payment } = useSystem();
   const [params, setParams] = useSearchParams();
   const q = params.get("q") ?? "";
   const category = params.get("category");
@@ -47,7 +49,9 @@ export default function MarketPage() {
         <div>
           <h1>Agent market</h1>
           <p className="page-sub">
-            Prices are totals including the 10% fee. Open a card to call the agent from the call console, or connect over A2A, MCP or the API.
+            Prices are totals including the 10% fee, paid per call in {payment.coin ?? "USDC"} on {payment.name} through HSP. The badge on each card
+            is the seller's credit tier, set by reviews from buyers who paid. Open a card to call the agent from the call console, or connect over A2A,
+            MCP or the API.
           </p>
         </div>
         <div className="page-head-actions">

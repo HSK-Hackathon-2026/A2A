@@ -1,28 +1,29 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
-import { api, errorMessage } from "../api";
+import { ApiError, api, errorMessage } from "../api";
 import { AgentIcon } from "../components/AgentCard";
 import { CallOutcome } from "../components/CallOutcome";
 import { CodeViewer } from "../components/CodeEditor";
-import { Hash } from "../components/Hash";
+import { AddressHash, Hash, OrderId } from "../components/Hash";
 import { JsonEditor, parseJsonObject } from "../components/JsonEditor";
 import { Money } from "../components/Money";
 import { PaymentRail, PaymentStepper, deriveSteps, type ApprovalHandler } from "../components/PaymentStepper";
 import { PriceTable } from "../components/PriceTable";
 import { ReviewForm, ReviewList } from "../components/Reviews";
 import { JsonBlock } from "../components/ResultView";
-import { InvocationStatusBadge, KindBadge } from "../components/StatusBadge";
+import { HspStatusBadge, InvocationStatusBadge, KindBadge, CLIENT_LABEL } from "../components/StatusBadge";
 import { TierBadge, holdText } from "../components/TierBadge";
-import { Alert, Badge, Button, Card, CopyButton, EmptyState, Field, KV, LinkButton, PageLoader } from "../components/ui";
+import { Alert, Badge, Button, Card, CopyButton, EmptyState, Field, KV, LinkButton, PageLoader, Segmented } from "../components/ui";
 import { useAuth } from "../lib/auth";
 import { useCallJob } from "../lib/callJob";
+import { networkName } from "../lib/chain";
 import { formatCount, formatDateTime, formatMs, formatPercent, prettyJson, skillToolName, timeAgo } from "../lib/format";
 import { useAsync, useDebounced, useDocumentTitle } from "../lib/hooks";
 import { fromMicro, maxTotal, toMicro } from "../lib/pricing";
 import { DELEGO } from "../lib/service";
 import { useSystem } from "../lib/system";
 import { useToast } from "../lib/toast";
-import type { AgentDetail, Credit, CreditExcluded, Pricing, Quote, Review } from "../types";
+import type { AgentDetail, CallJob, Credit, CreditExcluded, HspOrder, Pricing, Quote, RailError, Review } from "../types";
 
 /** Every AgentPort agent is an A2A agent: its card, its JSON-RPC endpoint, and who can delegate to it. */
 function A2aPanel({ agent }: { agent: AgentDetail }) {
@@ -30,7 +31,7 @@ function A2aPanel({ agent }: { agent: AgentDetail }) {
   const endpoint = `${publicUrl}/a2a/agents/${agent.id}`;
   const card = `${endpoint}/.well-known/agent-card.json`;
   return (
-    <Card title="A2A agent" subtitle="Delegate to this agent directly over A2A · payment via the A2A x402 extension (MandatePay · HSP)">
+    <Card title="A2A agent" subtitle="Delegate to this agent directly over A2A · paid per task through MandatePay on the HSP rail">
       <dl className="kv-grid">
         <KV label="Agent Card">
           <span className="a2a-url">
@@ -47,7 +48,10 @@ function A2aPanel({ agent }: { agent: AgentDetail }) {
           </span>
         </KV>
         <KV label="Flow">
-          <span className="small">message/send → input-required (payment-required) → payment → payment-submitted → completed</span>
+          <span className="small">
+            message/send → input-required (payment-required · HSP order) → pre-signature checks · EIP-3009 signature · HSP settles →
+            payment-submitted → completed
+          </span>
         </KV>
       </dl>
       <p className="small muted">
@@ -92,6 +96,268 @@ function ceilingMicro(credit: Credit | null | undefined): number | null {
   return toMicro(credit.max_price_usd);
 }
 
+const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
+
+function railError(e: unknown): RailError | null {
+  return e instanceof ApiError && e.detail && typeof e.detail === "object" && "error" in e.detail ? (e.detail as RailError) : null;
+}
+
+/** Self-custody payment as a call job, so the console shows it like any other call (`CallOutcome`). */
+function selfPayJob(order: HspOrder, patch: Partial<CallJob>): CallJob {
+  return {
+    id: order.invocation_id,
+    user_id: "",
+    status: "running",
+    events: [],
+    created_at: "",
+    agent_id: order.agent.id,
+    invocation_id: order.invocation_id,
+    quote: order.quote,
+    ...patch,
+  };
+}
+
+/**
+ * "Pay from your own wallet": the market opens the HSP order bound to the buyer's wallet (POST …/hsp-order), the
+ * buyer pays it outside the browser with its own key (`scripts/hsp-mcp-pay.py`, or HSP's checkout page), then asks
+ * for the result (POST /api/v1/invocations/{id}/redeem). The market runs the agent only once HSP reports exactly
+ * this payment; asking again never pays again.
+ */
+function SelfPayFlow({
+  agent,
+  input,
+  disabled,
+  onFinished,
+  onReviewed,
+}: {
+  agent: AgentDetail;
+  input: Record<string, unknown> | null;
+  disabled: boolean;
+  onFinished: () => void;
+  onReviewed?: () => void;
+}) {
+  const { wallet } = useAuth();
+  const toast = useToast();
+  const bound = wallet?.paying_wallet && wallet.paying_wallet.toLowerCase() !== wallet.address.toLowerCase() ? wallet.paying_wallet : null;
+  const custodialBound = !!wallet?.paying_wallet && !bound;
+  const [payer, setPayer] = useState(bound ?? "");
+  const [order, setOrder] = useState<HspOrder | null>(null);
+  const [ordering, setOrdering] = useState(false);
+  const [orderError, setOrderError] = useState<{ message: string; rail: RailError | null } | null>(null);
+  const [job, setJob] = useState<CallJob | null>(null);
+  const [pending, setPending] = useState<{ status: string | null; message: string | null; at: string } | null>(null);
+  const [redeeming, setRedeeming] = useState(false);
+
+  // the wallet view arrives after the first render: fill in the bound wallet once it is known
+  useEffect(() => {
+    if (bound) setPayer((p) => p || bound);
+  }, [bound]);
+
+  const payerValid = ADDRESS_RE.test(payer.trim());
+  const open = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!input || !payerValid || ordering) return;
+    setOrdering(true);
+    setOrderError(null);
+    setOrder(null);
+    setJob(null);
+    setPending(null);
+    try {
+      const o = await api.hspOrder(agent.id, input, payer.trim());
+      setOrder(o);
+      toast.success("HSP order opened — pay it from your wallet");
+    } catch (err) {
+      setOrderError({ message: errorMessage(err), rail: railError(err) });
+    } finally {
+      setOrdering(false);
+    }
+  };
+
+  const redeem = async () => {
+    if (!order) return;
+    setRedeeming(true);
+    try {
+      const r = await api.redeem(order.invocation_id);
+      setPending(null);
+      setJob(selfPayJob(order, { status: "succeeded", result: r.result, receipt: r.receipt, duration_ms: r.duration_ms, quote: r.quote ?? order.quote }));
+      toast.success(`Payment confirmed · paid $${r.receipt?.amount ?? order.amount_usd}`);
+      onFinished();
+    } catch (err) {
+      const re = railError(err);
+      if (re?.error === "payment_not_confirmed" || re?.error === "hsp_unreachable") {
+        // not paid yet, or HSP has not confirmed it, or HSP could not be asked: the order stands, ask again later
+        setPending({ status: re.hsp_status ?? null, message: re.message ?? null, at: new Date().toISOString() });
+        toast.info(re.hsp_status ? `HSP has not confirmed it yet (${re.hsp_status})` : "HSP has not confirmed the payment yet");
+      } else if (re?.error === "agent_failed") {
+        setJob(selfPayJob(order, { status: "agent_failed", error: re.message ?? null, refund: re.refund ?? null, receipt: re.receipt ?? null }));
+        onFinished();
+      } else {
+        setJob(
+          selfPayJob(order, { status: "error", code: re?.error ?? null, error: errorMessage(err), refund: re?.refund ?? null, receipt: re?.receipt ?? null }),
+        );
+        onFinished();
+      }
+    } finally {
+      setRedeeming(false);
+    }
+  };
+
+  const reset = () => {
+    setOrder(null);
+    setJob(null);
+    setPending(null);
+    setOrderError(null);
+  };
+
+  const command = order?.pay_with ? `${order.pay_with} --key-file <your key file>` : null;
+  const done = !!job;
+
+  return (
+    <div className="selfpay">
+      <ol className="selfpay-steps" aria-label="Paying from your own wallet">
+        <li className={order ? "is-done" : "is-next"}>Open the HSP order</li>
+        <li className={job?.status === "succeeded" ? "is-done" : order && !done ? "is-next" : undefined}>Pay it from your wallet</li>
+        <li className={job?.status === "succeeded" ? "is-done" : undefined}>Check payment and get the result</li>
+      </ol>
+
+      {!order && (
+        <form className="selfpay-form" onSubmit={open}>
+          <Field
+            label="Paying wallet address"
+            htmlFor="selfpay-payer"
+            error={payer.trim() !== "" && !payerValid ? "Enter a 0x address (40 hex digits)" : undefined}
+            hint={
+              bound
+                ? "This account pays HSP orders from this wallet. An account pays from one wallet only."
+                : custodialBound
+                  ? "This account already pays from its account wallet. An account pays from one wallet only, so an order for another wallet is refused."
+                  : "The first order binds this wallet to your account: later orders must come from the same wallet."
+            }
+          >
+            <input
+              id="selfpay-payer"
+              className="mono-sm"
+              value={payer}
+              onChange={(e) => setPayer(e.target.value)}
+              placeholder="0x…"
+              spellCheck={false}
+              autoComplete="off"
+            />
+          </Field>
+          <div className="console-actions">
+            <Button type="submit" icon="🧾" loading={ordering} disabled={disabled || !input || !payerValid}>
+              Open HSP order
+            </Button>
+          </div>
+          {orderError && (
+            <Alert tone="danger" title="HSP order not opened, so nothing was paid">
+              <p>{orderError.message}</p>
+              {orderError.rail?.bound_payer && (
+                <p className="small">
+                  This account pays from <AddressHash address={orderError.rail.bound_payer} label="Bound paying wallet" />.
+                </p>
+              )}
+            </Alert>
+          )}
+        </form>
+      )}
+
+      {order && (
+        <div className="selfpay-order">
+          <div className="console-flow-head">
+            <span>HSP order</span>
+            <button type="button" className="link-btn" onClick={reset} disabled={redeeming}>
+              New order
+            </button>
+          </div>
+          <dl className="kv-grid kv-compact">
+            <KV label="Amount">
+              <Money value={order.amount_usd} strong /> <span className="muted">{order.coin}</span>
+            </KV>
+            <KV label="HSP order">
+              <OrderId flowId={order.flow_id} />
+            </KV>
+            <KV label="Call ID">
+              <Hash value={order.invocation_id} label="Call ID" head={8} tail={4} />
+            </KV>
+            <KV label="Merchant">{order.merchant_name}</KV>
+            <KV label="Pay to">
+              <AddressHash address={order.pay_to} chain={order.chain_id} label="Pay-to address" />
+            </KV>
+            <KV label="Paying wallet">
+              <AddressHash address={order.payer} chain={order.chain_id} label="Paying wallet" />
+            </KV>
+            <KV label="Network">
+              {order.coin} on {networkName(order.network)} <span className="muted">(chain {order.chain_id})</span>
+            </KV>
+            <KV label="Token">
+              <AddressHash address={order.token} chain={order.chain_id} label="Token contract" />
+            </KV>
+            <KV label="Expires">
+              {order.expires_at ? (
+                <>
+                  {formatDateTime(order.expires_at)} <span className="muted small">· {timeAgo(order.expires_at)}</span>
+                </>
+              ) : (
+                "—"
+              )}
+            </KV>
+            <KV label="Released at">
+              <code className="mono-sm">{order.confirmation}</code>
+            </KV>
+          </dl>
+          <p className="small">
+            Pay this order from <AddressHash address={order.payer} chain={order.chain_id} label="Paying wallet" /> only. Your wallet runs the
+            pre-signature checks, signs an EIP-3009 authorization for exactly this order, and HSP settles it on {networkName(order.network)}.
+          </p>
+          {command && (
+            <div className="snippet-wrap">
+              <p className="small muted snippet-hint">Pay it with the command-line payer (your key never leaves your machine):</p>
+              <div className="snippet">
+                <pre className="json-block snippet-code">{command}</pre>
+                <div className="snippet-copy">
+                  <CopyButton text={command} />
+                </div>
+              </div>
+            </div>
+          )}
+          <div className="console-actions">
+            {order.payment_url && (
+              <a className="btn btn-secondary btn-md" href={order.payment_url} target="_blank" rel="noopener noreferrer">
+                Open the order on HSP ↗
+              </a>
+            )}
+            {!done && (
+              <Button icon="↻" loading={redeeming} onClick={() => void redeem()}>
+                Check payment and get the result
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {pending && !job && (
+        <Alert tone="warning" title="HSP has not confirmed a payment for this order yet">
+          <p>
+            {pending.status ? (
+              <>
+                HSP status <HspStatusBadge status={pending.status} />.{" "}
+              </>
+            ) : null}
+            If you have paid, check again in a moment — the market runs the agent once HSP confirms. If not, pay the order first. Checking never pays.
+          </p>
+          {pending.message && <p className="muted small">{pending.message}</p>}
+          <p className="muted small">Last checked {timeAgo(pending.at)}</p>
+        </Alert>
+      )}
+      {job && <CallOutcome job={job} />}
+      {job?.status === "succeeded" && job.invocation_id && (
+        <ReviewForm key={job.invocation_id} invocationId={job.invocation_id} onSubmitted={() => onReviewed?.()} />
+      )}
+    </div>
+  );
+}
+
 function TryConsole({
   agent,
   onFinished,
@@ -112,6 +378,7 @@ function TryConsole({
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [quoting, setQuoting] = useState(false);
   const [quoteNonce, setQuoteNonce] = useState(0);
+  const [payMode, setPayMode] = useState<"account" | "own">("account");
   const parsed = useMemo(() => parseJsonObject(text), [text]);
   const debouncedText = useDebounced(text, 450);
 
@@ -120,7 +387,9 @@ function TryConsole({
     onFinished();
     if (job.status === "succeeded") toast.success(`Call succeeded · paid $${job.receipt?.amount ?? "?"}`);
     else if (job.status === "blocked") toast.error("Spend Guard blocked the payment");
-    else if (job.status === "agent_failed") toast.error("Agent run failed — refunded automatically");
+    else if (job.status === "agent_failed")
+      toast.error(job.refund?.status === "manual" ? "Agent run failed — the operator refunds the payment" : "Agent run failed — the payment is refunded");
+    else if (job.status === "payment_unconfirmed") toast.info("HSP has not confirmed the payment yet — collect the result in a moment");
   });
 
   useEffect(() => {
@@ -186,7 +455,20 @@ function TryConsole({
           <span aria-hidden="true">⚡</span> Call console
         </>
       }
-      subtitle="Edit the input and the quote updates automatically. Payment comes from your account wallet, passes the spend policy and runs over HSP."
+      subtitle="Edit the input and the quote updates automatically. Each call opens an HSP order; your wallet pays it after the pre-signature checks and your spend policy, and HSP settles it on chain."
+      actions={
+        user ? (
+          <Segmented
+            label="Pay from"
+            value={payMode}
+            onChange={setPayMode}
+            options={[
+              { id: "account", label: "Account wallet" },
+              { id: "own", label: "Your own wallet" },
+            ]}
+          />
+        ) : undefined
+      }
     >
       <Field label="Input (JSON)" htmlFor="console-input">
         <JsonEditor id="console-input" value={text} onChange={setText} rows={7} label="Call input JSON" />
@@ -239,10 +521,11 @@ function TryConsole({
         )}
       </div>
 
+      {payMode === "account" && (
       <Field
         label="Max price (optional)"
         htmlFor="console-max"
-        hint="No payment is made if the quote exceeds this amount (client price cap)."
+        hint="No payment is made if the quote exceeds this amount."
         error={maxPriceInvalid ? "Enter a number (e.g. 0.05)" : undefined}
       >
         <div className="input-affix">
@@ -256,13 +539,27 @@ function TryConsole({
           />
         </div>
       </Field>
+      )}
 
+      {payMode === "own" && user ? (
+        <SelfPayFlow
+          agent={agent}
+          input={parsed}
+          disabled={quoteOverCap}
+          onFinished={() => {
+            void refreshWallet();
+            onFinished();
+          }}
+          onReviewed={onReviewed}
+        />
+      ) : (
+        <>
       <div className="console-actions">
         <Button variant="secondary" onClick={() => setQuoteNonce((n) => n + 1)} disabled={!parsed} loading={quoting}>
           Quote
         </Button>
         {user ? (
-          <Button onClick={pay} disabled={!parsed || maxPriceInvalid || call.running} loading={call.running} icon="⚡">
+          <Button onClick={pay} disabled={!parsed || maxPriceInvalid || quoteOverCap || call.running} loading={call.running} icon="⚡">
             {call.running ? "Paying and running…" : `Pay and call${quote ? ` · $${quote.total}` : ""}`}
           </Button>
         ) : (
@@ -293,9 +590,11 @@ function TryConsole({
               finalStatus={job?.status}
               onDecide={approvalHandler}
             />
-            {job && job.status !== "running" && <CallOutcome job={job} />}
+            {job && job.status !== "running" && (
+              <CallOutcome job={job} onCollect={() => void call.collect()} collecting={call.collecting} />
+            )}
             {job?.status === "succeeded" && job.invocation_id && (
-              <ReviewForm key={job.invocation_id} invocationId={job.invocation_id} onSubmitted={() => onReviewed?.()} />
+              <ReviewForm key={job.invocation_id} invocationId={job.invocation_id} onSubmitted={() => onReviewed?.()} custodial />
             )}
           </>
         ) : (
@@ -305,6 +604,8 @@ function TryConsole({
           </div>
         )}
       </div>
+        </>
+      )}
     </Card>
   );
 }
@@ -605,7 +906,7 @@ export default function AgentPage() {
           <Card title="Price list" subtitle={pricingExplain(a.pricing)}>
             <PriceTable rows={a.price_list} caption={`${a.name} price list`} highlight={activeTier} />
             <p className="muted small">
-              The {Math.round(Number(a.fee_rate) * 100)}% platform fee is charged as a separate line item in the HSP Cart Mandate.
+              The {Math.round(Number(a.fee_rate) * 100)}% platform fee is included in the HSP order total (one payment per call).
             </p>
           </Card>
           {a.credit && <CreditPanel agent={a} credit={a.credit} />}
@@ -681,7 +982,7 @@ export default function AgentPage() {
             </KV>
           </dl>
           <div className="invoke-url">
-            <span className="muted small">x402 endpoint</span>
+            <span className="muted small">HTTP endpoint (402 · HSP order)</span>
             <code className="mono-sm">POST {a.invoke_url}</code>
             <CopyButton text={a.invoke_url} label="Copy URL" />
           </div>
@@ -746,7 +1047,7 @@ export default function AgentPage() {
                       </td>
                       <td className="num">{formatMs(r.duration_ms)}</td>
                       <td>
-                        <Badge>{r.client ?? "api"}</Badge>
+                        <Badge>{CLIENT_LABEL[r.client ?? "api"] ?? r.client}</Badge>
                       </td>
                     </tr>
                   ))}

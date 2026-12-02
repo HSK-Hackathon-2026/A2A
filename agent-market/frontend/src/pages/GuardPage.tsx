@@ -52,6 +52,37 @@ function countResults(list: GuardDecision[]) {
   return c;
 }
 
+// ------------------------------------------------------------------ signature state
+/** One live signature per wallet: while an earlier EIP-3009 authorization could still be used, the guard signs
+ *  nothing new (SIGNATURE_OUTSTANDING); payments HSP has not confirmed keep their spend reserved. */
+function SignatureState({ overview, onOpenDecisions }: { overview: GuardOverview | null; onOpenDecisions: () => void }) {
+  const wait = overview?.stats.signature_wait_sec ?? overview?.wallet.signature_wait_sec ?? 0;
+  const open = overview?.stats.unconfirmed ?? 0;
+  if (!overview || (!(wait && wait > 0) && !open)) return null;
+  const mins = wait && wait > 0 ? Math.max(1, Math.ceil(wait / 60)) : 0;
+  return (
+    <Alert tone="warning" title={wait && wait > 0 ? "An earlier signature is still valid" : "Payments waiting for HSP"} className="g-sig-state">
+      <p>
+        {wait && wait > 0 && (
+          <>
+            This wallet's last EIP-3009 authorization can still be used for about {mins} {mins === 1 ? "minute" : "minutes"}. The guard signs
+            nothing new until the chain shows it used or it expires — new payments are refused with <code>SIGNATURE_OUTSTANDING</code> meanwhile.{" "}
+          </>
+        )}
+        {open > 0 && (
+          <>
+            {open} {open === 1 ? "payment is" : "payments are"} signed and submitted but not confirmed by HSP yet; the spend stays reserved and
+            nothing is paid twice.{" "}
+          </>
+        )}
+        <button type="button" className="link-btn" onClick={onOpenDecisions}>
+          Open the decision log →
+        </button>
+      </p>
+    </Alert>
+  );
+}
+
 // ------------------------------------------------------------------ overview
 function OverviewTab({
   overview,
@@ -83,7 +114,8 @@ function OverviewTab({
           <DecisionSplit allowed={s.allowed ?? 0} approvals={s.approvals ?? 0} blocked={s.blocked ?? 0} />
           <ol className="g-flow" aria-label="Guard decision flow">
             <li>
-              <strong>Allowed</strong> → EIP-712 signature with the custodied key → on-chain settlement through HSP Gateway
+              <strong>Allowed</strong> → HSP order read and pre-signature checks passed → EIP-3009 signature with the custodied key → HSP submits
+              and settles on chain
             </li>
             <li>
               <strong>Approval</strong> → waits unsigned → once a person approves, it is re-checked and signed (approved payments count as Allowed)
@@ -381,11 +413,13 @@ export default function GuardPage() {
           </h1>
           <p className="page-sub">
             The spend policy guard built into Delego. For every payment made for delegated tasks (and through the account wallet's other channels), it checks
-            limits, conversation budgets, merchants, expiry and frequency <strong>right before</strong> the wallet's EIP-712 signature, and refuses to sign on any violation.
+            reads the HSP order, runs the pre-signature checks (merchant, recipient, amount, token, typed data) and your policy (limits, conversation
+            budgets, seller rules, expiry, frequency) <strong>right before</strong> the wallet's EIP-3009 signature, and refuses to sign on any
+            violation.
           </p>
         </div>
         <div className="page-head-actions g-head-actions">
-          <GuardModeBadge mode={overview?.mode ?? system?.hsp.mode} embedded={overview?.embedded ?? system?.hsp.guard?.embedded} />
+          <GuardModeBadge embedded={overview?.embedded ?? system?.hsp.guard?.embedded} network={overview?.network?.name} />
           <LinkButton to={DELEGO.policy} size="sm" icon="🧭">
             Spend policy settings
           </LinkButton>
@@ -408,6 +442,8 @@ export default function GuardPage() {
           </Link>
         </p>
       )}
+
+      <SignatureState overview={overview} onOpenDecisions={() => patch({ tab: "decisions", decision: null })} />
 
       <Tabs<GuardTab>
         label="Spend Guard views"
@@ -441,9 +477,10 @@ export default function GuardPage() {
             <div className="stack">
               <Alert tone="warning" title="Human approval">
                 <p>
-                  Payments over the approval threshold wait here unsigned. If you <strong>approve</strong>, the guard re-checks the policy (and blocks on any
-                  other violation), signs with the custodied key and submits to HSP Gateway; if you <strong>reject</strong>, it ends without a signature. The chat
-                  agent cannot make this decision for you.
+                  Payments over the approval threshold wait here unsigned. If you <strong>approve</strong>, the guard reads the HSP order again, re-runs
+                  the checks and the policy (and blocks on any other violation), signs with the custodied key and submits to HSP; if you{" "}
+                  <strong>reject</strong>, it ends without a signature. An approval expires with its HSP order. The chat agent cannot make this decision
+                  for you.
                 </p>
               </Alert>
               <ApprovalInbox highlightId={approvalId} onOpenDecision={openDecision} onChanged={() => void ov.refresh()} />
@@ -487,7 +524,7 @@ export default function GuardPage() {
         </TabPanel>
       )}
 
-      <DecisionModal id={decisionId} onClose={() => patch({ decision: null })} gatewayUrl={overview?.gateway_url} showLogLink={tab !== "decisions"} />
+      <DecisionModal id={decisionId} onClose={() => patch({ decision: null })} showLogLink={tab !== "decisions"} />
     </div>
   );
 }

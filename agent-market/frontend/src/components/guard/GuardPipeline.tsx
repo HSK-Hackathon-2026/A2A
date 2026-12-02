@@ -1,4 +1,5 @@
-// Signing pipeline of one guard decision (request → policy check → signature → submission → on-chain)
+// Signing pipeline of one guard decision (HSP order → pre-signature checks · policy → signature → HSP submit →
+// on-chain)
 // and the HSP payment lifecycle track (required → … → finalized).
 import type { GuardDecision, PaymentHistoryEntry } from "../../types";
 import { cx } from "../ui";
@@ -17,7 +18,7 @@ const STEP_ICON: Record<StepState, string> = {
 export function GuardPipeline({ decision }: { decision: GuardDecision }) {
   const steps = guardSteps(decision);
   return (
-    <ol className="g-pipe" aria-label="Guard steps: request, policy check, signature, submission, on-chain">
+    <ol className="g-pipe" aria-label="Guard steps: HSP order, pre-signature checks and policy, signature, HSP submit, on-chain">
       {steps.map((s, i) => (
         <li key={s.key} className={cx("g-pipe-step", `is-${s.state}`)}>
           <span className="g-pipe-icon" aria-hidden="true">

@@ -11,10 +11,14 @@ The extension intercepts ``tools/call`` for priced tools and negotiates one of t
 ``x402``       the client did not advertise it → x402 v2 MCP-transport signalling (``isError`` result
                whose ``structuredContent`` is the ``PaymentRequired``); retries may carry
                ``_meta["x402/payment"]`` or ``_meta[...payment]``.
-``delegated``  an authenticated principal without the extension (e.g. Claude) → the backend pays from
-               the principal's custodied wallet through the spend-policy guard.
+``delegated``  an authenticated principal without the extension that names no paying wallet (e.g. Claude) → the
+               backend pays from the principal's custodial wallet through the Spend Guard.
 
-The backend owns pricing, Cart Mandate creation, payment verification/relay and execution.
+Paid orders need an account at the merchant (the principal) and the paying wallet's address: a client that pays
+itself names it in ``_meta[org.hsp2026/mandatepay/payer]``; without it, the account's custodial wallet pays.
+A client whose payer refuses an order says so with the same call and ``_meta[org.hsp2026/mandatepay/rejected] =
+<payment id>``: the merchant closes that order (it stops counting against the account's open orders).
+The backend owns pricing, the HSP order, the check of the payment with HSP and execution.
 """
 from __future__ import annotations
 
@@ -31,13 +35,16 @@ from .spec import (
     IDENTIFIER,
     META_DECISION,
     META_MAX_PRICE,
+    META_PAYER,
     META_RECEIPT,
     META_REFUND,
+    META_REJECTED,
     META_STATUS,
     MODE_DELEGATED,
     MODE_NATIVE,
     MODE_X402,
     PAYLOAD_TYPES,
+    RAIL,
     SCHEME,
     VERSION,
     X402_META_RESPONSE,
@@ -54,6 +61,8 @@ class PaidCall:
     payment: dict[str, Any] | None = None
     max_price_usd: str | None = None
     principal: Any = None
+    payer: str | None = None             # paying wallet the client named (None: the account's custodial wallet)
+    rejected: str | None = None          # payment id the client declared it will not pay: close that order
     ctx: Any = None                      # ServerRequestContext (headers, session, elicitation)
     supports_url_elicitation: bool = False
 
@@ -109,29 +118,47 @@ def request_headers(ctx: Any) -> dict[str, str]:
     return {k.lower(): v for k, v in dict(h).items()} if h else {}
 
 
-def default_settings(*, gateway: str | None = None, network: str = "hashkey-testnet", assets: list[str] | None = None,
+def default_settings(*, network: str | None = None, asset: str | None = None, chain_id: int | None = None,
                      delegated: bool = True) -> dict[str, Any]:
+    """The extension's server settings. ``network`` / ``asset`` / ``chain_id``: the rail's payment token."""
+    settlement: dict[str, Any] = {"rail": RAIL}
+    settlement.update({k: v for k, v in (("network", network), ("asset", asset), ("chainId", chain_id)) if v is not None})
     return {
         "version": VERSION, "schemes": [SCHEME], "payloads": list(PAYLOAD_TYPES),
         "modes": [MODE_NATIVE, MODE_X402] + ([MODE_DELEGATED] if delegated else []),
-        "settlement": {"rail": "HSP", "gateway": gateway, "network": network, "assets": assets or ["USDC"]},
+        "settlement": settlement,
+        "payer": {"metaKey": META_PAYER, "default": "the account's custodial wallet (delegated)"},
         "x402": {"version": 2, "metaKeys": ["x402/payment", X402_META_RESPONSE]},
-        "policy": {"guard": "spend-policy guard signs only after limits, allowed recipients and expiry pass"},
+        "policy": {"guard": "the payer signs only after the pre-signature checks and its spend policy pass"},
     }
 
 
 class MandatePayServer(Extension):
     identifier = IDENTIFIER
 
-    def __init__(self, backend: PaidToolBackend, *, settings: dict[str, Any] | None = None,
+    def __init__(self, backend: PaidToolBackend, *,
+                 settings: dict[str, Any] | Callable[[], dict[str, Any]] | None = None,
                  principal: PrincipalResolver | None = None, delegated: bool = True):
+        """``settings``: a dict, or a function that returns it when a client initializes (so values the server
+        learns after start-up, such as the receiving address, are current)."""
         self.backend = backend
-        self._settings = settings or default_settings(delegated=delegated)
+        self._source = settings or default_settings(delegated=delegated)
+        self._live: dict[str, Any] = {}
         self._principal = principal
         self.delegated = delegated
+        self.refresh_settings()
+
+    def refresh_settings(self) -> dict[str, Any]:
+        """Recompute the settings in place: the server advertises this same dict object to every client that
+        initializes, so the host calls this when a value may have changed (e.g. on ``initialize``)."""
+        fresh = self._source() if callable(self._source) else self._source
+        if fresh is not self._live:
+            self._live.clear()
+            self._live.update(fresh)
+        return self._live
 
     def settings(self) -> dict[str, Any]:
-        return self._settings
+        return self._live
 
     async def _resolve_principal(self, ctx: Any) -> Any:
         if self._principal is None:
@@ -147,16 +174,24 @@ class MandatePayServer(Extension):
         meta = dict(params.meta or {})
         payment = read_payment_meta(meta)
         principal = await self._resolve_principal(ctx)
-        native = client_extension_settings(ctx) is not None
+        payer = meta.get(META_PAYER)
+        payer = str(payer) if isinstance(payer, str) and payer else None
+        rejected = meta.get(META_REJECTED)
+        rejected = str(rejected) if isinstance(rejected, str) and rejected else None
+        advertised = client_extension_settings(ctx)
+        native = advertised is not None
+        if native and payer is None and isinstance(advertised, dict) and isinstance(advertised.get("payer"), str):
+            payer = advertised["payer"] or None   # a self-custody client names its wallet once, at initialize
         if native:
             mode = MODE_NATIVE
-        elif payment is None and principal is not None and self.delegated:
-            mode = MODE_DELEGATED
+        elif payment is None and payer is None and principal is not None and self.delegated:
+            mode = MODE_DELEGATED   # nobody else pays: the account's custodial wallet, through its Spend Guard
         else:
             mode = MODE_X402
         call = PaidCall(tool=params.name, arguments=dict(params.arguments or {}), mode=mode, payment=payment,
                         max_price_usd=(str(meta.get(META_MAX_PRICE)) if meta.get(META_MAX_PRICE) else None),
-                        principal=principal, ctx=ctx, supports_url_elicitation=client_supports_url_elicitation(ctx))
+                        principal=principal, payer=payer, rejected=rejected, ctx=ctx,
+                        supports_url_elicitation=client_supports_url_elicitation(ctx))
         outcome = await self.backend.call(call)
         return render_outcome(outcome, call)
 

@@ -1,13 +1,16 @@
-// Visualises the x402 / HSP payment flow of one paid call:
-// ① Cart Mandate (402) → ② spend policy check → ③ wallet signature (EIP-712) → ④ HSP Gateway on chain → ⑤ result received
+// Visualises the payment of one paid call on the HSP MCP rail:
+// ① HSP order (402) → ② pre-signature checks · spend policy → ③ wallet signature (EIP-3009) → ④ HSP submit · on-chain
+// → ⑤ redeem · result. The step ids (mandate, guard, sign, hsp, result) are historical; the labels carry the meaning.
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../api";
+import { networkName } from "../lib/chain";
 import { formatClock, formatDateTime } from "../lib/format";
 import { useToast } from "../lib/toast";
-import type { PaymentEvent, StepKey } from "../types";
+import type { PaymentEvent, PolicyCheck, StepKey } from "../types";
+import { BLOCK_KIND_TITLE, blockKindOf } from "./guard/decision";
 import { guardLink } from "./guard/links";
-import { Hash, TxHash } from "./Hash";
+import { AddressHash, Hash, OrderId, TxHash } from "./Hash";
 import { Money } from "./Money";
 import { CheckList, ViolationList } from "./PolicyChecks";
 import { HspStatusBadge } from "./StatusBadge";
@@ -20,35 +23,50 @@ export interface StepDef {
   desc: string;
 }
 
-export const PAYMENT_STEPS: StepDef[] = [
-  { key: "mandate", label: "Cart Mandate (402)", short: "402", desc: "The merchant returns HTTP 402 with a signed Cart Mandate" },
-  { key: "guard", label: "Spend policy check", short: "Policy", desc: "Spend Guard checks limits, recipient, expiry and the merchant signature" },
-  { key: "sign", label: "Wallet signature (EIP‑712)", short: "Sign", desc: "The custodial key signs the Payment Mandate (EIP-712)" },
-  { key: "hsp", label: "HSP Gateway on chain", short: "On chain", desc: "The Gateway verifies the signature and executes on chain" },
-  { key: "result", label: "Result received", short: "Result", desc: "Retries with the X-HSP-Payment header to get the result and receipt" },
-];
+/** The five labels, the same on every channel (the descriptions say how the channel carries each step). */
+export const STEP_LABELS: Record<StepKey, { label: string; short: string }> = {
+  mandate: { label: "HSP order", short: "Order" },
+  guard: { label: "Pre-signature checks · spend policy", short: "Checks" },
+  sign: { label: "Wallet signature", short: "Sign" },
+  hsp: { label: "HSP submit · on-chain", short: "On chain" },
+  result: { label: "Redeem · result", short: "Result" },
+};
 
-/** Same five steps as seen by an MCP client using the MandatePay extension (tools/call → payment-required → retry). */
-export const MCP_PAYMENT_STEPS: StepDef[] = [
-  { key: "mandate", label: "payment-required", short: "402", desc: "The server answers tools/call with x402 PaymentRequired + an HSP Cart Mandate" },
-  { key: "guard", label: "Spend Guard", short: "Guard", desc: "The guard checks limits, conversation budget, recipient and expiry before signing" },
-  { key: "sign", label: "Wallet signature (EIP‑712)", short: "Sign", desc: "If the policy passes, the custodial wallet signs the Payment Mandate (EIP-712)" },
-  { key: "hsp", label: "HSP on-chain settlement", short: "Settle", desc: "HSP Gateway verifies the signature and settles on chain" },
-  { key: "result", label: "Retry · receipt", short: "Result", desc: "Retries tools/call with the _meta payment proof to get the result and HSP receipt" },
-];
+function steps(desc: Record<StepKey, string>): StepDef[] {
+  return (Object.keys(STEP_LABELS) as StepKey[]).map((key) => ({ key, ...STEP_LABELS[key], desc: desc[key] }));
+}
 
-/** Same five steps for a task delegated over A2A (message/send → input-required + payment-required → payment-submitted). */
-export const A2A_PAYMENT_STEPS: StepDef[] = [
-  { key: "mandate", label: "payment-required", short: "402", desc: "The A2A task turns input-required with an x402 payment request (HSP Cart Mandate)" },
-  { key: "guard", label: "Spend Guard", short: "Guard", desc: "Delego's guard checks limits, conversation budget, recipient and expiry before signing" },
-  { key: "sign", label: "Wallet signature (EIP‑712)", short: "Sign", desc: "If the policy passes, the custodial wallet signs the Payment Mandate (EIP-712)" },
-  { key: "hsp", label: "HSP on-chain settlement", short: "Settle", desc: "HSP Gateway verifies the signature and settles on chain" },
-  { key: "result", label: "payment-submitted · result", short: "Result", desc: "Once payment proof reaches the same task, the agent runs and completes it with the result and receipt" },
-];
+/** Web console / HTTP: invoke answers 402 with the HSP order; the retry with X-HSP-Payment redeems it. */
+export const PAYMENT_STEPS: StepDef[] = steps({
+  mandate: "The market opens an HSP order for this call and answers HTTP 402 with it",
+  guard: "The Spend Guard reads the order at HSP and runs the pre-signature checks and your spend policy",
+  sign: "Your wallet signs an EIP-3009 authorization for exactly this order",
+  hsp: "HSP submits the payment and it settles on the payment chain",
+  result: "The market checks the payment with HSP, runs the agent once and returns the result and receipt",
+});
+
+/** MCP client with the MandatePay extension (tools/call → payment-required with the HSP order → retry). */
+export const MCP_PAYMENT_STEPS: StepDef[] = steps({
+  mandate: "The server answers tools/call with payment-required carrying the HSP order",
+  guard: "The Spend Guard reads the order at HSP and runs the pre-signature checks and the spend policy",
+  sign: "If everything passes, the wallet signs an EIP-3009 authorization for exactly this order",
+  hsp: "HSP submits the payment and it settles on the payment chain",
+  result: "Retries tools/call with the payment id; the market redeems it and returns the result and receipt",
+});
+
+/** Task delegated over A2A (message/send → input-required + payment-required → payment-submitted). */
+export const A2A_PAYMENT_STEPS: StepDef[] = steps({
+  mandate: "The A2A task turns input-required with payment-required carrying the HSP order",
+  guard: "Delego's Spend Guard reads the order at HSP and runs the pre-signature checks and the spend policy",
+  sign: "If everything passes, the wallet signs an EIP-3009 authorization for exactly this order",
+  hsp: "HSP submits the payment and it settles on the payment chain",
+  result: "payment-submitted reaches the same task; the market redeems it and the agent completes the task",
+});
 
 export type StepperVariant = "http" | "mcp" | "a2a";
 
-export type NodeState = "pending" | "active" | "done" | "blocked" | "approval" | "failed" | "skipped";
+/** `unconfirmed`: HSP has not confirmed the payment yet (the money may have moved; never pay again). */
+export type NodeState = "pending" | "active" | "done" | "blocked" | "approval" | "failed" | "skipped" | "unconfirmed";
 
 export interface StepView {
   key: StepKey;
@@ -68,6 +86,7 @@ const STATE_TEXT: Record<NodeState, string> = {
   approval: "Awaiting approval",
   failed: "Failed",
   skipped: "Skipped",
+  unconfirmed: "Not confirmed yet",
 };
 
 export function deriveSteps(
@@ -93,7 +112,8 @@ export function deriveSteps(
     }
   } else {
     for (const v of views) {
-      if (v.state === "active") v.state = finalStatus === "succeeded" ? "done" : "failed";
+      if (v.state === "active")
+        v.state = finalStatus === "succeeded" ? "done" : finalStatus === "payment_unconfirmed" ? "unconfirmed" : "failed";
       else if (v.state === "pending") v.state = "skipped";
     }
   }
@@ -112,6 +132,8 @@ function NodeGlyph({ state, index }: { state: NodeState; index: number }) {
       return <>⏸</>;
     case "skipped":
       return <>–</>;
+    case "unconfirmed":
+      return <>…</>;
     case "active":
       return <span className="rail-spin" />;
     default:
@@ -204,10 +226,15 @@ function ApprovalBox({ event, onDecide }: { event: PaymentEvent; onDecide?: Appr
   );
 }
 
+/** Title of a refusal before signing, from the step title and the codes that failed. */
+function blockedTitle(event: Pick<PaymentEvent, "title" | "violations">): string {
+  if (/price cap/i.test(event.title)) return "Over the client's max price — payment stopped";
+  if (/timed out/i.test(event.title)) return "Approval timed out — the wallet key did not sign";
+  if (/rejected/i.test(event.title)) return "A person rejected the payment — the wallet key did not sign";
+  return BLOCK_KIND_TITLE[blockKindOf(event.violations as PolicyCheck[] | null | undefined)];
+}
+
 function BlockedBox({ event }: { event: PaymentEvent }) {
-  // Matches the backend step titles; the Korean alternatives only cover older stored history.
-  const priceCap = /price cap|\uC0C1\uD55C/i.test(event.title);
-  const rejected = /rejected|\uAC70\uC808/i.test(event.title);
   return (
     <div className="flow-box flow-box-blocked" role="alert">
       <div className="flow-box-head">
@@ -215,13 +242,7 @@ function BlockedBox({ event }: { event: PaymentEvent }) {
           🛡️
         </span>
         <div>
-          <p className="flow-box-title">
-            {priceCap
-              ? "Client price cap exceeded — payment stopped"
-              : rejected
-                ? "A person rejected the payment — the wallet key did not sign"
-                : "Blocked before signing — the wallet key did not sign"}
-          </p>
+          <p className="flow-box-title">{blockedTitle(event)}</p>
           <p className="flow-box-text">{event.detail || event.title}</p>
         </div>
       </div>
@@ -263,10 +284,10 @@ function StepBody({
         return (
           <p className="step-note">
             {a2a
-              ? "A2A message/send → waiting for payment-required…"
+              ? "A2A message/send → waiting for payment-required with the HSP order…"
               : mcp
-                ? "tools/call → waiting for payment-required…"
-                : "Calling the merchant API → waiting for HTTP 402…"}
+                ? "tools/call → waiting for payment-required with the HSP order…"
+                : "Calling the market → waiting for HTTP 402 with the HSP order…"}
           </p>
         );
       return (
@@ -276,14 +297,14 @@ function StepBody({
               <Money value={e.amount} strong /> {e.token && <span className="muted">{e.token}</span>}
             </KV>
             <KV label="Merchant">{e.merchant ?? "—"}</KV>
-            <KV label="Network">{e.network ?? "—"}</KV>
-            <KV label="Cart Mandate">
-              <Hash value={e.cart_mandate_id} label="Cart Mandate ID" head={10} tail={4} />
+            <KV label="Network">{e.network ? networkName(e.network) : "—"}</KV>
+            <KV label="Pay to">
+              <AddressHash address={e.pay_to} chain={e.chain_id ?? "payment"} label="Receiving address" />
             </KV>
-            <KV label="HSP flow">
-              <TxHash hash={e.flow_id} flowId={e.flow_id} label="flow ID" />
+            <KV label="HSP order">
+              <OrderId flowId={e.flow_id} />
             </KV>
-            <KV label="Expires">{formatDateTime(e.cart_expiry)}</KV>
+            <KV label="Expires">{formatDateTime(e.expires_at ?? e.cart_expiry)}</KV>
           </dl>
           {e.items && e.items.length > 0 && (
             <ul className="cart-items">
@@ -298,7 +319,8 @@ function StepBody({
         </>
       );
     case "guard":
-      if (view.state === "active") return <p className="step-note">Spend Guard is checking the policy rules…</p>;
+      if (view.state === "active")
+        return <p className="step-note">Reading the HSP order and running the pre-signature checks and your spend policy…</p>;
       if (view.state === "approval" && e)
         return hideBoxes ? (
           <p className="step-note warning-text">{e.detail ?? "Waiting for human approval"} — use the approval panel on the card</p>
@@ -313,60 +335,80 @@ function StepBody({
         ) : (
           <BlockedBox event={e} />
         );
+      if (view.state === "failed")
+        return <p className="step-note danger-text">{e?.detail ?? e?.title ?? "The payment could not be started"} — nothing was signed</p>;
       return (
         <>
-          <p className="step-note success-text">{e?.detail ?? "Policy check passed"}</p>
+          <p className="step-note success-text">{e?.detail ?? "Pre-signature checks and spend policy passed"}</p>
           {e?.checks && <CheckList checks={e.checks} />}
         </>
       );
     case "sign":
-      if (view.state === "active") return <p className="step-note">Signing the Payment Mandate with the custodial key…</p>;
+      if (view.state === "active") return <p className="step-note">Signing the EIP-3009 authorization for this order…</p>;
       return (
         <dl className="kv-grid">
-          <KV label="Payer wallet">
-            <Hash value={e?.payer} label="Payer address" />
+          <KV label="Paying wallet">
+            <AddressHash address={e?.payer} label="Payer address" />
           </KV>
-          <KV label="Mandate hash">
-            <Hash value={e?.mandate_hash} label="Mandate hash" head={10} tail={6} />
+          <KV label="Signed digest">
+            <Hash value={e?.mandate_hash} label="Signed digest" head={10} tail={6} />
           </KV>
-          <KV label="EIP-712 signature">
-            <code className="mono-sm">{e?.signature ?? "—"}</code>
-          </KV>
+          <KV label="Valid until">{formatDateTime(e?.valid_until)}</KV>
+          {e?.signature && (
+            <KV label="Signature">
+              <code className="mono-sm">{e.signature}</code>
+            </KV>
+          )}
         </dl>
       );
     case "hsp":
-      if (view.state === "active") return <p className="step-note">The Gateway is verifying the signature and executing the transaction…</p>;
+      if (view.state === "active") return <p className="step-note">HSP is submitting the payment and waiting for it on chain…</p>;
       if (view.state === "failed") return <p className="step-note danger-text">{e?.detail ?? "HSP payment failed"}</p>;
       return (
-        <dl className="kv-grid">
-          <KV label="HSP status">
-            <HspStatusBadge status={e?.hsp_status} />
-          </KV>
-          <KV label="Transaction">
-            <TxHash hash={e?.tx_hash} flowId={e?.flow_id} />
-          </KV>
-          <KV label="Block">{e?.block_number ?? "—"}</KV>
-        </dl>
+        <>
+          {view.state === "unconfirmed" && (
+            <p className="step-note warning-text">
+              {e?.detail ?? "HSP has not confirmed the payment yet"} — the money may have moved. Do not pay again.
+            </p>
+          )}
+          <dl className="kv-grid">
+            <KV label="HSP status">
+              <HspStatusBadge status={e?.hsp_status} />
+            </KV>
+            <KV label="Transaction">
+              <TxHash hash={e?.tx_hash} chain={e?.chain_id ?? "payment"} url={e?.explorer_url} />
+            </KV>
+            <KV label="HSP order">
+              <OrderId flowId={e?.flow_id} />
+            </KV>
+          </dl>
+        </>
       );
     case "result":
       if (view.state === "active")
         return (
           <p className="step-note">
             {a2a
-              ? "Sending payment-submitted (payment proof) to the same task → agent running…"
+              ? "Sending payment-submitted to the same task → the market redeems the payment → agent running…"
               : mcp
-                ? "Retrying tools/call with payment proof (_meta payment) → agent running…"
-                : "Payment confirmed → agent running… (retry with X-HSP-Payment)"}
+                ? "Retrying tools/call with the payment id → the market redeems the payment → agent running…"
+                : "Payment confirmed → the market redeems it → agent running…"}
+          </p>
+        );
+      if (view.state === "unconfirmed")
+        return (
+          <p className="step-note warning-text">
+            {e?.detail ?? "Result not collected yet"} — ask for the result again later; it is never paid twice
           </p>
         );
       if (view.state === "failed")
-        return <p className="step-note danger-text">{e?.title ?? "Result failed"} — the payment will be refunded automatically</p>;
+        return <p className="step-note danger-text">{e?.title ?? "Result failed"} — the payment is refunded (see the refund below)</p>;
       return (
         <p className="step-note success-text">
           {a2a
-            ? "Task completed · result artifact and HSP receipt (payment-completed) received"
+            ? "Task completed · result and receipt received"
             : mcp
-              ? "CallToolResult · result and HSP receipt (_meta) received"
+              ? "CallToolResult · result and receipt (_meta) received"
               : `HTTP ${e?.http_status ?? 200} · result and receipt received`}{" "}
           {e?.tx_hash && <TxHash hash={e.tx_hash} />}
         </p>
@@ -394,7 +436,7 @@ export function PaymentStepper({
   finalStatus?: string;
   compact?: boolean;
   onDecide?: ApprovalHandler;
-  /** "a2a" / "mcp": labels for an A2A task or MCP tools/call (MandatePay) instead of the HTTP 402 flow. */
+  /** "a2a" / "mcp": step descriptions for an A2A task or MCP tools/call (MandatePay) instead of HTTP 402. */
   variant?: StepperVariant;
   /** Do not render the built-in approval/blocked boxes (the caller shows its own). */
   hideBoxes?: boolean;

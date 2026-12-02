@@ -74,11 +74,11 @@ export function GuardKpis({
         icon="✓"
         tone="success"
         value={formatCount(n(stats.allowed))}
-        sub={
+        sub={`${
           n(stats.approved) > 0
             ? `Incl. ${formatCount(n(stats.approved))} after human approval · ${formatCount(n(stats.failed))} failed`
             : `${formatCount(n(stats.executed))} executed · ${formatCount(n(stats.failed))} failed`
-        }
+        }${n(stats.unconfirmed) > 0 ? ` · ${formatCount(n(stats.unconfirmed))} waiting for HSP` : ""}`}
         to={links.allow}
       />
       <Kpi

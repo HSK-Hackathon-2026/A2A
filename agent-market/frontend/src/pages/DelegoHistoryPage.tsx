@@ -1,5 +1,6 @@
-// Delego history: every task Delego delegated (agent, outcome, payment, HSP receipt, A2A task id, guard decision), the
-// requests other agents sent to Delego over A2A, and the guard decisions on Delego's payment channels.
+// Delego history: every task Delego delegated (agent, outcome, payment, HSP receipt with its explorer link, the review
+// Delego wrote, A2A task id, guard decision), the requests other agents sent to Delego over A2A, and the guard
+// decisions on Delego's payment channels.
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api";
@@ -7,8 +8,11 @@ import { mpStatusInfo } from "../components/chat/thread";
 import { DecisionModal } from "../components/guard/DecisionDetail";
 import { DecisionList } from "../components/guard/DecisionList";
 import { guardLink } from "../components/guard/links";
-import { TxHash } from "../components/Hash";
+import { OrderId, TxHash } from "../components/Hash";
 import { Money } from "../components/Money";
+import { OnchainState, ReviewSourceBadge, Stars } from "../components/Reviews";
+import { RefundBadge } from "../components/StatusBadge";
+import { REVIEW_STATUS } from "../components/chat/thread";
 import { Alert, Badge, Button, Card, EmptyState, LinkButton, PageLoader, Stat, Tabs } from "../components/ui";
 import { formatCount, formatDateTime, timeAgo } from "../lib/format";
 import { useDocumentTitle, usePolling } from "../lib/hooks";
@@ -61,6 +65,9 @@ export default function DelegoHistoryPage() {
         <Stat label="Delegated tasks" value={formatCount(st.delegations)} hint={`${formatCount(st.succeeded)} completed`} />
         <Stat label="Total paid" value={<Money value={st.paid_usd} strong />} hint="Based on HSP receipts" />
         <Stat label="Stopped by the guard" value={formatCount(st.blocked)} hint="Blocked or awaiting approval before signing" />
+        {(st.unconfirmed ?? 0) > 0 && (
+          <Stat label="Waiting for HSP" value={formatCount(st.unconfirmed ?? 0)} hint="Paid, not confirmed yet — never paid twice" tone="warning" />
+        )}
         <Stat label="Agents delegated to" value={formatCount(st.agents)} />
         <Stat label="Inbound A2A requests" value={formatCount(st.inbound)} hint={<Link to={DELEGO.connect}>Connect guide →</Link>} />
       </div>
@@ -77,7 +84,7 @@ export default function DelegoHistoryPage() {
       />
 
       {tab === "delegations" && (
-        <Card title="Delegated tasks" subtitle="Tasks delegated over A2A per conversation · status · payment · on-chain transaction">
+        <Card title="Delegated tasks" subtitle="Tasks delegated over A2A per conversation · status · payment · on-chain transaction · Delego's review">
           {data.items.length === 0 ? (
             <EmptyState
               icon="🤝"
@@ -97,6 +104,7 @@ export default function DelegoHistoryPage() {
                       Payment
                     </th>
                     <th scope="col">Transaction</th>
+                    <th scope="col">Review</th>
                     <th scope="col">A2A task</th>
                     <th scope="col">Guard</th>
                   </tr>
@@ -125,11 +133,15 @@ export default function DelegoHistoryPage() {
                         </td>
                         <td>
                           <Badge tone={s.tone}>{s.label}</Badge>
-                          {it.refunded && (
+                          {it.refunded ? (
                             <Badge tone="warning" className="dg-inline-badge">
                               Refunded
                             </Badge>
-                          )}
+                          ) : it.refund?.status ? (
+                            <span className="dg-inline-badge">
+                              <RefundBadge status={it.refund.status} />
+                            </span>
+                          ) : null}
                           {!it.amount_usd && (it.decision || it.error) && (
                             <span className="dg-args muted small" title={it.decision ?? it.error ?? ""}>
                               {it.decision ?? it.error}
@@ -137,7 +149,32 @@ export default function DelegoHistoryPage() {
                           )}
                         </td>
                         <td className="num">{it.amount_usd ? <Money value={it.amount_usd} /> : <span className="muted">—</span>}</td>
-                        <td>{it.tx_hash ? <TxHash hash={it.tx_hash} flowId={it.flow_id} /> : <span className="muted">—</span>}</td>
+                        <td>
+                          {it.tx_hash ? (
+                            <TxHash hash={it.tx_hash} chain={it.chain_id ?? "payment"} url={it.verify_url} />
+                          ) : it.flow_id ? (
+                            <span title="HSP order (no transaction seen yet)">
+                              <OrderId flowId={it.flow_id} />
+                            </span>
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </td>
+                        <td className="dg-review-cell">
+                          {it.review ? (
+                            <span className="dg-review" title={it.review.reason || undefined}>
+                              <Stars score={it.review.score} />
+                              <ReviewSourceBadge source={it.review.source} />
+                              {it.review.status !== "recorded" && REVIEW_STATUS[it.review.status] && (
+                                <Badge tone={REVIEW_STATUS[it.review.status].tone}>{REVIEW_STATUS[it.review.status].label}</Badge>
+                              )}
+                              <OnchainState onchain={it.review.onchain} />
+                              {it.review.reason && <span className="dg-args muted small">{it.review.reason}</span>}
+                            </span>
+                          ) : (
+                            <span className="muted">—</span>
+                          )}
+                        </td>
                         <td>
                           {it.task_id ? (
                             <code className="mono-sm" title="AgentPort A2A task id">

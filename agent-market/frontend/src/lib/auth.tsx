@@ -10,7 +10,7 @@ interface AuthState {
   /** The operator role: runs settlements and sees the whole ledger. */
   isAdmin: boolean;
   wallet: Wallet | null;
-  /** USDC balance of the custodied wallet (string decimal) */
+  /** USDC balance of the account wallet on the payment chain (string decimal; null when it could not be read) */
   balance: string | null;
   login: (username: string, password: string) => Promise<User>;
   signup: (username: string, password: string, displayName?: string) => Promise<User>;
@@ -108,7 +108,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       loading,
       isAdmin: user?.role === "admin",
       wallet,
-      balance: usdcBalance(wallet?.balances),
+      balance: usdcBalance(wallet?.balances, wallet?.network?.name),
       login,
       signup,
       logout,

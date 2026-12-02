@@ -1,7 +1,7 @@
 // Delego chat: Delego thinks with its LLM over the OpenAI-compatible Chat Completions API and delegates the
 // work it cannot do itself to AgentPort agents over A2A (agent cards from the registry → message/send →
-// input-required + x402 payment-required → spend-policy guard → EIP-712 signature → HSP settlement →
-// payment-submitted → completed task + receipt). This page sends each message as `POST /v1/chat/completions`
+// input-required + x402 payment-required carrying an HSP order → pre-signature checks + spend policy → EIP-3009
+// signature → HSP submit and on-chain confirmation → payment-submitted → completed task + receipt → Delego's review). This page sends each message as `POST /v1/chat/completions`
 // (model `delego/auto`, stream) and renders the SSE chunks: answer deltas + `mandatepay.event`s.
 // The spend-policy guard is built into Delego: the "Guard" inspector tab shows it live, the full console lives at
 // /delego/guard. Delego can only read the guard; policy changes and approvals are human-only.
@@ -50,7 +50,14 @@ const GUARD_POLL_HIDDEN_MS = 15000;
 /** chat events that change guard state (decisions, approvals, budgets) */
 const GUARD_EVENTS = new Set<ChatEvent["type"]>(["payment", "approval_required", "tool_result", "budget", "spend"]);
 
-const FLOW_STEPS = ["Find Agent Cards", "A2A message/send", "payment-required", "Spend Guard", "Signature · HSP settlement", "payment-submitted · result"];
+const FLOW_STEPS = [
+  "Find Agent Cards · seller tier",
+  "A2A message/send",
+  "payment-required · HSP order",
+  "Pre-signature checks · spend policy",
+  "Signature · HSP on chain",
+  "Result · review",
+];
 
 interface RunCtl {
   key: string;
@@ -659,6 +666,8 @@ export default function ChatPage() {
     if (liveSkill) {
       const last = liveSkill.payments[liveSkill.payments.length - 1];
       if (last?.step === "guard" && last.status === "approval") return "Waiting for human approval… (approve or reject in the card or the 🛡 Guard tab)";
+      if (last?.step === "hsp" && last.status === "unconfirmed")
+        return `${liveSkill.title ?? liveSkill.tool} · paid — waiting for HSP to confirm (Delego does not pay again)`;
       if (last) return `${liveSkill.title ?? liveSkill.tool} · ${STEP_NAMES[last.step] ?? last.step} — ${last.title}`;
       return `${liveSkill.title ?? liveSkill.tool} · sending A2A message/send…`;
     }
@@ -860,9 +869,10 @@ export default function ChatPage() {
                 <h2>What should Delego take care of?</h2>
                 <p>
                   Delego understands your request, and for work it cannot do itself (translation, images, search, summaries) it{" "}
-                  <strong>finds specialist AgentPort agents over A2A and delegates to them</strong>. For each delegation the agent sends an{" "}
-                  <strong>x402 payment request (HSP Cart Mandate)</strong>, and Delego pays only after its <strong>built-in Spend Guard</strong>{" "}
-                  checks the limits, conversation budget, merchant and expiry right before the wallet signs.
+                  <strong>finds specialist AgentPort agents over A2A and delegates to them</strong>, checking each seller's credit tier first. For
+                  each delegation the agent answers with an <strong>x402 payment request carrying an HSP order</strong>, and Delego pays only after
+                  its <strong>built-in Spend Guard</strong> has read the order at HSP and run the pre-signature checks and your spend policy (limits,
+                  conversation budget, seller rules) — then the wallet signs, HSP settles on chain, and Delego reviews the result.
                 </p>
                 <p className="chat-welcome-guard">
                   <span aria-hidden="true">🔒</span> Delego can only read the guard; only people can change the policy, approve payments or freeze
@@ -1004,8 +1014,8 @@ export default function ChatPage() {
           <p className="composer-note">
             {state.budget ? (
               <>
-                Conversation budget left <Money value={state.budget.remaining_usd} /> · delegation payments use A2A x402 (MandatePay) and are signed
-                only within the budget and spend policy.
+                Conversation budget left <Money value={state.budget.remaining_usd} /> · delegations are paid through HSP orders (A2A x402,
+                MandatePay) and signed only within the budget and spend policy.
               </>
             ) : sessionId ? (
               "Loading the conversation budget…"
@@ -1047,7 +1057,7 @@ export default function ChatPage() {
       )}
       {showInspector && !isWide && <div className="inspector-scrim" onClick={() => setInspector(false)} aria-hidden="true" />}
 
-      <DecisionModal id={openDecision} onClose={() => setOpenDecision(null)} gatewayUrl={guardOverview?.gateway_url} />
+      <DecisionModal id={openDecision} onClose={() => setOpenDecision(null)} />
       <PolicyModal
         open={policyOpen}
         onClose={() => setPolicyOpen(false)}

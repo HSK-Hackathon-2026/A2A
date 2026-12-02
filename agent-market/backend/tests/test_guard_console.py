@@ -5,7 +5,6 @@ import asyncio
 import time
 from pathlib import Path
 
-import pytest
 from conftest import TEAM, login
 
 STATE: dict = {}
@@ -193,8 +192,6 @@ def test_agent_answers_guard_questions_without_paying(stack):
     assert not any(e["type"] == "tool_call" for e in r["events"])
 
 
-@pytest.mark.skip(reason="C3/C4: Delego pays delegated A2A calls through MarketBackend, which still calls invoke "
-                         "without an account; the bindings move to the rail in layer C3")
 def test_chat_session_decisions_and_approval_from_guard(stack):
     c = login(stack["market"].url)
     s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.50", "title": "Guard approval"}).json()

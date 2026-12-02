@@ -1,4 +1,6 @@
 // Formatting helpers: money (up to 6 decimals), hashes, dates, durations.
+import type { Balance } from "../types";
+import { pickBalance } from "./chain";
 
 export function toNumber(v: unknown): number | null {
   if (v === null || v === undefined || v === "") return null;
@@ -85,11 +87,6 @@ export function formatMs(ms: number | null | undefined): string {
   return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
 }
 
-export function formatSeconds(sec: number): string {
-  if (sec < 60) return `${sec}s`;
-  return `${Math.floor(sec / 60)}m ${sec % 60}s`;
-}
-
 /** 90 → "1 min 30 s", 3600 → "1 h", 5400 → "1 h 30 min". */
 export function formatDuration(totalSec: number | null | undefined): string {
   if (totalSec === null || totalSec === undefined || !Number.isFinite(totalSec)) return "—";
@@ -126,8 +123,8 @@ export function skillToolName(agentId: string): string {
   return `skill_${agentId.replace(/-/g, "_")}`;
 }
 
-export function usdcBalance(balances: { coin: string; balance: string }[] | undefined | null): string | null {
-  if (!balances || balances.length === 0) return null;
-  const usdc = balances.find((b) => b.coin.toUpperCase() === "USDC") ?? balances[0];
-  return usdc.balance;
+/** Decimal USDC balance on the payment network (`network`: the wallet's network name), or null when unknown.
+ *  Balances are read from the chain: `{network, chain_id, token, contract, amount, raw}`. */
+export function usdcBalance(balances: Balance[] | undefined | null, network?: string | null): string | null {
+  return pickBalance(balances, network, "USDC")?.amount ?? null;
 }

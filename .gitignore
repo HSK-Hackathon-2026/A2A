@@ -19,3 +19,6 @@ node_modules/
 contracts/out/
 contracts/cache/
 logs/
+
+# data folders set aside by a migration (kept locally, never committed)
+**/data.*/

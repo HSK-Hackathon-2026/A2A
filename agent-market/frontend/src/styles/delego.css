@@ -623,6 +623,19 @@ html[data-service="delego"] .brand-mark {
   max-width: 420px;
 }
 
+/* history: the review Delego wrote for a purchase */
+.dg-review {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  max-width: 300px;
+}
+
+.dg-review .dg-args {
+  flex-basis: 100%;
+}
+
 .dg-connect-page .page-head h1 {
   display: inline-flex;
   align-items: center;
@@ -910,8 +923,31 @@ html[data-service="delego"] body {
   text-decoration: none;
 }
 
+/* name over the environment chip, so a long chip ("TESTNET · Sepolia") never squeezes the name */
+.dg-side-brand-text {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  line-height: 1.1;
+}
+
+.dg-side-name {
+  white-space: nowrap;
+}
+
 .dg-side-env {
-  font-size: 9.5px;
+  font-size: 9px;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dg-side.is-rail .dg-side-brand-text {
+  display: none;
 }
 
 .dg-side-icon {
@@ -1375,4 +1411,12 @@ html[data-service="delego"] body {
   .dg-ask {
     padding-top: 32px;
   }
+}
+
+/* registry chip: agent name with the seller's credit tier */
+.dg-agent-name {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }

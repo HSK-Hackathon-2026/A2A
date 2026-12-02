@@ -4,7 +4,6 @@ import time
 from decimal import Decimal
 
 import httpx
-import pytest
 from conftest import TEAM, login, usdc, wait_call
 
 
@@ -150,8 +149,6 @@ def test_settlement_pays_providers_on_chain(stack):
     assert usdc(stack, payout) == paid_before + Decimal(prov["amount"])  # on the payment chain, from the treasury
 
 
-@pytest.mark.skip(reason="C3/C4: Delego delegates over A2A through MarketBackend, which still calls invoke without "
-                         "an account; the bindings move to the rail in layer C3")
 def test_chat_fallback_buys_skill(stack):
     c = login(stack["market"].url)
     s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.50"}).json()

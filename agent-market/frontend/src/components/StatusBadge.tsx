@@ -4,11 +4,15 @@ import { Badge, type Tone } from "./ui";
 const CALL_STATUS: Record<CallStatus, { label: string; tone: Tone }> = {
   running: { label: "In progress", tone: "info" },
   succeeded: { label: "Succeeded", tone: "success" },
-  blocked: { label: "Blocked by guard", tone: "danger" },
+  blocked: { label: "Blocked before signing", tone: "danger" },
   approval_pending: { label: "Awaiting approval", tone: "warning" },
-  agent_failed: { label: "Failed · refunded", tone: "danger" },
-  price_exceeded: { label: "Price cap exceeded", tone: "danger" },
+  approval_timeout: { label: "Approval timed out", tone: "danger" },
+  // the refund may be automatic or left to the operator: the refund line says which
+  agent_failed: { label: "Agent failed", tone: "danger" },
+  price_exceeded: { label: "Over max price", tone: "danger" },
   payment_failed: { label: "Payment failed", tone: "danger" },
+  payment_unconfirmed: { label: "Waiting for HSP", tone: "warning" },
+  over_credit_cap: { label: "Over the seller's price ceiling", tone: "danger" },
   error: { label: "Error", tone: "danger" },
   free: { label: "Free", tone: "neutral" },
 };
@@ -33,6 +37,9 @@ const INVOCATION_STATUS: Record<string, { label: string; tone: Tone }> = {
   refunded: { label: "Refunded", tone: "warning" },
   refund_failed: { label: "Refund failed", tone: "danger" },
   payment_required: { label: "Awaiting payment", tone: "neutral" },
+  /** paid at HSP but nobody collected the result; the operator refunds it */
+  unredeemed: { label: "Paid · not collected", tone: "warning" },
+  expired: { label: "Order expired", tone: "neutral" },
 };
 
 export function InvocationStatusBadge({ status }: { status: string }) {
@@ -81,22 +88,6 @@ export function HspStatusBadge({ status }: { status: string | null | undefined }
   );
 }
 
-const EXECUTION: Record<string, { label: string; tone: Tone }> = {
-  executed: { label: "Executed", tone: "success" },
-  blocked: { label: "Signing blocked", tone: "danger" },
-  pending: { label: "Pending", tone: "warning" },
-  pending_approval: { label: "Awaiting approval", tone: "warning" },
-  rejected: { label: "Rejected", tone: "danger" },
-  failed: { label: "Failed", tone: "danger" },
-  not_executed: { label: "Not executed", tone: "neutral" },
-};
-
-export function ExecutionBadge({ status }: { status: string | null | undefined }) {
-  if (!status) return <span className="muted">—</span>;
-  const s = EXECUTION[status] ?? { label: status, tone: "neutral" as Tone };
-  return <Badge tone={s.tone}>{s.label}</Badge>;
-}
-
 const KIND: Record<AgentKind, { label: string; tone: Tone; title: string }> = {
   builtin: { label: "Built-in", tone: "accent", title: "Built-in market agent" },
   python: { label: "Python", tone: "info", title: "Uploaded Python code · runs in an isolated sandbox" },
@@ -112,12 +103,59 @@ export function KindBadge({ kind }: { kind: string }) {
   );
 }
 
+const SETTLEMENT_STATUS: Record<string, { label: string; tone: Tone }> = {
+  executed: { label: "Paid out", tone: "success" },
+  blocked: { label: "Blocked by guard", tone: "danger" },
+  failed: { label: "Failed · not sent", tone: "danger" },
+  rejected: { label: "Rejected", tone: "neutral" },
+  approval: { label: "Awaiting approval", tone: "warning" },
+  awaiting_approval: { label: "Awaiting approval", tone: "warning" },
+  /** sent; no receipt seen yet (never re-sent) */
+  unconfirmed: { label: "Sent · not confirmed", tone: "warning" },
+  /** the guard gave no answer: the operator checks and resolves it */
+  unknown: { label: "Outcome unknown", tone: "warning" },
+  manual: { label: "Left to the operator", tone: "warning" },
+};
+
+/** Settlement statuses the operator can resolve by hand (sent / not sent). */
+export const SETTLEMENT_OPEN = new Set(["approval", "unknown", "unconfirmed"]);
+
 export function SettlementBadge({ status }: { status: string }) {
-  const tone: Tone = status === "executed" ? "success" : status === "blocked" || status === "failed" ? "danger" : "warning";
-  const label = status === "executed" ? "Paid out" : status === "blocked" ? "Blocked by guard" : status === "failed" ? "Failed" : status;
+  const s = SETTLEMENT_STATUS[status] ?? { label: status, tone: "warning" as Tone };
   return (
-    <Badge tone={tone} dot>
-      {label}
+    <Badge tone={s.tone} dot title={status}>
+      {s.label}
     </Badge>
   );
 }
+
+export const REFUND_STATUS: Record<string, { label: string; tone: Tone }> = {
+  executed: { label: "Refunded automatically", tone: "success" },
+  unconfirmed: { label: "Refund sent · not confirmed", tone: "warning" },
+  approval: { label: "Refund awaiting approval", tone: "warning" },
+  /** the market holds no key for the receiving address (or no node): the operator refunds by hand */
+  manual: { label: "Refund handled by the operator", tone: "warning" },
+  failed: { label: "Refund failed", tone: "danger" },
+};
+
+export function refundStatusInfo(status: string | null | undefined): { label: string; tone: Tone } {
+  return REFUND_STATUS[status ?? ""] ?? { label: status ? `Refund ${status}` : "Refund", tone: "danger" };
+}
+
+export function RefundBadge({ status }: { status: string | null | undefined }) {
+  const s = refundStatusInfo(status);
+  return (
+    <Badge tone={s.tone} dot title={status ?? undefined}>
+      {s.label}
+    </Badge>
+  );
+}
+
+/** The channel a call came in through (`client` on invocation rows). */
+export const CLIENT_LABEL: Record<string, string> = {
+  web: "Web console",
+  a2a: "A2A",
+  mcp: "MCP",
+  openai: "OpenAI API",
+  api: "HTTP API",
+};

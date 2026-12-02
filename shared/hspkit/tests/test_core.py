@@ -1,7 +1,7 @@
 from datetime import timedelta
 
 import pytest
-from hspkit import es256k, hmac_auth, x402
+from hspkit import hmac_auth, x402
 from hspkit.canonical import canonical_json, fmt_amount, hash_canonical, to_units
 from hspkit.hsp_mcp_pay import cart_mandate
 from hspkit.hsp_status import meets_confirmation
@@ -21,18 +21,6 @@ def test_amount_helpers():
     assert to_units("0.11") == 110000
     with pytest.raises(ValueError):
         to_units("0.0000001")
-
-
-def test_es256k_roundtrip_and_low_s():
-    priv, pub = es256k.generate_keypair()
-    claims = es256k.merchant_claims("Shop", "ab" * 32)
-    tok = es256k.sign_jwt(claims, priv)
-    assert es256k.verify_jwt(tok, pub)["cart_hash"] == "ab" * 32
-    sig = es256k.b64url_decode(tok.split(".")[2])
-    assert int.from_bytes(sig[32:], "big") <= es256k.SECP256K1_N // 2
-    _, other = es256k.generate_keypair()
-    with pytest.raises(es256k.JwtError):
-        es256k.verify_jwt(tok, other)
 
 
 def test_hmac_signature_of_market_calls():

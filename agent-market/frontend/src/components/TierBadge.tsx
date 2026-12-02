@@ -12,11 +12,6 @@ const TIERS: Record<CreditTier, { label: string; help: string }> = {
   RESTRICTED: { label: "Restricted", help: "bad reviews from several buyers lowered the price ceiling" },
 };
 
-export function tierLabel(tier: string | null | undefined): string {
-  if (!tier) return "—";
-  return TIERS[tier.toUpperCase() as CreditTier]?.label ?? tier;
-}
-
 /** Payout hold of a tier as a value on its own: 0 h → paid at the next settlement. */
 export function holdText(hours: number | null | undefined): string {
   if (hours === null || hours === undefined) return "—";

@@ -1,32 +1,40 @@
-// One guard decision in full: why it was allowed / blocked / parked, what was signed and what happened on-chain.
+// One guard decision in full: why it was allowed / blocked / parked (pre-signature checks of the HSP order and the
+// spend policy, kept apart), what was signed (EIP-3009 digest, validity) and what HSP / the chain did with it.
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { delegoChat } from "../../lib/service";
 import { api } from "../../api";
-import { formatDateTime, timeAgo } from "../../lib/format";
+import { formatDateTime, formatUsd, timeAgo } from "../../lib/format";
 import { usePolling } from "../../lib/hooks";
-import { useSystem } from "../../lib/system";
+import { networkName } from "../../lib/chain";
+import { useSystem, type ChainRef } from "../../lib/system";
 import type { GuardDecision, PaymentHistoryEntry } from "../../types";
-import { Hash } from "../Hash";
+import { AddressHash, Hash, OrderId } from "../Hash";
 import { Money } from "../Money";
 import { DecisionBadge, HspStatusBadge } from "../StatusBadge";
 import { Alert, Badge, Button, KV, LinkButton, Modal, Spinner, cx } from "../ui";
 import {
+  BLOCK_KIND_TITLE,
+  blockKindOf,
   blockingViolations,
+  signatureLive,
+  splitChecks,
   channelLabelOf,
   checksOf,
   counterparty,
   decisionTitle,
   isAwaitingApproval,
   isBlocked,
-  isChainTx,
-  isGatewayPayment,
+  chainIdOf,
+  isHspPayment,
   isLive,
+  isTransferTx,
   refundsOf,
   str,
+  txHashOf,
   violationsOf,
 } from "./decision";
-import { ChannelBadge, ExecBadge, TxStatusBadge } from "./GuardBadges";
+import { ChannelBadge, ExecBadge, PayOutcomeBadge, TxStatusBadge } from "./GuardBadges";
 import { GuardCheckList, ViolationChips } from "./GuardCheckList";
 import { GuardPipeline, HspStatusTrack } from "./GuardPipeline";
 import { KIND_LABEL, PAYMENT_STATUS_LABEL, PURPOSE_LABEL, labelOf } from "./labels";
@@ -37,19 +45,24 @@ function isHttpUrl(v: string): boolean {
 }
 
 interface Links {
-  flowUrl: (flowId?: string | null) => string;
-  /** explorer JSON for a chain tx (sandbox only) */
-  txUrl: (hash: string) => string | undefined;
+  /** block-explorer page of a transaction on the payment chain (or `chain` when given) */
+  txUrl: (hash: string | null | undefined, chain?: ChainRef) => string | undefined;
 }
 
-function useExplorer(gatewayUrl?: string): Links {
+function useExplorer(): Links {
   const sys = useSystem();
-  const base = (gatewayUrl || sys.gatewayUrl).replace(/\/+$/, "");
-  const sandbox = (sys.system?.hsp.mode ?? "sandbox") === "sandbox";
-  return {
-    flowUrl: (flowId) => (flowId ? `${base}/flow/${encodeURIComponent(flowId)}` : `${base}/`),
-    txUrl: (hash) => (sandbox ? `${base}/sandbox/chain/txs/${encodeURIComponent(hash)}` : undefined),
-  };
+  return { txUrl: (hash, chain) => sys.txUrl(hash, chain ?? "payment") };
+}
+
+/** "in 12 min" / "3 min ago" for a deadline. */
+function untilText(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "";
+  const sec = Math.round((t - Date.now()) / 1000);
+  const abs = Math.abs(sec);
+  const span = abs >= 3600 ? `${Math.round(abs / 3600)} h` : abs >= 60 ? `${Math.round(abs / 60)} min` : `${abs} s`;
+  return sec >= 0 ? `in ${span}` : `${span} ago`;
 }
 
 function Section({ title, meta, children, className }: { title: ReactNode; meta?: ReactNode; children: ReactNode; className?: string }) {
@@ -72,25 +85,33 @@ function StateBanner({ d, onNavigate }: { d: GuardDecision; onNavigate?: () => v
   let extra: ReactNode = null;
   const summary = d.summary || null;
 
+  const transfer = d.kind === "transfer";
   if (isBlocked(d)) {
     const vs = blockingViolations(d);
     const all = vs.length ? vs : violationsOf(d);
-    tone = "danger";
-    icon = "⛔";
-    title = "Blocked at signing — not signed";
-    text = (
-      <>
-        Policy violations: {all.length}. The custodied key was not used and the{" "}
-        {d.kind === "transfer" ? "transfer authorization (EIP-3009)" : "Payment Mandate (EIP-712)"} was not signed. Nothing was submitted to{" "}
-        {d.kind === "transfer" ? "the chain" : "HSP Gateway"}.
-      </>
-    );
+    const kind = transfer ? "policy" : blockKindOf(all);
+    tone = kind === "signature" ? "warning" : "danger";
+    icon = kind === "signature" ? "⏸" : "⛔";
+    title = transfer ? "Blocked before signing — not signed" : BLOCK_KIND_TITLE[kind];
+    text =
+      kind === "signature" ? (
+        <>
+          One live signature per wallet: an earlier EIP-3009 authorization of this wallet could still be used, so the guard does not sign a
+          new one yet. This is not a policy setting — it clears by itself when the chain shows the earlier signature used or it expires.
+        </>
+      ) : (
+        <>
+          {all.length} failed {all.length === 1 ? "check" : "checks"}. The custodied key was not used and{" "}
+          {transfer ? "no transfer authorization (EIP-3009) was signed" : "no EIP-3009 authorization was signed for the HSP order"}. Nothing
+          was submitted to {transfer ? "the chain" : "HSP"}.
+        </>
+      );
     extra = all.length > 0 && <ViolationChips violations={all} max={8} />;
   } else if (isAwaitingApproval(d)) {
     tone = "warning";
     icon = "✋";
     title = "Waiting for human approval — not signed yet";
-    text = "This payment is over the approval threshold. Once a person approves, the guard re-checks the policy, then signs and submits. The chat agent cannot approve it.";
+    text = "This payment needs a person's approval. Once approved, the guard reads the HSP order again, re-runs the checks and the policy, then signs and submits. The chat agent cannot approve it.";
     extra = d.approval_id && (
       <Link className="ext-link" to={guardLink({ tab: "approvals", approval: d.approval_id })} onClick={onNavigate}>
         Handle it in the Approvals tab →
@@ -106,20 +127,49 @@ function StateBanner({ d, onNavigate }: { d: GuardDecision; onNavigate?: () => v
     icon = "⌛";
     title = "Approval timed out — not signed";
     text = "It was not approved in time, so no payment was made.";
+  } else if (d.execution_status === "unconfirmed") {
+    tone = "warning";
+    icon = "⏳";
+    title = transfer ? "Sent — waiting for the chain to confirm" : "Signed and submitted — waiting for HSP to confirm";
+    text = (
+      <>
+        {d.error ? `${d.error} ` : ""}The money may already have moved, so nothing is paid again. The spend stays reserved while the guard keeps
+        asking {transfer ? "the chain" : "HSP"}; it becomes executed or failed on its own.
+      </>
+    );
+  } else if (d.execution_status === "manual") {
+    tone = "warning";
+    icon = "🧾";
+    title = "Left to the operator — nothing sent";
+    text = d.error ?? "The guard could not send this transfer itself (no payment-chain node, or the token is not on the rail's chain). An operator sends it by hand.";
   } else if (d.execution_status === "failed") {
     tone = "danger";
     icon = "⚠️";
-    title = "Passed the policy, but execution failed";
-    text = d.error ?? "It was not executed by the Gateway or on chain. The reserved spend is released.";
+    title = "Passed the checks, but the payment failed";
+    text = (
+      <>
+        {d.error ?? (transfer ? "The transfer was not included on chain." : "HSP did not settle it.")}{" "}
+        {signatureLive(d)
+          ? "The signature is still valid, so the spend stays reserved until it expires unused."
+          : "The reserved spend is released once no signature of it can still be used."}
+      </>
+    );
   } else if (d.execution_status === "executing") {
     tone = "info";
     icon = "⏳";
-    title = "Policy passed — signing and submitting…";
+    title = transfer ? "Policy passed — signing and sending…" : "Checks passed — signing and submitting to HSP…";
   } else if (d.result === "allow") {
     tone = "success";
     icon = "✅";
-    title = d.signature ? "Policy passed — signed with the custodied key and submitted" : "Policy passed";
-    text = d.approval_id ? "Signed after human approval." : null;
+    title =
+      d.execution_status === "executed"
+        ? transfer
+          ? "Sent — included on chain"
+          : "Paid — HSP confirmed the payment on chain"
+        : d.signature || d.mandate_hash
+          ? "Checks passed — signed with the custodied key and submitted"
+          : "Checks passed";
+    text = d.replayed ? "Already paid for this batch: the earlier decision is shown, nothing was sent again." : d.approval_id ? "Signed after human approval." : null;
   } else {
     tone = "info";
     icon = "ℹ️";
@@ -158,10 +208,17 @@ function HistoryList({ history }: { history: PaymentHistoryEntry[] }) {
 
 function ExecutionSection({ d, links }: { d: GuardDecision; links: Links }) {
   const p = d.payment ?? null;
-  if (!d.signature && !p && !d.tx_hash && !d.error) return null;
+  if (!d.signature && !d.mandate_hash && !p && !d.tx_hash && !d.error) return null;
+  const chain: ChainRef = chainIdOf(d) ?? d.network ?? "payment";
   return (
     <Section title={d.kind === "transfer" ? "On-chain transfer" : "HSP payment"} meta={<ExecBadge status={d.execution_status} />}>
-      {isGatewayPayment(p) && (
+      {d.kind !== "transfer" && d.pay_outcome && (
+        <div className="g-inline">
+          <span className="muted small">HSP outcome</span> <PayOutcomeBadge outcome={d.pay_outcome} />
+          {d.wait_for && <span className="muted small">· needed {labelOf(PAYMENT_STATUS_LABEL, d.wait_for)}</span>}
+        </div>
+      )}
+      {isHspPayment(p) && (
         <>
           <div className="g-inline">
             <HspStatusBadge status={p.status} />
@@ -170,28 +227,35 @@ function ExecutionSection({ d, links }: { d: GuardDecision; links: Links }) {
           <HspStatusTrack status={p.status ?? ""} history={p.history} />
           <dl className="kv-grid kv-compact">
             <KV label="tx hash">
-              <Hash value={p.tx_signature ?? d.tx_hash} href={links.flowUrl(d.flow_id)} label="Transaction" head={10} tail={6} />
+              <Hash value={txHashOf(d)} href={d.explorer_url || links.txUrl(txHashOf(d), chain)} label="Transaction" head={10} tail={6} />
             </KV>
             {p.block_number != null && <KV label="Block">#{p.block_number}</KV>}
-            {(p.pay_amount || p.order_amount) && (
+            {(p.usd_amount || p.pay_amount || p.amount || p.order_amount) && (
               <KV label="Payment amount">
-                <Money value={p.pay_amount ?? p.order_amount} /> <span className="muted">{p.token ?? d.token ?? ""}</span>
+                <Money value={p.usd_amount ?? p.pay_amount ?? p.amount ?? p.order_amount} /> <span className="muted">{p.token ?? d.token ?? ""}</span>
               </KV>
             )}
+            {p.payer_address && (
+              <KV label="Paid from">
+                <AddressHash address={p.payer_address} chain={chain} label="Payer address" />
+              </KV>
+            )}
+            {p.to_pay_address && (
+              <KV label="Paid to">
+                <AddressHash address={p.to_pay_address} chain={chain} label="Receiving address" />
+              </KV>
+            )}
+            {(p.network || p.chain) && <KV label="Network">{p.network ? networkName(p.network) : p.chain}</KV>}
+            {p.gas_fee_advanced !== undefined && <KV label="Gas">{p.gas_fee_advanced ? "Advanced by HSP" : "Paid by the payer"}</KV>}
             {p.completed_at && <KV label="Finalized">{formatDateTime(p.completed_at)}</KV>}
           </dl>
-          {d.flow_id && (
-            <a className="ext-link" href={links.flowUrl(d.flow_id)} target="_blank" rel="noopener noreferrer">
-              View the payment flow in the HSP Gateway explorer <span aria-hidden="true">↗</span>
-            </a>
-          )}
           {p.history && p.history.length > 0 && <HistoryList history={p.history} />}
         </>
       )}
-      {isChainTx(p) && (
+      {isTransferTx(p) && (
         <>
           <div className="g-inline">
-            <TxStatusBadge status={p.status} />
+            <TxStatusBadge status={str(p.receipt) ?? p.status} />
             {typeof p.confirmations === "number" && p.confirmations > 0 && (
               <span className="muted small">
                 {p.confirmations} {p.confirmations === 1 ? "confirmation" : "confirmations"}
@@ -200,18 +264,23 @@ function ExecutionSection({ d, links }: { d: GuardDecision; links: Links }) {
           </div>
           <dl className="kv-grid kv-compact">
             <KV label="tx hash">
-              <Hash value={p.hash} href={links.txUrl(p.hash)} label="Transaction" head={10} tail={6} />
+              <Hash value={txHashOf(d)} href={d.explorer_url || links.txUrl(txHashOf(d), chain)} label="Transaction" head={10} tail={6} />
             </KV>
             {p.block_number != null && <KV label="Block">#{p.block_number}</KV>}
             <KV label="Amount">
-              {p.value ?? "—"} {p.coin ?? ""}
+              <Money value={d.amount_usd} /> <span className="muted">{p.token ?? d.token ?? ""}</span>
             </KV>
             <KV label="From address">
-              <Hash value={p.from_addr} label="From address" />
+              <AddressHash address={str(p.authorization?.from) ?? p.from_addr} chain={chain} label="From address" />
             </KV>
             <KV label="To address">
-              <Hash value={p.to_addr} label="To address" />
+              <AddressHash address={str(p.authorization?.to) ?? p.to_addr ?? d.pay_to} chain={chain} label="To address" />
             </KV>
+            {p.sender && (
+              <KV label="Sent by">
+                <AddressHash address={p.sender} chain={chain} label="Sender (gas payer)" />
+              </KV>
+            )}
             {p.fail_reason && <KV label="Failure reason">{p.fail_reason}</KV>}
           </dl>
         </>
@@ -219,12 +288,14 @@ function ExecutionSection({ d, links }: { d: GuardDecision; links: Links }) {
       {!p && d.tx_hash && (
         <dl className="kv-grid kv-compact">
           <KV label="tx hash">
-            <Hash value={d.tx_hash} href={links.flowUrl(d.flow_id)} label="Transaction" head={10} tail={6} />
+            <Hash value={d.tx_hash} href={d.explorer_url || links.txUrl(d.tx_hash)} label="Transaction" head={10} tail={6} />
           </KV>
         </dl>
       )}
-      {!p && !d.tx_hash && d.signature && !d.error && <Spinner size={12} label="Waiting for payment status…" />}
-      {d.error && (
+      {!p && !d.tx_hash && (d.signature || d.mandate_hash) && !d.error && d.execution_status !== "unconfirmed" && (
+        <Spinner size={12} label="Waiting for payment status…" />
+      )}
+      {d.error && d.execution_status !== "unconfirmed" && d.execution_status !== "manual" && (
         <Alert tone="danger" title="Execution error">
           {d.error}
         </Alert>
@@ -248,9 +319,10 @@ function renderValue(v: unknown): ReactNode {
 }
 
 /** Full decision view (used inside DecisionModal). `onNavigate` closes the modal when a link is followed. */
-export function DecisionDetail({ decision: d, gatewayUrl, onNavigate }: { decision: GuardDecision; gatewayUrl?: string; onNavigate?: () => void }) {
-  const links = useExplorer(gatewayUrl);
-  const checks = checksOf(d);
+export function DecisionDetail({ decision: d, onNavigate }: { decision: GuardDecision; onNavigate?: () => void }) {
+  const links = useExplorer();
+  const { presign, policy: policyChecks } = splitChecks(checksOf(d));
+  const expected = d.expected && typeof d.expected === "object" ? d.expected : null;
   const items = Array.isArray(d.items) ? d.items : [];
   const refunds = refundsOf(d);
   const ctx = d.context ?? {};
@@ -290,29 +362,67 @@ export function DecisionDetail({ decision: d, gatewayUrl, onNavigate }: { decisi
       <GuardPipeline decision={d} />
 
       <div className="g-dd-grid">
-        <Section title="Policy checks" meta={checks.length ? `${checks.filter((c) => c.ok).length}/${checks.length} passed` : undefined} className="g-dd-checks">
-          <GuardCheckList checks={checks} />
-        </Section>
+        <div className="g-dd-checks">
+          {presign.length > 0 && (
+            <Section title="Pre-signature checks · HSP order" meta={`${presign.filter((c) => c.ok).length}/${presign.length} passed`}>
+              <p className="muted small g-dd-lead">
+                The guard read the order at HSP (get_order · prepare_payment) and checked merchant, recipient, amount, token, the typed data to
+                sign and the final payload against what the buyer agreed to.
+              </p>
+              <GuardCheckList checks={presign} />
+            </Section>
+          )}
+          <Section
+            title={presign.length ? "Spend policy" : "Policy checks"}
+            meta={policyChecks.length ? `${policyChecks.filter((c) => c.ok).length}/${policyChecks.length} passed` : undefined}
+          >
+            <GuardCheckList checks={policyChecks} />
+          </Section>
+        </div>
 
         <div className="g-dd-side">
-          <Section title={d.kind === "transfer" ? "Transfer request" : "Payment intent (Cart Mandate)"}>
+          <Section title={d.kind === "transfer" ? "Transfer request" : "HSP order"}>
             <dl className="kv-grid kv-compact">
               <KV label="Merchant">{d.merchant_name ?? "—"}</KV>
               <KV label="Amount">
                 <Money value={d.amount_usd} strong /> <span className="muted">{d.token ?? ""}</span>
               </KV>
-              <KV label="Recipient address (pay_to)">
-                <Hash value={d.pay_to} label="Recipient address" head={8} tail={6} />
+              <KV label="Pay to">
+                <AddressHash address={d.pay_to} chain={d.network ?? "payment"} label="Receiving address" />
               </KV>
               <KV label="Token · network">
-                {d.token ?? "—"} · {d.network ?? "—"}
+                {d.token ?? "—"} · {d.network ? networkName(d.network) : "—"}
               </KV>
-              <KV label="Cart Mandate">
-                <Hash value={d.cart_mandate_id} label="Cart Mandate ID" head={10} tail={4} />
-              </KV>
-              <KV label="HSP flow">
-                <Hash value={d.flow_id} href={d.flow_id ? links.flowUrl(d.flow_id) : undefined} label="flow ID" head={10} tail={4} />
-              </KV>
+              {d.kind !== "transfer" && (
+                <KV label="HSP order">
+                  <OrderId flowId={d.flow_id} />
+                </KV>
+              )}
+              {d.cart_expiry && (
+                <KV label="Order expires">
+                  {formatDateTime(d.cart_expiry)} <span className="muted small">({untilText(d.cart_expiry)})</span>
+                </KV>
+              )}
+              {d.cart_mandate_id && (
+                <KV label="HSP cart">
+                  <Hash value={d.cart_mandate_id} label="Cart ID" head={10} tail={4} />
+                </KV>
+              )}
+              {expected && (
+                <KV label="Agreed terms" className="g-kv-wide">
+                  <span className="g-break small">
+                    {[
+                      expected.merchant_name,
+                      expected.amount_usd ? formatUsd(expected.amount_usd) : null,
+                      expected.coin,
+                      expected.network ? networkName(expected.network) : null,
+                      expected.pay_to ? `→ ${expected.pay_to.slice(0, 8)}…${expected.pay_to.slice(-4)}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                </KV>
+              )}
               <KV label="Conversation">
                 {d.session_id ? (
                   <Link to={delegoChat(d.session_id)} onClick={onNavigate}>
@@ -374,25 +484,47 @@ export function DecisionDetail({ decision: d, gatewayUrl, onNavigate }: { decisi
             )}
           </Section>
 
-          <Section title={d.kind === "transfer" ? "Wallet signature (EIP-3009)" : "Wallet signature (EIP-712)"}>
-            {d.signature ? (
+          <Section
+            title="Wallet signature (EIP-3009)"
+            meta={
+              d.signed_until ? (
+                signatureLive(d) ? (
+                  <Badge tone="warning" title="While it is valid, this wallet signs nothing new (one live signature per wallet)">
+                    Still valid
+                  </Badge>
+                ) : (
+                  <Badge>Expired</Badge>
+                )
+              ) : undefined
+            }
+          >
+            {d.signature || d.mandate_hash || d.signed_until || (d.kind === "transfer" && d.payment?.authorization) ? (
               <dl className="kv-grid kv-compact">
-                <KV label="Mandate hash">
-                  <Hash value={d.mandate_hash} label="Mandate hash" head={10} tail={6} />
-                </KV>
-                <KV label="Signature">
-                  <Hash value={d.signature} label="Signature" head={10} tail={6} />
-                </KV>
+                {d.mandate_hash && (
+                  <KV label="Signed digest (EIP-712)">
+                    <Hash value={d.mandate_hash} label="Signed digest" head={10} tail={6} />
+                  </KV>
+                )}
+                {d.signature && (
+                  <KV label="Signature">
+                    <Hash value={d.signature} label="Signature" head={10} tail={6} />
+                  </KV>
+                )}
                 <KV label="Signing wallet">
-                  <Hash value={d.payer} label="Signing wallet address" head={8} tail={6} />
+                  <AddressHash address={d.payer ?? str(d.payment?.authorization?.from)} chain={d.network ?? "payment"} label="Signing wallet address" />
                 </KV>
+                {d.signed_until && (
+                  <KV label="Valid until">
+                    {formatDateTime(d.signed_until)} <span className="muted small">({untilText(d.signed_until)})</span>
+                  </KV>
+                )}
               </dl>
             ) : (
               <p className="g-nosig">
                 <span className={cx("g-nosig-tag", !isBlocked(d) && !isAwaitingApproval(d) && "is-pending")}>⊘ Not signed</span>
                 <span className="muted small">
                   {isBlocked(d)
-                    ? "Policy violation — the custodied key was not used"
+                    ? "Refused before signing — the custodied key was not used"
                     : d.execution_status === "rejected"
                       ? "Approval rejected — the key was not used"
                       : d.execution_status === "expired"
@@ -453,12 +585,10 @@ export function DecisionDetail({ decision: d, gatewayUrl, onNavigate }: { decisi
 export function DecisionModal({
   id,
   onClose,
-  gatewayUrl,
   showLogLink = true,
 }: {
   id: string | null;
   onClose: () => void;
-  gatewayUrl?: string;
   /** show a "View in decision log" link (off on the guard page itself) */
   showLogLink?: boolean;
 }) {
@@ -500,7 +630,7 @@ export function DecisionModal({
       }
     >
       {d ? (
-        <DecisionDetail decision={d} gatewayUrl={gatewayUrl} onNavigate={onClose} />
+        <DecisionDetail decision={d} onNavigate={onClose} />
       ) : failed ? (
         <Alert tone="danger" title="Couldn't load the guard decision">
           <p>{poll.error}</p>
