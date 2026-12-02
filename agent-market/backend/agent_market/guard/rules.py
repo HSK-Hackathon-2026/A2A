@@ -17,8 +17,17 @@ _RULES: list[tuple[str, str, str, str, tuple[str, ...], tuple[str, ...], str]] =
      "Never signs an amount of 0 or less."),
     ("TOTAL_MISMATCH", "Cart total consistency", "Integrity", "block", ("payment",), (),
      "The cart's display items must add up to the amount being signed."),
-    ("MERCHANT_SIGNATURE", "Merchant signature (JWT)", "Integrity", "block", ("payment",), ("require_merchant_signature",),
-     "Verifies the Cart Mandate's ES256K signature and cart_hash with the merchant's public key."),
+    ("MERCHANT_SIGNATURE", "HSP order checks", "Integrity", "block", ("payment",), ("require_merchant_signature",),
+     "Reads the order HSP holds and compares it field by field with what the buyer agreed to (merchant, receiving "
+     "address, amount, token, status); the merchant and its receiving address must be in the guard's directory."),
+    ("TOOLS_PINNED", "MCP tool definitions", "Integrity", "block", ("payment",), (),
+     "The HSP MCP server's tool definitions must match the reviewed ones. A changed tool may mean something else "
+     "now, so payments stop until a person reviews it."),
+    ("CHAIN_CHECK", "Payment chain check", "Integrity", "block", ("payment",), (),
+     "Before signing, the payment chain is asked: is the token contract the one being signed for, is either side "
+     "frozen by the token's issuer, is this signature's nonce unused, is the money there. No answer is a refusal."),
+    ("SIGNATURE_VALIDITY", "Signature validity (policy)", "Expiry", "block", ("payment",), ("max_signature_validity_sec",),
+     "Refuses a quote whose signature would stay valid longer than the policy allows."),
     ("NETWORK_NOT_ALLOWED", "Allowed networks", "Assets", "block", ("payment", "transfer"), ("allowed_networks",),
      "Pays only on networks in the allow list."),
     ("TOKEN_NOT_ALLOWED", "Allowed tokens", "Assets", "block", ("payment", "transfer"), ("allowed_tokens",),
@@ -48,8 +57,13 @@ _RULES: list[tuple[str, str, str, str, tuple[str, ...], tuple[str, ...], str]] =
      "Blocks bursts of payments in a short time (a runaway agent loop)."),
     ("DUPLICATE_CART", "Duplicate payment", "Behavior", "block", ("payment",), ("block_duplicate_cart",),
      "Never signs the same Cart Mandate twice."),
-    ("FLOW_CONSUMED", "Payment status", "Behavior", "block", ("payment",), (),
-     "Never signs a cart that has already been paid."),
+    ("ORDER_STATUS", "Order status", "Behavior", "block", ("payment",), (),
+     "Signs only for an HSP order that is still awaiting payment; a paid or closed order is never paid again."),
+    ("SIGNATURE_OUTSTANDING", "Earlier signature", "Behavior", "block", ("payment",), (),
+     "One live signature per wallet: while an earlier signature could still be used, no new one is made. Not a "
+     "policy setting; it clears when the chain shows the earlier signature used or when it expires."),
+    ("PAYMENT_UNRESOLVED", "Unresolved earlier payment", "Behavior", "block", ("payment",), (),
+     "An earlier signature was used on chain but its payment is not confirmed: no new payment until it is resolved."),
     ("PURPOSE_NOT_ALLOWED", "Allowed purposes", "Treasury", "block", ("transfer",), ("allowed_purposes",),
      "Treasury transfers are allowed only for refunds, settlements and payouts."),
     ("REFERENCE_CHECK", "Reference transaction check", "Treasury", "block", ("transfer",), (),
@@ -65,6 +79,15 @@ _RULES: list[tuple[str, str, str, str, tuple[str, ...], tuple[str, ...], str]] =
     ("TIME_WINDOW", "Allowed hours", "Method", "block", ("payment",), ("time_window",),
      "Pays only on set days and hours (KST by default). Payments outside the window are blocked or sent for "
      "human approval."),
+    ("SELLER_TIER", "Seller tier", "Seller", "block", ("payment",), ("min_seller_tier",),
+     "Pays only sellers at or above a credit tier (a restricted seller never). Sellers run by the market pass."),
+    ("SELLER_SCORE", "Seller rating", "Seller", "block", ("payment",), ("min_seller_score", "min_seller_reviews"),
+     "Refuses sellers whose average review score is below the minimum once they have enough reviews."),
+    ("SELLER_NEW_CAP", "New seller limit", "Seller", "block", ("payment",), ("new_seller_max_usd",),
+     "A smaller per-purchase limit for sellers nobody has reviewed yet."),
+    ("SELLER_ONCHAIN", "On-chain review record", "Seller", "block", ("payment",), ("min_onchain_reviews",),
+     "Reads the seller's reviews from the review contract itself: the market may not claim more than the chain holds, "
+     "and sellers with too few on-chain reviews get the new-seller limit."),
     ("APPROVAL_THRESHOLD", "Approval threshold", "Approval", "approval", ("payment", "transfer"), ("require_approval_over_usd",),
      "Payments above the threshold are signed only after a human approves them."),
 ]
@@ -73,7 +96,20 @@ RULES: list[dict[str, Any]] = [
     {"code": c, "name": n, "group": g, "severity": s, "applies_to": list(a), "policy_fields": list(f), "description": d}
     for c, n, g, s, a, f, d in _RULES
 ]
-RULE_NAMES: dict[str, str] = {r["code"]: r["name"] for r in RULES}
+# names of the pre-signature checks of the HSP MCP path (hspkit.hsp_mcp_checks), for decision logs and stats
+PRESIGN_NAMES: dict[str, str] = {
+    "CONFIG_MISMATCH": "Server configuration match", "ORDER_AMOUNT": "Order amount", "ORDER_MERCHANT": "Order merchant",
+    "ORDER_PAYEE": "Order recipient address", "ORDER_TOKEN": "Order token", "PERMIT2_CONTRACT": "Permit2 contract",
+    "PERMIT2_PAYEE_UNBOUND": "Recipient binding", "PERMIT2_SPENDER": "Permit2 spender", "QUOTE_EXPIRED": "Quote validity",
+    "QUOTE_PAYEE": "Quote recipient address", "QUOTE_PAYER": "Quote payer address", "TOKEN_MAINNET": "Testnet only",
+    "TOKEN_UNKNOWN": "Known token", "TYPED_DATA_AMOUNT_OVER": "Amount cap", "TYPED_DATA_CHAIN": "Signed chain",
+    "TYPED_DATA_DOMAIN": "Token signing domain", "TYPED_DATA_FROM": "Signed payer address",
+    "TYPED_DATA_TO": "Signed recipient address", "TYPED_DATA_TOKEN": "Signed token",
+    "TYPED_DATA_TYPE": "Signature type and structure", "TYPED_DATA_VALIDITY": "Signature validity",
+    "TYPED_DATA_VALUE": "Signed amount", "PAYLOAD_MATCH": "Payload consistency",
+    "FINAL_MATCH": "Final payload consistency", "ATTRIBUTION": "Team attribution",
+}
+RULE_NAMES: dict[str, str] = {**PRESIGN_NAMES, **{r["code"]: r["name"] for r in RULES}}
 
 CHANNELS: dict[str, str] = {
     "chat": "Delego chat",

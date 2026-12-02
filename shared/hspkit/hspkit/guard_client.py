@@ -1,9 +1,9 @@
-"""HTTP client for the Spend Policy Guard Agent service.
+"""HTTP client for the Spend Guard (built into AgentPort · Delego; reached in-process through ``EmbeddedGuard``).
 
-Agents never hold private keys. They ask the guard to authorise a payment for an
-HSP flow; the guard evaluates policy, signs the Payment Mandate with the custodied
-wallet only when the policy allows it, submits it to the HSP gateway and reports
-the on-chain status.
+Agents never hold private keys. They ask the guard to pay an HSP order (``flow_id``) on the terms the buyer agreed
+to (``expected``). The guard checks the order HSP holds against those terms, evaluates the wallet's spend policy,
+signs with the custodied wallet only when both allow it, submits through the HSP Agentic Payment MCP server and
+reports HSP's status. One payment can take minutes on a public testnet, hence the long default timeout.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ class ApprovalPending(GuardError):
 
 
 class GuardClient:
-    def __init__(self, base_url: str, api_key: str, *, timeout: float = 60.0,
+    def __init__(self, base_url: str, api_key: str, *, timeout: float = 300.0,
                  transport: httpx.AsyncBaseTransport | None = None):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -66,9 +66,9 @@ class GuardClient:
 
     # wallets ----------------------------------------------------------------
     async def create_wallet(self, label: str, kind: str = "agent", *, policy: dict | None = None,
-                            fund: dict[str, str] | None = None, owner: str | None = None) -> dict:
+                            owner: str | None = None) -> dict:
         return await self._req("POST", "/v1/wallets", json={"label": label, "kind": kind, "policy": policy,
-                                                             "fund": fund, "owner": owner})
+                                                             "owner": owner})
 
     async def get_wallet(self, wallet_id: str) -> dict:
         return await self._req("GET", f"/v1/wallets/{wallet_id}")
@@ -82,9 +82,6 @@ class GuardClient:
     async def freeze(self, wallet_id: str, frozen: bool = True) -> dict:
         return await self._req("POST", f"/v1/wallets/{wallet_id}/freeze", json={"frozen": frozen})
 
-    async def faucet(self, wallet_id: str, amount: str = "50", token: str = "USDC") -> dict:
-        return await self._req("POST", f"/v1/wallets/{wallet_id}/faucet", json={"amount": amount, "token": token})
-
     # budgets ----------------------------------------------------------------
     async def create_budget(self, wallet_id: str, scope_id: str, limit_usd: str, *, label: str | None = None,
                             ttl_sec: int | None = None) -> dict:
@@ -95,20 +92,27 @@ class GuardClient:
         return await self._req("GET", f"/v1/budgets/{scope_id}")
 
     # payments ---------------------------------------------------------------
-    async def evaluate(self, wallet_id: str, flow_id: str, **kw: Any) -> dict:
-        return await self._req("POST", "/v1/payments/evaluate", json={"wallet_id": wallet_id, "flow_id": flow_id, **kw})
+    async def evaluate(self, wallet_id: str, flow_id: str, *, expected: dict, scope_id: str | None = None,
+                       purpose: str | None = None, agent: str | None = None) -> dict:
+        """Dry run: the order checks and the policy verdict, nothing recorded or signed."""
+        return await self._req("POST", "/v1/payments/evaluate", json={
+            "wallet_id": wallet_id, "flow_id": flow_id, "expected": expected, "scope_id": scope_id,
+            "purpose": purpose, "agent": agent})
 
-    async def authorize(self, wallet_id: str, flow_id: str, *, method_index: int | None = None,
-                        scope_id: str | None = None, purpose: str | None = None, agent: str | None = None,
-                        context: dict | None = None, wait_for: str = "payment-included",
-                        timeout_sec: float = 30, simulate: str | None = None) -> dict:
-        """Evaluate → sign → submit → wait. Raises PaymentBlocked / ApprovalPending.
+    async def authorize(self, wallet_id: str, flow_id: str, *, expected: dict, scope_id: str | None = None,
+                        purpose: str | None = None, agent: str | None = None, context: dict | None = None,
+                        wait_for: str | None = None, timeout_sec: float = 120) -> dict:
+        """Check the HSP order → policy → sign → submit → wait for HSP. Raises PaymentBlocked / ApprovalPending.
 
-        ``simulate`` (sandbox only) is forwarded to the gateway as ``X-Sandbox-Simulate`` (e.g. "fail")."""
+        ``expected``: what the buyer agreed to — ``{merchant_name, pay_to, amount_usd, network, coin}`` (from the
+        market's 402, i.e. the buyer's own state; never from HSP). The decision's ``execution_status`` is
+        ``executed`` (HSP confirmed), ``unconfirmed`` (submitted, not confirmed yet: the money may have moved, do not
+        pay again), or ``awaiting_approval`` / ``blocked`` / ``failed``. ``wait_for``: confirmation level (default:
+        the rail's)."""
         return await self._req("POST", "/v1/payments/authorize", json={
-            "wallet_id": wallet_id, "flow_id": flow_id, "method_index": method_index, "scope_id": scope_id,
+            "wallet_id": wallet_id, "flow_id": flow_id, "expected": expected, "scope_id": scope_id,
             "purpose": purpose, "agent": agent, "context": context or {}, "wait_for": wait_for,
-            "timeout_sec": timeout_sec, "simulate": simulate,
+            "timeout_sec": timeout_sec,
         })
 
     async def get_decision(self, decision_id: str) -> dict:
@@ -125,8 +129,11 @@ class GuardClient:
 
     # transfers (refund / settlement) ---------------------------------------
     async def transfer(self, wallet_id: str, to: str, amount_usd: str, *, purpose: str,
-                       reference: dict | None = None, token: str = "USDC", network: str = "hashkey-testnet",
+                       reference: dict | None = None, token: str | None = None, network: str | None = None,
                        memo: str | None = None, wait_for: str = "payment-included") -> dict:
+        """Treasury transfer (refund / settlement / payout) on the payment chain. ``token`` / ``network`` default to
+        the rail's. ``execution_status``: ``executed`` (receipt seen), ``unconfirmed`` (sent, receipt not seen yet:
+        never send again), ``manual`` (no sender configured: nothing was sent) or ``failed``."""
         return await self._req("POST", "/v1/transfers/authorize", json={
             "wallet_id": wallet_id, "to": to, "amount_usd": amount_usd, "purpose": purpose,
             "reference": reference or {}, "token": token, "network": network, "memo": memo, "wait_for": wait_for,

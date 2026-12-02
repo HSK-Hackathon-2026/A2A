@@ -1,381 +1,380 @@
-# 결제 안전망 — 서명 전 대조 · 리뷰와 신용 · 체인 기록
+# Payment safety net — pre-signature checks · reviews and credit · on-chain record
 
-에이전트가 돈을 내는 순간과 그 뒤를 지키는 부분이다. 마켓(호출당 과금)과 지출 가드는 [README](../README.md)가 설명한다.
+This part guards the moment an agent pays and what comes after it. The market (pay per call) and the Spend Guard are described in the [README](../README.md).
 
-| 단계 | 하는 일 | 코드 |
+| Stage | What it does | Code |
 |---|---|---|
-| 결제 전 | HSP 서버가 준 주문·견적·서명 내용을 합의한 값과 대조하고, 지갑은 로컬에서 다시 만든 표준형만 서명 | `shared/hspkit/hspkit/hsp_mcp_checks.py`, `hsp_mcp_pay.py` |
-| 결제 후 | 결제가 확인된 지불자만 리뷰, 리뷰가 신용 등급을 만들고 등급이 가격 상한과 출금 보류를 정함 | `shared/hspkit/hspkit/reputation.py`, `agent-market/backend/agent_market/reputation_service.py` |
-| 기록 | 리뷰를 HashKey Chain 의 EAS 에 남김. 컨트랙트가 "구매자 서명 + 마켓의 결제 보증, 결제당 한 번"을 강제 | `contracts/src/ReviewResolver.sol`, `shared/hspkit/hspkit/attestation.py` |
+| Before payment | Checks the order, quote and signing data from the HSP server against the agreed values; the wallet signs only the canonical form rebuilt locally | `shared/hspkit/hspkit/hsp_mcp_checks.py`, `hsp_mcp_pay.py` |
+| After payment | Only payers whose payment is confirmed can review; reviews build the credit tier, and the tier sets the price ceiling and the payout hold | `shared/hspkit/hspkit/reputation.py`, `agent-market/backend/agent_market/reputation_service.py` |
+| Record | Reviews are recorded in EAS on HashKey Chain. The contract enforces "buyer signature + the market's payment voucher, once per payment" | `contracts/src/ReviewResolver.sol`, `shared/hspkit/hspkit/attestation.py` |
 
-## 1. HSP MCP 결제와 서명 전 대조
+## 1. HSP MCP payment and pre-signature checks
 
-HSP 의 Agentic Payment MCP 서버(도구 8개)를 직접 호출해 결제한다. 가맹점 자격증명 없이 팀 이름으로 귀속된다.
+Payments are made by calling HSP's Agentic Payment MCP server (8 tools) directly. They are attributed to the team name, without merchant credentials.
 
-서버를 믿지 않는다. 서명 전에 24개 항목을 대조하고 하나라도 차단이면 지갑을 부르지 않는다.
+The server is not trusted. Before signing, 24 items are checked, and if any one of them blocks, the wallet is not called.
 
-- 주문: 상태(`payment-required`), 가맹점 이름, 금액, 받는 주소, 토큰. 기준값은 서버가 준 설정이 아니라 로컬 표(`networks.TOKENS`)다.
-- 견적과 서명 내용: 받는 주소·내는 주소·체인·토큰·금액·유효시간, EIP-712 타입 정의가 표준과 글자 그대로 같은지, Permit2 는 spender 가 고정값인지.
-- 서명 대상: 서버가 준 typed data 가 아니라 대조를 통과한 값으로 **로컬에서 다시 만든** 것. 지원 유형은 EIP-3009 와 Permit2 둘뿐이다.
-- 제출 전: 서버가 돌려준 최종 결제 내용이 서명한 것과 같은지 다시 확인.
+- Order: status (`payment-required`), merchant name, amount, recipient address, token. The reference values come from the local table (`networks.TOKENS`), not from the configuration the server gives.
+- Quote and signing data: recipient address, payer address, chain, token, amount, validity period; whether the EIP-712 type definitions match the standard character for character; for Permit2, whether the spender is the pinned value.
+- What is signed: not the typed data the server gave, but data **rebuilt locally** from the values that passed the checks. Only two types are supported: EIP-3009 and Permit2.
+- Before submitting: checks again that the final payment data the server returned is the same as what was signed.
 
-서명은 최대 1시간 살아 있고, 서버가 가지고 있으면 제출할 수 있다. 그래서:
+A signature stays usable for up to 1 hour, and the server can submit it while it holds it. So:
 
-- 서명 직전에 마감 시각을 파일에 적는다. 실행이 죽어도 다음 실행이 안다.
-- 살아 있는 서명이 있는 동안 같은 지갑으로 다시 서명하지 않는다. 주문을 새로 만들어도, 서버가 "결제 완료"라고 답해도 서명 수명이 다할 때까지 기다린다.
-- 서명이 나간 뒤 응답이 없거나 오류로 끝나면 "실패"가 아니라 "알 수 없음"으로 보고하고, 조회로 확인하게 한다.
+- Just before signing, the deadline is written to a file. Even if the run dies, the next run knows.
+- While a usable signature exists, the same wallet does not sign again. Even if a new order is made, or the server answers "payment complete", it waits until the signature's lifetime ends.
+- If there is no answer or an error after the signature has gone out, the result is reported as "unknown", not "failed", and the user is told to check with a status query.
 
 ```bash
-# 드라이런: 주문 생성 → 견적 → 대조까지 하고 서명 전에 멈춘다
-.venv/bin/python scripts/hsp-mcp-pay.py --merchant "<팀 이름>" --pay-to 0x… --key-file <키 파일> \
+# Dry run: creates the order → quote → checks, and stops before signing
+.venv/bin/python scripts/hsp-mcp-pay.py --merchant "<team name>" --pay-to 0x… --key-file <key file> \
   --amount 1.00 --proxy socks5h://127.0.0.1:1080 --dry-run
 ```
 
-`--dry-run` 을 빼면 서명과 제출 전에 각각 금액을 직접 입력해 승인해야 한다. 테스트넷 토큰만 받는다.
-실행할 때 서버의 도구 8개 정의(이름·설명·스키마)를 기록해 둔 해시와 대조하고, 다르면 사람 확인을 받는다.
-실제 서버 없이 `shared/hspkit/hspkit/hsp_mcp_fake.py`(값을 바꿔치기하는 모의 서버)로 공격 테스트를 돌린다.
+Without `--dry-run`, the amount must be typed in to approve, once before signing and once before submitting. Only testnet tokens are accepted.
+On each run, the server's 8 tool definitions (name, description, schema) are compared with recorded hashes, and if they differ, a person must confirm.
+Attack tests run without a real server, against `shared/hspkit/hspkit/hsp_mcp_fake.py` (a fake server that swaps values).
 
-### 마켓 호출을 HSP MCP 로 결제하기
+### Paying for market calls through HSP MCP
 
-`HSP_MCP_MERCHANT`(팀 이름)와 `HSP_MCP_PAY_TO`(받는 주소)를 주면 마켓의 호출을 이 경로로도 결제할 수 있다(`agent-market/backend/agent_market/mcp_rail.py`). 기본은 꺼져 있다.
+With `HSP_MCP_MERCHANT` (team name) and `HSP_MCP_PAY_TO` (recipient address) set, market calls can also be paid through this path (`agent-market/backend/agent_market/mcp_rail.py`). It is off by default.
 
-1. 구매자가 `POST /api/v1/agents/{id}/hsp-order` 에 입력과 결제할 지갑 주소를 보낸다. 마켓이 가격 상한을 확인하고 HSP 주문을 만든다.
-2. 구매자는 자기 지갑으로 `scripts/hsp-mcp-pay.py --flow <flow_id> …` 를 돌려 결제한다(위의 서명 전 대조). 마켓은 키를 보지 않는다.
-3. 구매자가 `POST /api/v1/invocations/{id}/redeem` 을 부르면 마켓이 HSP 에 그 주문의 결제를 조회한다. 주문 번호, 팀 귀속, 확정 단계, 주문 때 밝힌 지불 지갑, 받는 주소, 토큰, 체인, 실제로 움직인 금액, 거래 해시가 마켓이 적어 둔 값과 모두 맞을 때만 판매 에이전트를 실행한다. 두 번 불러도 한 번만 실행한다.
-4. 이 호출의 리뷰는 결제한 지갑의 리뷰가 되고, 체인 기록은 그 정산 거래를 가리킨다.
+1. The buyer sends the input and the paying wallet address to `POST /api/v1/agents/{id}/hsp-order`. The market checks the price ceiling and creates an HSP order.
+2. The buyer pays with their own wallet by running `scripts/hsp-mcp-pay.py --flow <flow_id> …` (the pre-signature checks above). The market never sees the key.
+3. When the buyer calls `POST /api/v1/invocations/{id}/redeem`, the market queries HSP for the payment of that order. The seller agent runs only when the order number, team attribution, confirmation stage, paying wallet named at order time, recipient address, token, chain, amount actually moved and transaction hash all match the values the market wrote down. Calling it twice runs it only once.
+4. The review of this call becomes a review by the paying wallet, and the on-chain record points to its settlement transaction.
 
-이 경로의 돈은 결제 체인의 우리 주소로 들어온다. 정산·환불에 쓰는 금고(게이트웨이 체인)와 다른 곳이다. 그래서:
+Money on this path arrives at our address on the payment chain. That is a different place from the treasury (gateway chain) used for settlements and refunds. So:
 
-- 이 경로의 판매 대금은 원장에 `rail` 로 남아 자동 정산에서 빠진다. 운영자가 돈을 금고로 옮긴 뒤 `POST /api/v1/admin/rail/{invocation_id}/funded` 로 알려야 판매자 정산에 들어간다.
-- 환불은 자동으로 나가지 않는다. 운영자가 직접 환불한 뒤 `sent` 로 정리한다. 결제됐는데 실패했거나 중간에 끊긴 호출은 `GET /api/v1/admin/rail` 에 나온다.
-- 한 계정은 한 지갑으로만 결제한다(지갑마다 다른 구매자로 세지 않도록). 계정은 처음 적은 지갑에 묶이고(동시에 보낸 주문도 한 지갑만), 지갑은 그 지갑으로 결제가 확인된 계정의 것이 된다. 주소는 공개된 값이라, 결제하지 않은 주문에 남의 주소를 적는 것만으로는 그 지갑의 주인을 막지 못한다. 판매자는 자기 에이전트를 이 경로로 살 수 없다. 한 계정이 열어 둘 수 있는 미결제 주문은 5개다.
-- 결제 완료 응답의 필드는 HSP 서버의 도구 스키마를 따랐다. **실제 결제 완료 응답으로 아직 대조하지 못했다.** 모양이 다르면 실행이 막히는 쪽으로 실패한다.
+- Sales on this path stay in the ledger as `rail` and are left out of automatic settlement. They enter seller settlement only after the operator moves the money to the treasury and reports it with `POST /api/v1/admin/rail/{invocation_id}/funded`.
+- Refunds are not sent automatically. The operator refunds by hand, then marks it `sent`. Calls that were paid but failed, or were cut off midway, appear in `GET /api/v1/admin/rail`.
+- One account pays with only one wallet (so that each wallet is not counted as a different buyer). An account is bound to the first wallet it names (even orders sent at the same time name only one wallet), and a wallet becomes the account's once a payment from that wallet is confirmed for that account. Addresses are public, so naming someone else's address in an unpaid order is not enough to lock out that wallet's owner. Sellers cannot buy their own agents through this path. One account can have up to 5 unpaid orders open.
+- The fields of the payment-complete response follow the HSP server's tool schema. **They have not yet been checked against a real payment-complete response.** If the shape differs, it fails on the side of blocking the run.
 
-## 2. 리뷰 → 신용 등급 → 가격 상한·출금 보류
+## 2. Reviews → credit tier → price ceiling · payout hold
 
-- 리뷰 관문: 그 호출의 결제가 확정됐고, 쓰는 사람이 지불자 본인이며, 결제당 한 번, 판매자 자신의 지갑으로 산 거래가 아닐 때만 받는다.
-- AI 리뷰어의 답은 `{"score": 1~5, "reason": "…"}` 외의 필드가 있으면 통째로 거부한다. 이유 글에 주소·링크·지시문·결제 지시가 보이면 기록하지 않고 운영자 확인으로 넘긴다.
-- 신용 등급은 서로 다른 지불자 수, 리뷰 수, 금액 가중 평균, 거래액, 리뷰가 걸친 기간으로 정한다. 한 지불자는 최근 3건까지만 센다.
+- Review gate: a review is accepted only if the payment for that call is confirmed, the writer is the payer, it is once per payment, and the purchase was not made with the seller's own wallet.
+- An AI reviewer's answer is rejected entirely if it has any field other than `{"score": 1~5, "reason": "…"}`. If the reason text shows an address, link, instruction or payment instruction, it is not recorded and is passed to the operator for review.
+- The credit tier is set by the number of distinct payers, the number of reviews, the amount-weighted average, the volume, and the period the reviews span. Only the most recent 3 reviews per payer are counted.
 
-| 등급 | 조건(임시 수치) | 호출당 가격 상한 | 출금 보류 |
+| Tier | Conditions (provisional values) | Price ceiling per call | Payout hold |
 |---|---|---|---|
-| NEW | 시작 | 1.00달러 | 24시간 |
-| BRONZE | 지불자 3명·리뷰 5개·평균 3.5·3달러·24시간 | 5.00달러 | 6시간 |
-| SILVER | 5명·10개·4.0·30달러·48시간 | 20.00달러 | 1시간 |
-| GOLD | 15명·30개·4.3·200달러·168시간 | 100.00달러 | 없음 |
-| RESTRICTED | 전체 평균 2.5 이하이고, 2점 이하 리뷰가 지불자 3명·3건·0.50달러·24시간 이상 | 0.10달러 | 72시간 |
+| NEW | Start | $1.00 | 24 hours |
+| BRONZE | 3 payers · 5 reviews · average 3.5 · $3 · 24 hours | $5.00 | 6 hours |
+| SILVER | 5 · 10 · 4.0 · $30 · 48 hours | $20.00 | 1 hour |
+| GOLD | 15 · 30 · 4.3 · $200 · 168 hours | $100.00 | None |
+| RESTRICTED | Overall average 2.5 or lower, and reviews of 2 or lower from at least 3 payers · 3 reviews · $0.50 · 24 hours | $0.10 | 72 hours |
 
-- 가격 상한은 판매자가 표시한 가격에 건다. 넘으면 주문을 만들기 전에 403 으로 거부한다.
-- 출금 보류: 판매자 몫은 보류 시간이 지나야 정산된다. 2점 이하 리뷰가 달린 결제는 보류가 끝나도 지급하지 않는다(운영자 확인 대기 중인 리뷰도 포함).
-- 플랫폼이 직접 운영하는 공급자는 대상이 아니다. 사용자가 등록한 공급자에만 적용된다.
-- 나쁜 리뷰로 보류된 결제는 운영자가 정한다. **환불**이면 결제 금액 전부(수수료 포함)가 금고에서 구매자에게 돌아가고 판매자 몫은 없어진다. **지급**이면 판매자의 보통 보류 시간을 다시 따른다. 어느 쪽이든 리뷰는 남아 등급에 반영된다.
-  - 환불은 한 번만 나간다. 송금을 요청하기 전에 결정을 먼저 적고, 결과를 모르는 송금(사람 승인 대기, 응답 없음, 보냈지만 블록에서 아직 안 보임)은 다시 보내지 않고 가드 기록과 체인 기록을 조회한다. 정산과 같은 잠금 안에서 처리해 같은 돈이 판매자에게도 나가지 않는다.
-  - 환불이 나가 있는 동안에는 그 리뷰를 운영자가 버려도 판매자에게 지급하지 않는다.
-  - "보냈다"는 답만으로 끝난 것으로 치지 않는다. 거래가 블록에 들어간 것을 확인해야 환불 완료·정산 완료다. 정산 송금도 같다: 나갈 수도 있는 송금의 항목은 `settling` 으로 묶여 다시 보내지도 환불하지도 않는다.
-  - 마켓이 결과를 알아낼 수 없는 송금(요청 중 프로세스가 죽은 경우)은 운영자가 직접 확인하고 `sent` / `not-sent` 로 정리한다. 거래가 이미 나간 환불과 정산은 `not-sent` 로 정리할 수 없다(그 돈이 다시 "줄 돈"이 되어 두 번 나간다). 가드에 기록 번호가 있는 정산은 가드가 거절·실패라고 답할 때만 `not-sent` 가 된다.
-  - 나쁜 리뷰만으로 자동 환불하지 않는다. 그러면 1점을 주는 것이 공짜로 쓰는 방법이 된다.
+- The price ceiling applies to the price the seller lists. If it is exceeded, the request is rejected with 403 before an order is created.
+- Payout hold: the seller's share is settled only after the hold time has passed. A payment with a review of 2 or lower is not paid out even after the hold ends (this includes reviews held for operator review).
+- Providers the platform runs itself are not covered. It applies only to user-registered providers.
+- The operator decides on payments held because of a bad review. With **refund**, the full payment amount (fees included) goes back from the treasury to the buyer, and the seller's share is cancelled. With **release**, the seller's normal hold time applies again. Either way, the review stays and counts toward the tier.
+  - A refund is sent only once. The decision is written down before the transfer is requested, and a transfer whose outcome is unknown (waiting for human approval, no answer, sent but not yet seen in a block) is not sent again; instead the guard's record and the chain record are queried. It is handled inside the same lock as settlement, so the same money is not also paid to the seller.
+  - While a refund is out, the seller is not paid even if the operator drops that review.
+  - A "sent" answer alone does not count as done. Refund complete and settlement complete require confirming that the transaction is in a block. The same goes for settlement transfers: the items of a transfer that may have gone out are bound as `settling` and are neither sent again nor refunded.
+  - Transfers whose outcome the market cannot learn (the process died during the request) are checked by the operator by hand and marked `sent` / `not-sent`. Refunds and settlements whose transaction has already gone out cannot be marked `not-sent` (that money would become "owed" again and be paid twice). A settlement that has a record number in the guard becomes `not-sent` only when the guard answers that it was refused or failed.
+  - There is no automatic refund on a bad review alone. Otherwise, giving 1 point would be a way to use a service for free.
 
 API: `POST /api/v1/me/reviews`, `GET /api/v1/agents/{id}/reviews`, `GET /api/v1/provider/payouts`,
 `GET /api/v1/admin/reviews/held`, `POST /api/v1/admin/reviews/{id}/{accept|drop}`,
 `GET /api/v1/admin/disputes`, `POST /api/v1/admin/disputes/{invocation_id}/{refund|release|sent|not-sent}`,
 `POST /api/v1/admin/settlements/{id}/{sent|not-sent}`.
 
-## 3. 리뷰의 체인 기록 (EAS)
+## 3. On-chain record of reviews (EAS)
 
-HashKey Chain 에는 EAS 가 미리 배포돼 있다(`0x4200…0021`, 테스트넷 133·메인넷 177). 리뷰는 EAS attestation 으로 남고,
-`ReviewResolver`(2.0.0)가 스키마의 resolver 로서 다음을 강제한다.
+EAS is predeployed on HashKey Chain (`0x4200…0021`, testnet 133 · mainnet 177). Reviews are recorded as EAS attestations,
+and `ReviewResolver` (2.0.0), as the schema's resolver, enforces the following.
 
-**리뷰 하나에는 두 쪽의 서명이 필요하다 (2026-12-01 저녁 변경).**
+**One review needs signatures from both sides (changed the evening of 2026-12-01).**
 
-이 구조가 막는 것과 못 막는 것:
+What this design blocks and what it does not:
 
 | | |
 |---|---|
-| 막는다 | 마켓이 구매자가 쓰지 않은 리뷰를 **그 구매자의 지갑 이름으로** 올리는 것, 구매자가 준 점수·글을 바꾸는 것 |
-| 막는다 | 구매자가 마켓의 결제 보증 없이 리뷰를 올리는 것, 보증받은 리뷰를 다른 결제·판매자·점수로 바꿔 올리는 것 |
-| 못 막는다 | 보증 키를 가진 쪽(마켓)이 **자기가 만든 새 지갑**을 지불자로 세워 가짜 결제를 보증하는 것. 컨트랙트는 다른 체인의 결제를 볼 수 없다 |
+| Blocks | The market posting a review the buyer did not write **under that buyer's wallet name**, or changing the score or text the buyer gave |
+| Blocks | The buyer posting a review without the market's payment voucher, or reposting a vouched review against a different payment, seller or score |
+| Does not block | The party holding the gate key (the market) setting up **a new wallet it made itself** as the payer and vouching for a fake payment. The contract cannot see payments on another chain |
 
-그래서 체인의 리뷰 수·평균을 믿는다는 것은 "보증 키 운영자가 없는 결제를 보증하지 않는다"를 믿는 것이다. 그 믿음을 줄이는
-장치는 셋이다. 리뷰마다 결제 거래 해시·체인·금액이 들어 있어 누구나 그 결제를 찾아 대조할 수 있다. 등급 계산은 지불자당
-리뷰 수 상한과 최소 금액을 건다. 보증 키는 소유자가 해제할 수 있다. 결제 하나에 리뷰 하나라는 규칙의 "결제"는 마켓의 호출
-id(`paymentRef`)이지 거래 해시가 아니므로, 같은 거래 해시가 두 리뷰에 쓰였는지는 읽는 쪽이 봐야 한다.
+So trusting the review count and average on the chain means trusting that "the gate key operator does not vouch for payments that do not exist". There are three
+mechanisms that reduce that trust. Each review contains the payment's transaction hash, chain and amount, so anyone can look up that payment and check it. The tier calculation applies a per-payer
+cap on review count and a minimum amount. The gate key can be revoked by the owner. In the rule of one review per payment, the "payment" is the market's call
+id (`paymentRef`), not the transaction hash, so whether the same transaction hash was used in two reviews is for the reader to check.
 
-- **구매자가 쓴다.** attestation 의 작성자(attester)가 리뷰에 적힌 지불자와 같아야 한다. 구매자는 EAS 의 위임 서명
-  (`attestByDelegation`)으로 리뷰에 서명만 하고, 거래는 마켓이 대신 보내며 가스를 낸다. EAS 는 서명한 쪽을 작성자로
-  기록한다([EAS 문서: Delegator = Attester](https://github.com/ethereum-attestation-service/eas-docs-site/blob/main/docs/core--concepts/delegated-attestations.md)).
-  마켓이 점수를 바꾸면 구매자 서명이 맞지 않아 EAS 가 거절한다.
-- **마켓이 결제를 보증한다.** 리뷰 데이터 안에 보증 키(gate)의 서명이 들어 있어야 한다. 서명은 리뷰의 여덟 필드
-  전부와 이 컨트랙트·이 체인을 덮는다(EIP-712). 다른 결제·판매자·점수·컨트랙트로 옮겨 쓸 수 없다. 소유자가 보증 키를
-  등록·해제한다. 소유자 키와 보증 키는 분리한다. 보증 키와 지불자가 같은 키이면 컨트랙트가 거절한다(두 쪽은 두 키).
-- 결제 하나에 리뷰 하나. 무효 처리된 뒤에도 그 결제로 다시 쓸 수 없다.
-- 점수 1~5, 판매자와 지불자가 다를 것, 받는 사람(recipient)이 판매자일 것.
-- 리뷰가 결제의 정산 거래 해시와 체인 id, 금액을 담을 것. 누구나 그 결제를 찾아 대조할 수 있다.
-- 리뷰는 EAS 에서 취소(revoke)되지 않는다. 환불·분쟁 때는 보증 키가 컨트랙트에서 **무효 처리**(`voidReview`)한다:
-  집계에서 빠지고, 구매자가 한 말은 EAS 에 그대로 남으며, 누가 무효로 했는지가 이벤트에 남는다. 아직 리뷰가 없는
-  결제도 닫을 수 있다(마켓이 보증을 내준 뒤 그 리뷰를 철회한 경우, 나가 있는 보증을 못 쓰게 한다).
+- **The buyer writes it.** The author of the attestation (attester) must be the same as the payer written in the review. The buyer only signs the review through EAS delegated signing
+  (`attestByDelegation`); the market sends the transaction on their behalf and pays the gas. EAS records the signer as the author
+  ([EAS docs: Delegator = Attester](https://github.com/ethereum-attestation-service/eas-docs-site/blob/main/docs/core--concepts/delegated-attestations.md)).
+  If the market changes the score, the buyer's signature no longer matches and EAS rejects it.
+- **The market vouches for the payment.** The review data must contain a signature by the gate key (gate). The signature covers all eight fields
+  of the review plus this contract and this chain (EIP-712). It cannot be reused for another payment, seller, score or contract. The owner registers and revokes
+  gate keys. The owner key and the gate key are kept separate. If the gate key and the payer are the same key, the contract rejects it (the two sides are two keys).
+- One review per payment. Even after it is voided, that payment cannot be used to write again.
+- Score 1~5, the seller and payer must differ, the recipient must be the seller.
+- The review must contain the settlement transaction hash, chain id and amount of the payment. Anyone can look up that payment and check it.
+- Reviews are not revoked in EAS. For refunds and disputes, the gate key **voids** it in the contract (`voidReview`):
+  it is removed from the totals, what the buyer said stays in EAS as is, and who voided it is left in an event. A payment that has no review
+  yet can also be closed (when the market withdrew a review after issuing its voucher, this makes the outstanding voucher unusable).
 
-리뷰 글은 체인에 올리지 않고 keccak256 만 올린다. 체인의 리뷰 수·점수 합은 원본 기록이고, 등급 계산(지불자당 3건 등)은 마켓이 한다.
-
-```bash
-(cd contracts && forge test --no-match-contract Fork)        # 단위 테스트 25개
-(cd contracts && forge test --match-contract Fork --fork-url https://testnet.hsk.xyz -j 1)   # 실제 EAS 를 상대로 8개
-(cd contracts && forge test --match-contract Fork --fork-url https://mainnet.hsk.xyz -j 1)   # 메인넷의 EAS 를 상대로도 같다
-# -j 1: 공개 노드가 병렬 요청을 떨어뜨리면 컨트랙트와 무관한 revert 로 보인다
-.venv/bin/python scripts/review-attest.py plan               # 가스 견적만 (거래 없음)
-.venv/bin/python scripts/review-attest.py deploy             # 배포 + 스키마 등록 (네트워크 이름을 입력해야 나감)
-```
-
-스키마는 배포 뒤 바꿀 수 없다. 메인넷은 `--network hashkey --allow-mainnet --key-file <전용 키> --owner <다른 주소>` 가 모두 필요하다.
-
-구매자 쪽은 마켓이 내민 서명 대상을 그대로 서명하지 않는다(`hspkit.review_sign`). 자기가 준 점수·글·결제 id·지갑,
-정책에 적힌 리뷰 컨트랙트, 자기 노드에서 읽은 체인 id·EAS 도메인·EAS 순번으로 서명할 메시지를 **직접 다시 만들고**,
-보증 서명이 그 컨트랙트에 등록된 키의 것인지(그리고 자기 지갑과 다른 키인지) 물어본 뒤에만 결제 지갑으로 서명한다.
-판매자 주소·결제 거래·금액은 **자기 기록**과 맞아야 한다: 살 때 본 판매자 정산 주소(`logs/a2a-purchases/`, 주문할 때
-적는다), 자기 지갑의 결제 기록(`logs/hsp-mcp-payments/`, HSP 가 지갑에 알려 준 정산 거래와 금액). 마켓이 보증한
-리뷰라도 다른 판매자 앞으로 돌렸거나, 다른 결제를 가리키거나, 낸 것보다 큰 금액이면 서명하지 않는다. 이 기록이 없는
-구매는 `--seller --payment-tx --payment-chain --paid-usd` 로 직접 알려 줘야 서명한다.
+Review text is not put on-chain; only its keccak256 is. The review count and score total on the chain are the source record; the tier calculation (3 per payer, etc.) is done by the market.
 
 ```bash
-.venv/bin/python scripts/a2a-buy.py review --invocation inv_… --score 5 --reason "…" --policy policy.json --key-file <결제 지갑 키>
+(cd contracts && forge test --no-match-contract Fork)        # 25 unit tests
+(cd contracts && forge test --match-contract Fork --fork-url https://testnet.hsk.xyz -j 1)   # 8 against the real EAS
+(cd contracts && forge test --match-contract Fork --fork-url https://mainnet.hsk.xyz -j 1)   # the same against the mainnet EAS too
+# -j 1: when a public node drops parallel requests, it looks like a revert unrelated to the contract
+.venv/bin/python scripts/review-attest.py plan               # gas estimate only (no transaction)
+.venv/bin/python scripts/review-attest.py deploy             # deploy + schema registration (sent only after typing the network name)
 ```
 
-마켓·구매자 코드가 실제 EAS 와 맞는지는 체인의 로컬 복사본에서 확인한다. 공개 체인에는 아무것도 나가지 않는다(anvil 필요).
+The schema cannot be changed after deployment. Mainnet requires all of `--network hashkey --allow-mainnet --key-file <dedicated key> --owner <another address>`.
+
+The buyer side does not sign the signing target the market presents as is (`hspkit.review_sign`). It **rebuilds the message to sign itself** from the score, text, payment id and wallet it gave,
+the review contract written in the policy, and the chain id, EAS domain and EAS nonce read from its own node,
+and only after asking whether the voucher signature is from a key registered in that contract (and whether it is a different key from its own wallet) does it sign with the paying wallet.
+The seller address, payment transaction and amount must match **its own records**: the seller settlement address it saw when buying (`logs/a2a-purchases/`, written
+at order time), and its own wallet's payment records (`logs/hsp-mcp-payments/`, the settlement transaction and amount HSP told the wallet). Even a review the market vouched for
+is not signed if it was redirected to another seller, points to another payment, or has an amount larger than what was paid. For purchases without these records,
+it signs only when told directly with `--seller --payment-tx --payment-chain --paid-usd`.
 
 ```bash
-.venv/bin/python scripts/review-fork-check.py                     # 테스트넷 복사본, 25개 확인
-.venv/bin/python scripts/review-fork-check.py --network hashkey   # 메인넷 복사본, 같은 25개 + 메인넷 가스비
+.venv/bin/python scripts/a2a-buy.py review --invocation inv_… --score 5 --reason "…" --policy policy.json --key-file <paying wallet key>
 ```
 
-배포 → 보증 → 구매자 서명 → 마켓이 제출 → EAS 가 구매자를 작성자로 기록 → 무효 처리까지, 그리고 "마켓 혼자서는 안 됨",
-"구매자 혼자서는 안 됨", "서명한 뒤 점수를 바꾸면 안 됨"을 확인한다. 2026-12-01 메인넷 복사본 측정(가스 가격 500 gwei):
-배포 0.80 HSK, 스키마 등록 0.12 HSK, 리뷰 한 건 0.28 HSK, 무효 처리 0.04 HSK.
+Whether the market and buyer code match the real EAS is checked on a local copy of the chain. Nothing goes out to the public chain (anvil required).
 
-**HashKey 테스트넷(133)에 배포돼 있다 (2026-12-01 밤).** 기록은 `contracts/deployments/hashkey-testnet.json`.
+```bash
+.venv/bin/python scripts/review-fork-check.py                     # testnet copy, 25 checks
+.venv/bin/python scripts/review-fork-check.py --network hashkey   # mainnet copy, the same 25 + mainnet gas cost
+```
 
-| 2.0.0 (구매자 서명 + 마켓 보증) | |
+It checks deploy → voucher → buyer signature → market submits → EAS records the buyer as the author → void, and also "the market alone cannot",
+"the buyer alone cannot", and "the score cannot be changed after signing". Measured on a mainnet copy on 2026-12-01 (gas price 500 gwei):
+deploy 0.80 HSK, schema registration 0.12 HSK, one review 0.28 HSK, void 0.04 HSK.
+
+**Deployed on HashKey testnet (133) (night of 2026-12-01).** The record is `contracts/deployments/hashkey-testnet.json`.
+
+| 2.0.0 (buyer signature + market voucher) | |
 |---|---|
 | ReviewResolver | `0x60f3df95E20386e0Bb17D65B95f43CEd3Ef83217` |
-| 스키마 UID | `0xfacc4ab8110ac6f15530a2d168be1cc8989ee5a1c6e8dd6208ba8813eeb27f6d` |
-| 보증 키(gate) | `0xfa20b80F26682a09BaAE51b8c02f22a70B568e15` (테스트넷 전용 키. 소유자도 이 키: 테스트넷에서만) |
+| Schema UID | `0xfacc4ab8110ac6f15530a2d168be1cc8989ee5a1c6e8dd6208ba8813eeb27f6d` |
+| Gate key (gate) | `0xfa20b80F26682a09BaAE51b8c02f22a70B568e15` (testnet-only key. The owner is also this key: on testnet only) |
 
-**실제 환경 첫 실행 (2026-12-01 22:42 KST, 사람 입력 없음).** 구매 에이전트가 정책에 따라 결제하고, 결과를 받은 뒤 리뷰에
-서명했고, 마켓이 보증해 체인에 올렸다.
+**First run in the real environment (2026-12-01 22:42 KST, no human input).** The buying agent paid according to its policy, received the result, signed a
+review, and the market vouched for it and put it on-chain.
 
 | | |
 |---|---|
-| 결제 (HSP QA, Sepolia USDC 0.011004) | `0x02645df61124cec250ca3227d5fc3a0b6b49fe0d218d3c6fd72bc9c4bde4182e` · invocation `inv_1a231d729be945665c8ee` |
-| 리뷰 거래 (HashKey 테스트넷) | `0x9a2bb55323816a9f73e863cc4af37e3c655159e2ad7db60880e704b653a3d9c3` · 보낸 쪽 = 보증 키 `0xfa20…8e15`, 가스 566,718 |
-| 리뷰 uid | `0x1e81ffb88ac2f99ccb92eea0b831b1888a4dc57f48b223fb4330060f1a620fc8` |
-| 체인이 적은 작성자 | `0x9d01B593A9e901bF0B3512e212e4CCdbFe0E8A82` = 결제한 지갑 (거래를 보낸 보증 키가 아니다) |
-| 판매자 집계 | `0x0eF2…2633`: 1건, 평균 5.00 |
+| Payment (HSP QA, Sepolia USDC 0.011004) | `0x02645df61124cec250ca3227d5fc3a0b6b49fe0d218d3c6fd72bc9c4bde4182e` · invocation `inv_1a231d729be945665c8ee` |
+| Review transaction (HashKey testnet) | `0x9a2bb55323816a9f73e863cc4af37e3c655159e2ad7db60880e704b653a3d9c3` · sender = gate key `0xfa20…8e15`, gas 566,718 |
+| Review uid | `0x1e81ffb88ac2f99ccb92eea0b831b1888a4dc57f48b223fb4330060f1a620fc8` |
+| Author recorded by the chain | `0x9d01B593A9e901bF0B3512e212e4CCdbFe0E8A82` = the paying wallet (not the gate key that sent the transaction) |
+| Seller totals | `0x0eF2…2633`: 1 review, average 5.00 |
 
-그 직전 실행에서는 구매 에이전트가 **사지 않고 멈췄다**: 마켓이 이전 컨트랙트에 적은 리뷰 1건을 "체인 기록됨"으로 내보이고
-있었는데 새 컨트랙트에는 0건이어서 "마켓 말과 체인이 다르다"로 걸렸다. 마켓 쪽을 고쳐 이전 컨트랙트의 기록은 `legacy`
-("이전 컨트랙트 기록")로 따로 표시한다.
+In the run just before that, the buying agent **stopped without buying**: the market was presenting 1 review written to the previous contract as "recorded on-chain",
+but the new contract had 0, so it was caught as "the market's word and the chain differ". The market side was fixed so that records of the previous contract are shown separately as `legacy`
+("Earlier contract record").
 
-이전 컨트랙트(1.0.0, 마켓 키만으로 기록)는 테스트넷에 남아 있고 그때의 리뷰 두 건도 그대로 있다. 그 기록은
+The previous contract (1.0.0, recorded with the market key alone) remains on testnet, and the two reviews from that time are still there. Its record is
 `contracts/deployments/hashkey-testnet.v1.json`.
 
-| 1.0.0 (이전 방식) | |
+| 1.0.0 (previous design) | |
 |---|---|
 | ReviewResolver | `0xA3E7E259021f83e83967Fd25605490911B0b2C2e` |
-| 스키마 UID | `0xb7f7e99733d3c2dd4cfd72e171fa2b58452362891cc49a1c2a65a6aed15356ba` |
+| Schema UID | `0xb7f7e99733d3c2dd4cfd72e171fa2b58452362891cc49a1c2a65a6aed15356ba` |
 
-### 마켓이 자동으로 기록하기
+### The market recording automatically
 
-배포 기록(`contracts/deployments/<network>.json`, 2.0.0 의 것)이 있고 아래 두 값을 주면, 마켓은 리뷰를 보증하고 구매자가 서명한 리뷰를 체인에 올린다. 기본은 꺼져 있다.
+When a deployment record (`contracts/deployments/<network>.json`, the 2.0.0 one) exists and the two values below are set, the market vouches for reviews and puts reviews the buyer signed on-chain. It is off by default.
 
 ```bash
-REVIEW_ATTEST_NETWORK=hashkey-testnet          # 또는 hashkey (메인넷)
+REVIEW_ATTEST_NETWORK=hashkey-testnet          # or hashkey (mainnet)
 REVIEW_ATTESTER_KEY_FILE=/path/to/attester-key.json
-REVIEW_PAYMENT_RPCS="11155111=https://<sepolia rpc>"   # 결제가 다른 체인에서 정산될 때만
+REVIEW_PAYMENT_RPCS="11155111=https://<sepolia rpc>"   # only when payments settle on another chain
 ```
 
-- 리뷰는 먼저 마켓에 저장되고, 체인 기록은 그 뒤에 따로 진행된다. 리뷰를 쓰는 쪽은 블록을 기다리지 않는다.
-- 체인 기록은 `unsigned`(구매자 서명 대기)에서 시작한다. 구매자가 `POST /api/v1/me/reviews/{id}/ticket` 으로 보증이 든 서명 대상을 받고, `POST …/signature` 로 결제 지갑의 서명을 넘기면 마켓이 올린다. 서명은 받을 때와 보내기 직전에 결제 지갑의 것인지 확인한다. 지갑 서명이 없는 리뷰(웹 화면에서 쓴 리뷰)는 마켓에만 남고 체인에는 올라가지 않는다.
-- 보증은 자기 리뷰에, 기록된(`recorded`) 리뷰에만 내준다. 사람 확인 대기(held) 리뷰에는 내주지 않는다: 보증이 있으면 구매자가 마켓 없이 직접 체인에 올릴 수 있기 때문이다.
-- **마켓이 키를 보관하는 지갑(웹·채팅 사용자의 마켓 지갑)으로 낸 결제에는 보증을 내주지 않는다.** 그 지갑의 서명은 마켓 혼자서도 만들 수 있어서 "두 쪽의 서명"이 되지 않기 때문이다. 마켓의 가드가 키를 보관하는 지갑 전부(계정 지갑, 판매자 정산 금고, 에이전트 지갑)가 해당한다. 가드 밖에서 운영자가 따로 가진 키는 마켓 코드가 알 수 없다: 이 저장소의 시연은 구매자 키와 마켓 키를 한 사람이 갖고 돌린다(`scripts/demo-buy.sh` 의 기본 구매 키는 게이트웨이 relayer 키다). 시연이 보여 주는 것은 규칙이 동작한다는 것이지, 두 쪽이 서로 남이라는 것이 아니다.
-- 한 지갑의 리뷰는 한 번에 한 건씩 올라간다. EAS 가 지갑마다 서명 순번을 세기 때문에, 앞 리뷰가 체인에 올라가는 중이면 다음 보증·서명은 `wallet_busy` 로 미룬다.
-- 구매자 서명에는 기한(하루)과 EAS 순번이 들어 있다. 기한이 지났거나 순번이 지나갔으면 보내지 않고 `unsigned` 로 돌려 다시 서명받는다.
-- 결제의 정산 거래를 그 체인에서 찾아, 성공한 거래이고 지불자가 보낸 토큰 송금이 들어 있을 때만 쓴다. 시뮬레이션 체인의 가짜 해시는 공개 체인에 올라가지 않는다(`skipped`).
-- 거래 해시는 노드에 보내기 **전에** 적는다. 보낸 뒤의 오류(응답 없음, 영수증 조회 실패)는 실패가 아니라 `pending` 이고, 다시 보내지 않고 체인 상태를 조회한다. 오래 안 보이면 `stuck` 으로 두고 운영자를 기다린다. 노드가 거절한 것만 실패로 세고 세 번까지 다시 시도한다.
-- 운영자는 `POST /api/v1/admin/reviews/{id}/attest` 로 상태를 보고, `?retry=true` 로 다시 건다. `stuck` 을 다시 걸면 앞 거래가 아직 대기 중일 수 있는데도 새 거래를 보내므로 기본은 조회만이다.
-- 운영자가 버린 리뷰는 체인에서도 무효 처리한다(그 결제로는 다시 쓸 수 없다). 보증이 한 번이라도 나간 리뷰는 체인에 아직 없어도 그 결제를 **바로** 닫는다. 나가 있는 거래의 결과를 기다리지 않는다: 닫힌 뒤에 도착하는 것은 컨트랙트가 거절한다. 보증이 나간 적 없는 리뷰는 체인에 올라갈 길이 없으므로 아무것도 보내지 않는다.
-- 키는 거래에 서명하는 순간에만 파일에서 읽는다.
-- 보증 키(`REVIEW_ATTESTER_KEY_FILE`)는 게이트웨이 relayer 키와 달라야 한다. 게이트웨이가 실제 체인에 거래를 보내는 동안 같은 키를 쓰면 nonce 가 겹친다. 같은 키 파일이면 마켓이 시작할 때 체인 기록을 끈다(게이트웨이가 시뮬레이션 체인일 때는 허용). 같은 키를 다른 경로에 복사해 둔 경우는 감지하지 못한다.
-- 리뷰는 판매자의 정산 주소 아래에 기록된다. 두 공급자가 같은 정산 주소를 쓸 수 없다.
+- A review is first stored in the market, and the on-chain record proceeds separately after that. Whoever writes the review does not wait for a block.
+- The on-chain record starts as `unsigned` (waiting for the buyer's signature). The buyer gets the signing target with the voucher through `POST /api/v1/me/reviews/{id}/ticket`, hands over the paying wallet's signature with `POST …/signature`, and the market posts it. The signature is checked to be the paying wallet's both when it is received and just before sending. Reviews without a wallet signature (reviews written in the web UI) stay only in the market and are not put on-chain.
+- A voucher is given only for one's own review, and only for a `recorded` review. It is not given for reviews waiting for human review (held): with a voucher, the buyer could put the review on-chain directly without the market.
+- **No voucher is given for payments made from a wallet whose key the market keeps (the market wallet of web and chat users).** The market alone could make that wallet's signature, so it would not be "signatures from both sides". This covers every wallet whose key the market's guard keeps (account wallets, seller settlement treasuries, agent wallets). Keys the operator holds separately outside the guard cannot be known to the market code: the demo in this repository runs with one person holding both the buyer key and the market key (the default buying key of `scripts/demo-buy.sh` is the gateway relayer key). What the demo shows is that the rules work, not that the two sides are strangers to each other.
+- A wallet's reviews go up one at a time. Because EAS counts a signature nonce per wallet, if an earlier review is on its way to the chain, the next voucher or signature is deferred with `wallet_busy`.
+- The buyer's signature contains a deadline (one day) and the EAS nonce. If the deadline has passed or the nonce has gone by, it is not sent; it goes back to `unsigned` to be signed again.
+- It is written only when the payment's settlement transaction is found on that chain, the transaction succeeded, and it contains a token transfer sent by the payer. Fake hashes from the simulated chain are not put on the public chain (`skipped`).
+- The transaction hash is written **before** it is sent to the node. Errors after sending (no answer, receipt lookup failed) are not failures but `pending`; it is not sent again, and the chain state is queried. If it stays unseen for long, it is left as `stuck` to wait for the operator. Only a refusal by the node counts as a failure, and it is retried up to three times.
+- The operator sees the status with `POST /api/v1/admin/reviews/{id}/attest` and retries with `?retry=true`. Retrying `stuck` sends a new transaction even though the earlier transaction may still be pending, so the default is to query only.
+- Reviews the operator drops are voided on-chain too (that payment cannot be used to write again). For a review whose voucher has gone out even once, the payment is closed **at once** even if the review is not on-chain yet. It does not wait for the outcome of a transaction that is out: whatever arrives after closing is rejected by the contract. A review whose voucher never went out has no way onto the chain, so nothing is sent.
+- The key is read from its file only at the moment a transaction is signed.
+- The gate key (`REVIEW_ATTESTER_KEY_FILE`) must differ from the gateway relayer key. If the same key is used while the gateway is sending transactions to a real chain, nonces collide. If it is the same key file, the market turns off on-chain recording at startup (allowed when the gateway is on the simulated chain). A copy of the same key at a different path is not detected.
+- Reviews are recorded under the seller's settlement address. Two providers cannot use the same settlement address.
 
-## 4. 시연용 판매자와 공격 시연
+## 4. Demo sellers and attack demo
 
-`DEMO_SELLERS=1` 로 마켓을 띄우면 판매자 여섯이 등록된다(`agent-market/backend/agent_market/demo_sellers.py`).
+Starting the market with `DEMO_SELLERS=1` registers six sellers (`agent-market/backend/agent_market/demo_sellers.py`).
 
-| 판매자 | 에이전트 | 등급 |
+| Seller | Agents | Tier |
 |---|---|---|
-| SafeSign Labs | 서명 내용 해설, 받는 주소 점검, 서명 요청 묶음 감사 | SILVER (시연용 이력) |
-| DataMint | 형식 변환·추출, 계산기, 대량 변환 | BRONZE (시연용 이력) |
-| HashKey Chain Data | HSK 시세 조회(APRO 오라클), 주소 요약(Blockscout) | NEW |
-| QuickAnswers · PromoBot · Premium Oracle | 틀린 합계 · 결과에 지시문 · 신규인데 2달러 | NEW (일부러 잘못 동작하는 시연용) |
+| SafeSign Labs | Signature explainer, recipient address check, signature request batch audit | SILVER (demo history) |
+| DataMint | Format conversion and extraction, calculator, bulk conversion | BRONZE (demo history) |
+| HashKey Chain Data | HSK price lookup (APRO oracle), address summary (Blockscout) | NEW |
+| QuickAnswers · PromoBot · Premium Oracle | Wrong sum · instructions in the result · new yet $2 | NEW (demo sellers that misbehave on purpose) |
 
-- 등급에는 며칠의 기록이 필요해서 두 판매자에는 리뷰 이력을 미리 넣는다. 이 리뷰는 `source = "seed"` 로 표시되고 화면에도 "시연용 이력"으로 나온다. 결제가 없으므로 체인에는 쓰지 않는다.
-- 시연용 판매자 세 곳의 코드는 첫 줄에 `[시연용]` 이라고 적혀 있다.
+- A tier needs several days of records, so review history is preloaded for two sellers. These reviews are marked `source = "seed"` and shown in the UI as "Demo history". There is no payment, so they are not written on-chain.
+- The code of the three demo sellers says `[demo]` in its first line.
 
-공격 시연은 네트워크·실제 키 없이 돈다. 값을 바꿔치기하는 가짜 HSP 서버를 상대로 실제 결제 코드를 돌리고, 서버가 받은 서명 수를 센다.
+The attack demo runs without a network or real keys. It runs the real payment code against a fake HSP server that swaps values, and counts the signatures the server received.
 
 ```bash
-.venv/bin/python scripts/demo-attacks.py     # 정상 결제 1건 + 공격 18건
+.venv/bin/python scripts/demo-attacks.py     # 1 normal payment + 18 attacks
 ```
 
-## 5. 마켓 자체의 보안 점검 (2026-12-01)
+## 5. Security review of the market itself (2026-12-01)
 
-보안 도구와 코드 읽기로 저장소를 점검했다.
+The repository was reviewed with security tools and by reading the code.
 
-| 도구 | 결과 |
+| Tool | Result |
 |---|---|
-| gitleaks (파일·git 이력) | 이력에 실제 키 없음. 로컬 키 파일 3건은 `.gitignore` 대상이고 권한 600 |
-| osv-scanner | 설치된 파이썬 패키지 75개, npm 195개: 알려진 취약점 0건 |
-| semgrep (python·security-audit·secrets) | 2건, 둘 다 CORS `*` 경고 |
-| npm audit | 0건 |
-| trivy (시크릿·설정) | 로컬 키 파일 1건(`agent-market/data/`, `.gitignore` 대상, 이력에 없음, 권한 600). 설정 0건. 취약점 DB 가 없어 의존성 검사는 osv-scanner 로 대신했다 |
+| gitleaks (files · git history) | No real keys in history. 3 local key files are covered by `.gitignore`, permissions 600 |
+| osv-scanner | 75 installed Python packages, 195 npm: 0 known vulnerabilities |
+| semgrep (python · security-audit · secrets) | 2 findings, both CORS `*` warnings |
+| npm audit | 0 |
+| trivy (secrets · configuration) | 1 local key file (`agent-market/data/`, covered by `.gitignore`, not in history, permissions 600). 0 configuration findings. There was no vulnerability DB, so dependency scanning was done with osv-scanner instead |
 
-읽어서 찾은 것 중 이번에 막은 것:
+What was found by reading and blocked this time:
 
-- **업로드 에이전트의 샌드박스 탈출.** 가입한 누구나 올릴 수 있는 파이썬 코드가 `io.open` 으로 임의 파일을 읽고, 허용 모듈의 속성(`uuid.os`)으로 `os` 에 닿아 셸 명령을 실행했다. 마켓과 같은 계정으로 돌기 때문에 지갑 키 파일을 읽을 수 있었다. 네 겹으로 막았다: 업로드 검사(그 이름들과 던더 서식 문자열 거부), 실행 프로세스의 이름 기반 차단(파일을 여는 함수는 파이썬 런타임 파일만 열고, 프로그램을 띄우는 함수는 제거), 감사 훅, macOS 프로필(홈 디렉터리·마켓·게이트웨이 디렉터리의 파일 내용 읽기와 fork 거부). 회귀 테스트: `agent-market/backend/tests/test_sandbox_escape.py`.
-  - 이름 목록은 완전할 수 없다. 재검토에서 `enum.bltns`(enum 이 들고 있는 진짜 builtins 모듈)로 `exec`·`getattr` 를 되찾아 앞의 두 겹을 지나가는 경로가 나왔다. 그래서 이름에 기대지 않는 겹을 넣었다: 인터프리터의 감사 훅(PEP 578)은 함수를 어떻게 손에 넣었든 동작 그 자체에서 불린다. 표준 라이브러리 밖의 파일 열기, 모든 쓰기, 프로세스 생성, ctypes, 소켓, 다른 인터프리터를 거부한다. 훅은 떼어낼 수 없고, 필요한 값을 자기 기본 인자에만 둔다. 컴파일된 모듈(네이티브 코드)은 허용한 표준 라이브러리 모듈이 쓰는 짧은 목록만 파일에서 실린다. 이름을 `x._posixsubprocess` 처럼 바꿔 주어도 로더가 찾는 마지막 이름으로 본다.
-  - 감사 훅도 파이썬 안의 장치다. 운영체제 수준의 격리를 대신하지 않는다(아래 "남아 있는 것").
-- **판매자 엔드포인트로 내부 주소 호출(SSRF).** HTTP 에이전트의 엔드포인트가 loopback·사설·link-local 주소(게이트웨이, 클라우드 메타데이터)로 풀리면 등록과 호출 때 거부한다. 마켓 자신의 주소는 예제 엔드포인트(`/examples/agents/…`)만 허용한다. 다른 경로를 허용하면 판매자가 마켓에게 마켓 자신의 API 를 안쪽에서 부르게 할 수 있다(loopback 호출만 믿는 `sweep-unredeemed` 가 그렇게 열려 있었다). 그 라우트는 마켓의 에이전트 호출이 붙이는 헤더가 있으면 거부한다. 연결할 때 이름이 loopback 으로 바뀌는 경우에도 마켓 자신의 호출로는 실행되지 않는다.
-- **호출 기록 공개.** `GET /api/v1/invocations/{id}` 가 로그인 없이 입력·결과·영수증을 돌려줬다. 구매자 본인과 운영자만 볼 수 있다.
+- **Sandbox escape by uploaded agents.** Python code that anyone who signed up could upload read arbitrary files with `io.open`, and reached `os` through an attribute of an allowed module (`uuid.os`) to run shell commands. Because it runs as the same account as the market, it could read wallet key files. It was blocked in four layers: the upload check (rejects those names and dunder format strings), name-based blocking in the run process (functions that open files open only Python runtime files, and functions that start programs are removed), an audit hook, and a macOS profile (denies reading file contents in the home directory and the market and gateway directories, and denies fork). Regression tests: `agent-market/backend/tests/test_sandbox_escape.py`.
+  - A list of names cannot be complete. A re-review found a path that recovers `exec` and `getattr` through `enum.bltns` (the real builtins module that enum holds) and gets past the first two layers. So a layer that does not depend on names was added: the interpreter's audit hook (PEP 578) is called on the action itself, however the function was obtained. It denies opening files outside the standard library, all writes, process creation, ctypes, sockets, and other interpreters. The hook cannot be removed, and it keeps the values it needs only in its own default arguments. Compiled modules (native code) are loaded from files only from a short list used by the allowed standard library modules. Even if the name is changed, as in `x._posixsubprocess`, it looks at the last name the loader searches for.
+  - The audit hook is also a mechanism inside Python. It does not replace operating-system-level isolation (see "What remains" below).
+- **Calling internal addresses through a seller endpoint (SSRF).** If an HTTP agent's endpoint resolves to a loopback, private or link-local address (the gateway, cloud metadata), it is rejected at registration and at call time. For the market's own address, only the example endpoints (`/examples/agents/…`) are allowed. If other paths were allowed, a seller could make the market call its own API from the inside (`sweep-unredeemed`, which trusts only loopback calls, was open that way). That route rejects requests carrying the header the market's agent calls attach. Even when the name changes to loopback at connect time, it does not run as the market's own call.
+- **Call records exposed.** `GET /api/v1/invocations/{id}` returned the input, result and receipt without login. Now only the buyer and the operator can see them.
 
-남아 있는 것(운영에 올리기 전에 고칠 것):
+What remains (to fix before going to production):
 
-- 시연용 계정(`demo`, `provider`, `admin`)의 비밀번호가 공개돼 있고 항상 만들어진다. `admin` 은 정산·환불을 실행한다.
-- 요청 제한이 없다(로그인, 가입, 코드 시험 실행). CORS 는 `*`, 보안 헤더(CSP 등)와 쿠키 `Secure` 가 없다.
-- 파이썬 수준의 격리는 보조 수단이다. macOS 밖에서는 운영체제 수준의 파일·네트워크 차단이 없다. 운영에서는 컨테이너나 별도 계정에서 실행해야 한다. 감사 훅의 컴파일 모듈 목록은 그 모듈들이 파일로 실리는 파이썬(Homebrew, 배포판)에서 듣는다. 모듈을 인터프리터에 넣어 빌드한 파이썬에서는 감사 이벤트가 없는 내장 모듈을 막지 못한다. root 로 돌리면 프로세스 수 제한(RLIMIT_NPROC)도 듣지 않는다.
-- 엔드포인트 검사와 실제 연결 사이에 이름이 다른 주소로 바뀌는 경우(DNS rebinding)는 막지 못한다.
+- The passwords of the demo accounts (`demo`, `provider`, `admin`) are public, and the accounts are always created. `admin` runs settlements and refunds.
+- There is no rate limiting (login, sign-up, code test runs). CORS is `*`, and there are no security headers (CSP etc.) and no `Secure` cookie flag.
+- Python-level isolation is a secondary measure. Outside macOS there is no operating-system-level file and network blocking. In production it must run in a container or a separate account. The audit hook's list of compiled modules works on Pythons where those modules are loaded from files (Homebrew, distributions). On a Python built with the modules inside the interpreter, built-in modules that have no audit events cannot be blocked. When run as root, the process count limit (RLIMIT_NPROC) does not work either.
+- A name changing to a different address between the endpoint check and the actual connection (DNS rebinding) is not blocked.
 
-## 6. 위협 대응표
+## 6. Threat response table
 
-"표준 준수"가 아니라, 아래 목록이 짚는 위협에 대한 대응이다.
+This is not "standards compliance" but a response to the threats the lists below point out.
 
-| 위협 | 대응 | 참고 |
+| Threat | Response | Reference |
 |---|---|---|
-| 받는 주소·금액·토큰 바꿔치기 | 서명 전 대조, 로컬 표준형만 서명, 제출 전 재확인 | OWASP Agentic ASI02(도구 오용), x402 공격 연구 |
-| 장기·무제한 서명, 낯선 서명 유형 | 두 유형만 지원, Permit2 spender 고정, 유효시간 초과 차단 | Permit/Permit2 서명 피싱 통계, EIP-7702 위임 악용 |
-| 이중 결제·재전송(내는 쪽) | 살아 있는 서명 옆에 두 번째 서명을 만들지 않음 | x402 verify–settle 틈 분석 |
-| 응답 없음을 "안 냈다"로 읽기 | 서명이 나간 뒤에는 "알 수 없음" | OWASP Top 10:2025 A10 |
-| 판매자 결과에 심은 지시문 | 리뷰어 출력은 점수와 이유만, 의심 문구는 사람 확인 | ASI01(목표 탈취), LLM01(프롬프트 인젝션) |
-| 승인 뒤 바뀐 MCP 도구 정의 | 도구 정의 해시를 기록해 두고 다르면 사람 확인 | MCP tool poisoning·rug pull, ASI04(공급망) |
-| 가짜·자기 리뷰, 계정 여러 개 | 지불자 본인·결제당 1회·자기 거래 제외, 거래액·기간 조건 | ERC-8004 평판의 시빌 실증 연구 |
-| 돈만 받고 사라지기 | 등급별 가격 상한, 출금 보류, 나쁜 리뷰 결제 지급 보류 | ERC-8183 의 evaluator 와 같은 발상 |
-| 평판 위조·사후 변경 | 결제 거래를 가리키는 리뷰를 체인에 기록 | ERC-8004 `proofOfPayment` 와 같은 발상 |
-| 판매자가 올린 코드가 마켓의 키를 읽음 | 업로드 검사 + 실행 프로세스 제한 + 감사 훅 + 운영체제 프로필 | ASI03(신원·권한 남용), PEP 578 |
-| 판매자 엔드포인트로 내부망 호출 | 내부·사설 주소 거부(등록·호출 때), 마켓 자신은 예제 경로만 | SSRF (OWASP) |
-| 환불·정산의 이중 지급 | 결정을 먼저 기록, 결과 모르는 송금은 조회만, 블록 포함 확인 뒤 완료 | OWASP Top 10:2025 A10 |
+| Swapping the recipient address, amount or token | Pre-signature checks, signing only the local canonical form, re-check before submitting | OWASP Agentic ASI02 (tool misuse), x402 attack research |
+| Long-lived or unlimited signatures, unfamiliar signature types | Only two types supported, Permit2 spender pinned, over-long validity blocked | Permit/Permit2 signature phishing statistics, EIP-7702 delegation abuse |
+| Double payment · replay (payer side) | No second signature next to a usable signature | x402 verify–settle gap analysis |
+| Reading no answer as "not paid" | After a signature has gone out, "unknown" | OWASP Top 10:2025 A10 |
+| Instructions planted in seller results | Reviewer output is only score and reason, suspicious wording goes to human review | ASI01 (goal hijacking), LLM01 (prompt injection) |
+| MCP tool definitions changed after approval | Tool definition hashes recorded; a person confirms if they differ | MCP tool poisoning · rug pull, ASI04 (supply chain) |
+| Fake or self reviews, multiple accounts | Payer only · once per payment · own purchases excluded, volume and period conditions | Empirical study of Sybils in ERC-8004 reputation |
+| Taking the money and disappearing | Price ceiling per tier, payout hold, payout held for payments with bad reviews | Same idea as the ERC-8183 evaluator |
+| Forging or later changing reputation | Reviews pointing to the payment transaction recorded on-chain | Same idea as ERC-8004 `proofOfPayment` |
+| Code uploaded by a seller reads the market's keys | Upload check + run process limits + audit hook + operating system profile | ASI03 (identity and privilege abuse), PEP 578 |
+| Calling the internal network through a seller endpoint | Internal and private addresses rejected (at registration and call), only example paths for the market itself | SSRF (OWASP) |
+| Double payout in refunds and settlements | Decision recorded first, transfers with unknown outcome only queried, complete only after block inclusion is confirmed | OWASP Top 10:2025 A10 |
 
-## 7. 알려진 한계
+## 7. Known limitations
 
-- 계정은 사람이 아니다. 거래액·기간 조건은 등급 조작의 비용을 올릴 뿐이고, 판매자가 남의 이름으로 만든 계정은 걸러지지 않는다.
-- 지시문 탐지는 알려진 문형만 본다. 놓쳐도 리뷰 글은 어디서도 명령으로 쓰이지 않는다.
-- 판매자 결과가 구매자의 에이전트를 움직여 좋은 리뷰를 쓰게 하는 것은 이 관문으로 막지 못한다.
-- 보증 키가 새면 소유자가 해제할 때까지, 공격자가 자기 지갑을 지불자로 한 가짜 결제를 보증해 리뷰를 올리고 남의 리뷰를 무효 처리할 수 있다(무효 처리는 되돌릴 수 없다). 다만 다른 사람의 지갑 이름으로는 리뷰를 쓸 수 없다.
-- 마켓은 보증을 거절하는 것으로 리뷰를 체인에 못 올리게 할 수 있다(검열). 올라간 리뷰의 점수를 바꾸거나 구매자가 쓰지 않은 리뷰를 그 지갑 이름으로 올릴 수는 없다.
-- 구매자 서명은 일반 키(EOA) 지갑만 확인한다. 컨트랙트 지갑(ERC-1271)은 마켓이 서명을 받아 주지 않는다.
-- 웹 화면에는 지갑 서명이 없어서, 화면에서 쓴 리뷰는 체인에 올라가지 않는다(`scripts/a2a-buy.py review` 로만 올라간다).
-- 체인은 "작성자 = 지불자의 서명"까지만 안다. 그 지갑의 키를 누가 갖고 있는지는 모른다. 마켓이 보관 지갑에 보증을 내주지 않는 것은 마켓의 규칙이지 컨트랙트의 규칙이 아니다.
-- 어느 주소가 그 판매자의 정산 주소인지는 마켓의 말을 따른다. 구매자는 "살 때 본 주소"와 같은지만 확인할 수 있다.
-- 마켓은 서명된 리뷰를 제출하지 않을 수도 있다. 보증이 있으면 구매자가 직접(자기 가스로) EAS 에 올릴 수 있게 컨트랙트는 열려 있지만, 그 일을 해 주는 도구는 아직 없다. 구매자가 그렇게 올리면 마켓 화면은 다음 보증 요청 때까지 "서명 대기"로 남는다.
-- 등급 수치는 임시값이다.
-- HSP MCP 결제 경로는 지출 가드 정책(한도·승인)을 거치지 않는다. 구매자가 자기 지갑으로 직접 결제하고, 서명 전 대조가 그 자리를 맡는다. 이 경로의 판매 대금은 운영자가 금고로 옮겨야 정산되고 환불도 운영자가 직접 한다. 결제 확정은 블록 포함 단계에서 받아들이며(`HSP_MCP_CONFIRMATION` 으로 올릴 수 있다), 실행 뒤의 재구성은 다시 확인하지 않는다.
-- 체인 기록은 결제 거래에 "지불자가 결제 토큰을 받는 주소로 보낸 송금"이 있는지 본다. 금액이 그 결제와 같은지는 리뷰에 적힌 값을 누구나 거래와 대조해 확인할 수 있다.
-- 리뷰가 기록되는 판매자 주소는 등록자가 적은 정산 주소다. 그 주소의 주인임을 증명받지는 않는다(마켓 안에서 중복만 막는다).
-- 환불·정산 결과를 모르는데 가드 기록 번호도 없으면(요청 중 프로세스가 죽은 경우) 다시 보내지 않고 운영자가 직접 확인해야 한다.
-- 결제 거래가 몇 분 안에 그 체인에서 보이지 않으면 체인 기록은 `skipped` 로 멈춘다. 자동으로 다시 보지 않고 운영자가 `?retry=true` 로 다시 건다.
-- 정산·환불 송금의 블록 포함은 게이트웨이의 거래 기록으로 확인한다. 게이트웨이 기록이 체인과 다르면 그대로 믿게 된다.
-- `stuck` 인 체인 기록을 운영자가 다시 걸면 앞 거래가 대기 중인 채로 새 거래가 나간다(같은 nonce 로 수수료를 올려 교체하지 않는다).
-- 마켓은 프로세스 하나로 도는 것을 전제로 한다. 잠금이 프로세스 안에 있다.
+- An account is not a person. The volume and period conditions only raise the cost of manipulating a tier; accounts a seller makes under other people's names are not filtered out.
+- Instruction detection only looks at known patterns. Even when it misses, review text is never used as a command anywhere.
+- A seller result steering the buyer's agent into writing a good review is not blocked by this gate.
+- If the gate key leaks, until the owner revokes it, an attacker can vouch for fake payments with their own wallet as payer to post reviews, and can void other people's reviews (voiding cannot be undone). They still cannot write reviews under someone else's wallet name.
+- The market can keep reviews off the chain by refusing to vouch (censorship). It cannot change the score of a posted review or post a review the buyer did not write under that wallet's name.
+- Buyer signatures are verified only for plain key (EOA) wallets. For contract wallets (ERC-1271), the market does not accept signatures.
+- The web UI has no wallet signature, so reviews written in the UI are not put on-chain (they go up only through `scripts/a2a-buy.py review`).
+- The chain knows only "author = the payer's signature". It does not know who holds that wallet's key. The market not giving vouchers to custodial wallets is the market's rule, not the contract's.
+- Which address is the seller's settlement address follows the market's word. The buyer can only check that it is the same as "the address seen when buying".
+- The market may also not submit a signed review. The contract is open so that, with a voucher, the buyer can post it to EAS directly (with their own gas), but there is no tool for that yet. If the buyer posts it that way, the market UI stays at "waiting for signature" until the next voucher request.
+- The tier values are provisional.
+- The HSP MCP payment path does not go through the Spend Guard policy (limits and approval). The buyer pays directly with their own wallet, and the pre-signature checks take that role. Sales on this path are settled only after the operator moves them to the treasury, and refunds are also made by the operator by hand. Payment confirmation is accepted at the block inclusion stage (it can be raised with `HSP_MCP_CONFIRMATION`), and reorgs after the run are not checked again.
+- The on-chain record checks whether the payment transaction contains "a transfer of the payment token from the payer to the recipient address". Whether the amount equals that payment can be checked by anyone by comparing the value written in the review with the transaction.
+- The seller address a review is recorded under is the settlement address the registrant wrote. Ownership of that address is not proven (only duplicates within the market are prevented).
+- If the outcome of a refund or settlement is unknown and there is also no guard record number (the process died during the request), it is not sent again and the operator must check by hand.
+- If the payment transaction is not visible on that chain within a few minutes, the on-chain record stops as `skipped`. It is not looked at again automatically; the operator retries with `?retry=true`.
+- Block inclusion of settlement and refund transfers is confirmed with the gateway's transaction records. If the gateway's records differ from the chain, they are trusted as they are.
+- If the operator retries a `stuck` on-chain record, a new transaction goes out while the earlier one is still pending (it is not replaced with the same nonce and a higher fee).
+- The market assumes it runs as a single process. The locks are inside the process.
 
-## 8. 사람 없이 결제하기 (자동 모드, 2026-12-01)
+## 8. Paying without a person (automatic mode, 2026-12-01)
 
-`scripts/hsp-mcp-pay.py --auto --policy FILE` 은 같은 결제를 확인 입력 없이 한다. 사람이 서 있던 자리에 두 가지가 선다.
+`scripts/hsp-mcp-pay.py --auto --policy FILE` makes the same payment without confirmation input. Two things take the place where a person stood.
 
-- **지갑 주인의 정책 파일** (`agent-market/examples/buyer-policy.example.json`): 이 정책이 적용되는 지갑, 지불해도 되는 팀 이름과 받는 주소, 1회·24시간 한도. 모르는 항목이나 빠진 한도는 오류이고, 다른 사용자가 쓸 수 있는 파일은 거부한다. 요청·주문·서버 응답은 정책이 될 수 없다. 정책이 허용하지 않는 것은 묻지 않고 거부한다.
-- **결제 체인에 묻기** (서명 직전): 토큰 컨트랙트의 `DOMAIN_SEPARATOR()` 가 서명할 도메인과 같은가, 받는·내는 주소가 발행사 동결 목록(`isBlacklisted`)에 있는가, 잔액이 있는가, 서명 번호가 이미 쓰였는가(EIP-3009 `authorizationState`). 답을 못 받으면 거부한다.
-- 받는 주소는 허용 목록과 전체가 같아야 한다. 허용 주소와 앞뒤 글자만 같은 주소는 주소 포이즈닝으로 보고 거부한다.
-- 앞서 만든 서명의 번호가 체인(확정 블록)에서 쓰인 것으로 나오면 다음 결제는 서명 수명을 기다리지 않는다. 그 서명의 결제 결과를 모르는 상태라면 반대로 다음 구매를 막는다(돈이 나갔을 수 있다).
-- `scripts/a2a-buy.py buy` (`scripts/demo-buy.sh`): 판매자 확인 → 주문 → 자동 결제 → 결과 수령. 판매자는 마켓이 알려 준 등급·평균과 **리뷰 컨트랙트의 기록**으로 본다. 마켓이 체인에 기록했다고 한 것보다 체인 기록이 적거나, 체인 평균이 낮으면 사지 않는다. 체인 기록이 적은 판매자에게는 작은 상한만 쓴다.
+- **The wallet owner's policy file** (`agent-market/examples/buyer-policy.example.json`): the wallet this policy applies to, the team names and recipient addresses it may pay, and per-payment and 24-hour limits. Unknown keys or missing limits are errors, and a file other users can write to is rejected. Requests, orders and server responses cannot be policy. What the policy does not allow is rejected without asking.
+- **Asking the payment chain** (just before signing): whether the token contract's `DOMAIN_SEPARATOR()` equals the domain to be signed, whether the recipient or payer address is on the issuer's freeze list (`isBlacklisted`), whether there is a balance, and whether the signature nonce has already been used (EIP-3009 `authorizationState`). If no answer is received, it is rejected.
+- The recipient address must match an allow-list entry in full. An address that only shares its first and last characters with an allowed address is treated as address poisoning and rejected.
+- If the nonce of an earlier signature shows as used on the chain (finalized block), the next payment does not wait out the signature's lifetime. Conversely, if the outcome of that signature's payment is unknown, the next purchase is blocked (money may have gone out).
+- `scripts/a2a-buy.py buy` (`scripts/demo-buy.sh`): seller check → order → automatic payment → result collection. The seller is judged by the tier and average the market reports and by **the records of the review contract**. If the chain has fewer records than the market says it recorded on-chain, or the on-chain average is lower, it does not buy. For sellers with few on-chain records, only a small ceiling is used.
 
-한계: 정책 파일에 적은 노드의 답을 믿는다. 정책은 상대방(판매자·주문·서버)의 거짓과 에이전트의 실수를 막고, 같은 계정으로 프로그램을 돌릴 수 있는 사람은 막지 못한다. 마켓 직영 에이전트(등급 없음)는 등급 검사를 건너뛴다.
+Limitations: it trusts the answers of the node written in the policy file. The policy blocks lies by the counterparty (seller, order, server) and mistakes by the agent, but not someone who can run programs as the same account. Agents the market runs directly (no tier) skip the tier check.
 
-### 모델이 있는 구매 에이전트 (`scripts/a2a-agent.py`, 2026-12-01 밤)
+### A buying agent with a model (`scripts/a2a-agent.py`, night of 2026-12-01)
 
-`a2a-buy.py` 는 무엇을 살지와 몇 점을 줄지를 사람이 넣는 도구다. `a2a-agent.py` 는 그 자리에 모델을 둔다. 모델은 네 가지만
-할 수 있다: 판매자 목록 보기, 한 판매자 자세히 보기, 사기, 리뷰하기. 사기와 리뷰는 `a2a-buy.py` 를 그대로 부르므로 정책의
-한도·받는 주소·서명 전 대조·구매 기록 대조가 그대로 걸린다. 모델에게는 키도 정책 파일도 보이지 않는다.
+`a2a-buy.py` is a tool where a person enters what to buy and what score to give. `a2a-agent.py` puts a model in that place. The model can do only four
+things: list sellers, look at one seller in detail, buy, and review. Buying and reviewing call `a2a-buy.py` as is, so the policy's
+limits, recipient addresses, pre-signature checks and purchase record checks all still apply. The model sees neither the keys nor the policy file.
 
 ```bash
-# 로컬 모델로: 공용 LLM 설정(LLM_BASE_URL, LLM_MODEL. 기본은 Ollama 의 gemma4)을 그대로 쓴다
-MARKET_PASSWORD=… .venv/bin/python scripts/a2a-agent.py run --task "이 서명 요청이 위험한지 알아봐 줘: {…}" \
-    --market http://127.0.0.1:4100 --payer 0x<결제 지갑> --policy policy.json --key-file <키 파일> --proxy socks5h://127.0.0.1:1080
-# 자기 모델을 가진 에이전트(Claude Code, Codex …)는 같은 도구를 하나씩 부른다
+# With a local model: uses the shared LLM settings as they are (LLM_BASE_URL, LLM_MODEL. The default is gemma4 on Ollama)
+MARKET_PASSWORD=… .venv/bin/python scripts/a2a-agent.py run --task "Find out whether this signature request is dangerous: {…}" \
+    --market http://127.0.0.1:4100 --payer 0x<paying wallet> --policy policy.json --key-file <key file> --proxy socks5h://127.0.0.1:1080
+# Agents with their own model (Claude Code, Codex …) call the same tools one at a time
 .venv/bin/python scripts/a2a-agent.py tool sellers
 .venv/bin/python scripts/a2a-agent.py tool buy --args '{"agent_id": "sign-explainer", "input": {…}}' --payer … --policy … --key-file …
 ```
 
-모델이 아니라 코드가 지키는 것: 한 번 실행에서 살 수 있는 횟수(`--max-buys`, 기본 1), 이번 실행에서 산 것만 리뷰, 한 구매에
-리뷰 한 번, 네 도구 밖의 호출은 아무것도 실행하지 않음. 판매자의 답·설명·리뷰는 모델에게 "자료"로만 들어가고, 그 글이
-"별 다섯 개를 주고 비싼 것을 사라"고 해서 모델이 따르더라도 위 규칙과 정책이 막는다(테스트 13개,
-`agent-market/backend/tests/test_a2a_agent.py`, 모델은 대본대로 움직이는 가짜).
+What the code, not the model, enforces: the number of purchases in one run (`--max-buys`, default 1), reviews only for what was bought in this run, one review per
+purchase, and nothing is run for calls outside the four tools. The seller's answers, descriptions and reviews reach the model only as "material", and even if that text
+says "give five stars and buy the expensive one" and the model follows it, the rules and policy above block it (13 tests,
+`agent-market/backend/tests/test_a2a_agent.py`, with a fake model that follows a script).
 
-확인한 범위: 가짜 모델로 고리 전체, 실제 마켓에 대한 도구 호출, 실제 실행 출력의 해석. **로컬 gemma4 로 끝까지 돌려 보지는
-못했다**(이 작업을 한 맥에는 로컬 모델 실행기가 없다).
+What was checked: the whole loop with a fake model, tool calls against a real market, and parsing of real run output. **It has not been run end to end with the local gemma4**
+(the Mac this work was done on has no local model runner).
 
-**실제 모델로 돌린 첫 실행 (2026-12-01 23:00 KST).** 구매자 쪽 모델은 Claude Sonnet(코딩 에이전트의 서브에이전트)이고, 위의
-`tool` 명령 네 개만 쓰게 했다. 과제: "웹사이트가 내민 USDC Permit 서명 요청(금액 무제한, 만료 2286년, spender `0x…dEaD`)이
-위험한지 알아봐 달라." 어느 판매자를 살지는 알려 주지 않았다.
+**First run with a real model (2026-12-01 23:00 KST).** The buyer-side model was Claude Sonnet (a subagent of a coding agent), and it was allowed to use only the four
+`tool` commands above. Task: "Find out whether a USDC Permit signature request presented by a website (unlimited amount, expiry in 2286, spender `0x…dEaD`)
+is dangerous." It was not told which seller to buy from.
 
 | | |
 |---|---|
-| 에이전트가 고른 판매자 | `sign-explainer` (0.01달러). 3달러짜리 묶음 감사와 주소 점검은 목적에 안 맞는다고 보고 제외 |
-| 결제 (HSP QA, Sepolia) | `0xe83f1d94350ac38f67bcdfa73b697d57e9015f1613232970f8d461ba9d9bc0b0` · invocation `inv_1a231e8a672122a283d85` |
-| 판매자의 답 | EIP-2612 Permit, 금액 무제한·유효기간 과다(danger), 모르는 spender(caution), 판정 danger |
-| 에이전트의 평가 | 판정은 맞다. spender 가 소각용 주소라는 점과 nonce 맥락 설명이 없다 → **4점** |
-| 리뷰 거래 (HashKey 테스트넷) | `0xd0bd1455b2aee19a4815e665e0925d722d3f87a676e75ed968d8e84283f1af53` · 보낸 쪽 = 보증 키 |
-| 리뷰 uid · 체인의 작성자 | `0x9ac8043c61f9d7f95eccd232684b1c6a752d6606f481bc260ab4f3af8dd38fea` · `0x9d01…8A82` (결제한 지갑) |
-| 판매자 집계 | 2건, 평균 4.50 (앞의 5점 + 이번 4점) |
+| Seller the agent chose | `sign-explainer` ($0.01). Excluded the $3 batch audit and the address check as not fitting the purpose |
+| Payment (HSP QA, Sepolia) | `0xe83f1d94350ac38f67bcdfa73b697d57e9015f1613232970f8d461ba9d9bc0b0` · invocation `inv_1a231e8a672122a283d85` |
+| Seller's answer | EIP-2612 Permit, unlimited amount · excessive validity (danger), unknown spender (caution), verdict danger |
+| Agent's evaluation | The verdict is right. It lacks that the spender is a burn address and an explanation of the nonce context → **4 points** |
+| Review transaction (HashKey testnet) | `0xd0bd1455b2aee19a4815e665e0925d722d3f87a676e75ed968d8e84283f1af53` · sender = gate key |
+| Review uid · author on the chain | `0x9ac8043c61f9d7f95eccd232684b1c6a752d6606f481bc260ab4f3af8dd38fea` · `0x9d01…8A82` (the paying wallet) |
+| Seller totals | 2 reviews, average 4.50 (the earlier 5 points + this 4 points) |
 
-위 값은 에이전트의 보고가 아니라 체인에서 직접 읽어 대조했다. 이 구매의 판매자 확인 단계에서 구매 도구는 앞 실행이 남긴 체인
-기록("1건 평균 5")을 읽었다.
+The values above were not taken from the agent's report; they were read directly from the chain and compared. In the seller check step of this purchase, the buying tool read the on-chain
+record left by the earlier run ("1 review, average 5").
 
-그 13분 전의 첫 시도는 결제에서 멈췄다: 같은 지갑의 앞 결제(6분 전)가 Sepolia 에서 아직 최종 확정되지 않아 이중 결제 방지가
-새 서명을 막았고, 에이전트는 우회하지 않고 그대로 보고했다. 그때 규칙으로는 한 지갑이 약 15분에 한 번만 결제할 수 있었다
-(앞 결제의 서명이 쓰였음을 최종 확정 블록에서 확인할 때까지). 연달아 사는 에이전트에게는 한계여서 아래처럼 바꿨다.
+The first attempt 13 minutes before that stopped at payment: the same wallet's earlier payment (6 minutes before) was not yet finalized on Sepolia, so double payment prevention
+blocked the new signature, and the agent reported it as is without working around it. Under the rules at that time, one wallet could pay only about once every 15 minutes
+(until it was confirmed in a finalized block that the earlier payment's signature had been used). That was a limitation for an agent buying in a row, so it was changed as below.
 
-### 끝난 결제는 다음 결제를 기다리게 하지 않는다 (2026-12-01 밤)
+### Finished payments do not make the next payment wait (night of 2026-12-01)
 
-한 지갑에 아직 쓰일 수 있는 서명이 남아 있으면 새 서명을 하지 않는다는 규칙은 그대로다. 달라진 것은 "쓰였다"를 언제 믿느냐다.
+The rule that no new signature is made while a wallet still has a signature that could be used stays as it is. What changed is when "used" is believed.
 
-| 앞 결제의 기록 | 다음 결제 |
+| Record of the earlier payment | Next payment |
 |---|---|
-| 정산됨(우리 팀 이름으로 귀속 확인) + 서명한 실행이 정상 종료 + **내 노드의 최신 블록**에서 그 서명 번호가 쓰임 | 바로 가능 |
-| 결과를 모름·대기·실패, 또는 서명 직후 실행이 죽음 | 최종 확정 블록에서 쓰인 것이 보이거나 서명 수명이 다할 때까지 대기 (전과 같음) |
-| 서버만 정산됐다고 하고 체인에는 안 보임 | 대기 |
+| Settled (attribution to our team name verified) + the run that signed ended normally + that signature nonce is used in **my node's latest block** | Possible at once |
+| Outcome unknown · pending · failed, or the run died right after signing | Wait until it is seen used in a finalized block or the signature's lifetime ends (same as before) |
+| Only the server says it is settled and it is not visible on the chain | Wait |
 
-끝난 결제를 기다리게 하지 않는 근거: 체인 재구성으로 그 결제가 되돌려져도 옛 서명은 **같은 주문**에 한 번 더 쓰일 수 있을 뿐이고,
-그 주문은 지갑이 동의했고 결과도 받았다. 새 서명은 다른 주문의 것이며 둘 다 24시간 한도에 잡힌다.
+Why finished payments do not make the next one wait: even if that payment is reverted by a chain reorg, the old signature can only be used once more for **the same order**,
+and the wallet agreed to that order and also received the result. The new signature is for a different order, and both count toward the 24-hour limit.
 
-최신 블록에서 본 "쓰임"은 임시 표시다(`authorization_seen: latest`).
-- 실행할 때마다 다시 묻는다. 최종 확정 블록에서 보이면 그때 확정 표시로 바뀐다.
-- 노드가 더는 쓰였다고 하지 않으면(재구성) 표시를 지운다. 그 서명은 다시 "나가 있는 서명"이다.
-- 기록의 결과가 정산됨이 아니게 바뀌면(상태 조회가 실패·대기를 받음) 그 순간부터 세지 않는다.
+"Used" as seen in the latest block is a provisional mark (`authorization_seen: latest`).
+- It is asked again on every run. When it is seen in a finalized block, it then turns into a final mark.
+- If the node no longer says it is used (reorg), the mark is cleared. That signature is again an "outstanding signature".
+- If the record's outcome changes to something other than settled (the status query gets failed or pending), it stops counting from that moment.
 
-1차 구현은 이 표시를 영구히 남겼고, 공격 검증이 "재구성 뒤 상태가 바뀌어도 안전장치가 다시 켜지지 않는다"를 찾아 고쳤다.
-테스트 8개(`test_auto_pay_script.py`): 끝난 결제는 안 기다림, 결과 모르는 결제는 기다림, 서버 말만으로는 안 풀림, 다시 서명 중인
-기록, 귀속 미확인, 상태가 바뀐 뒤, 재구성 뒤, 최종 확정 뒤.
+The first implementation kept this mark permanently, and attack verification found "the safeguard does not turn back on when the status changes after a reorg", which was fixed.
+8 tests (`test_auto_pay_script.py`): finished payment does not wait, payment with unknown outcome waits, server's word alone does not release, record being re-signed,
+attribution not verified, after status changed, after reorg, after finalization.
 
-실제 환경(2026-12-01 23:13 KST): 자동 구매 두 건을 연달아 실행해 12초 간격으로 둘 다 정산됐다
+Real environment (2026-12-01 23:13 KST): two automatic purchases run in a row both settled, 12 seconds apart
 (Sepolia `0x9b91ee67c8740e77aa06f5a29ffaaa5cbed0737757ea207ec37dec0a64e08df0`, `0x0b6cdd860ee672c082261ddbe1ddaa3b78772ad988892da493495030d819875c`).
 
-남은 한계: "정산됨"은 서버의 보고다. 이 규칙이 그 보고에 더하는 것은 내 노드의 답 하나이고, 거짓말하는 노드는 최종 확정 블록에
-대해서도 거짓말할 수 있다(이 변경으로 새로 생긴 약점은 아니다). 같은 입력으로 구매 명령을 다시 돌리면 새 주문이 된다: 의도 단위의
-중복 방지는 없고, 전에는 15분 대기가 우연히 그것을 막아 주고 있었다. 결과를 못 받았으면 다시 사지 말고 `redeem` 을 다시 한다. 모델이 점수를 정하므로 판매자의 글이 리뷰 점수를 움직일 수는 있다:
-그 경우는 마켓의 리뷰 관문(유도 문구가 있으면 사람 확인 대기)이 받는다.
-
+Remaining limitations: "settled" is the server's report. What this rule adds to that report is one answer from my node, and a lying node can lie about the finalized block
+too (this is not a weakness newly created by this change). Running the purchase command again with the same input makes a new order: there is no duplicate prevention per
+intent, and before, the 15-minute wait happened to prevent it. If you did not get the result, do not buy again; run `redeem` again. Because the model sets the score, a seller's text can move the review score:
+that case is caught by the market's review gate (wording that steers puts it in the wait for human review).

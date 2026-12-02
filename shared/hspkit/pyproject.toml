@@ -1,10 +1,11 @@
 [project]
 name = "hspkit"
 version = "1.0.0"
-description = "HSP (HashKey Settlement Platform) toolkit: merchant client, AP2 Payment Mandate, EIP-712 wallet signing, spend-policy guard, x402-style paywall, LLM client"
+description = "HSP (HashKey Settlement Platform) toolkit: HSP Agentic Payment MCP client and pre-signature checks, payment chain access, EIP-712 wallet signing, spend-policy engine, LLM client"
 requires-python = ">=3.11"
 dependencies = [
-  "httpx>=0.27",
+  "httpx[socks]>=0.27",   # socks5h:// proxy to the allow-listed HSP egress IP (HSP_PROXY_URL)
+  "eth-abi>=5",
   "pydantic>=2.8",
   "eth-account>=0.13",
   "cryptography>=43",

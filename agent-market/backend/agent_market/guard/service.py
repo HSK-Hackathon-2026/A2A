@@ -1,47 +1,50 @@
 """Spend Guard engine — built into Delego.
 
-The agent (gemma4 chat, MCP-delegated clients, the OpenAI-compatible API) never holds a key. It asks the guard to
-pay an HSP flow. The guard:
-  1. fetches the Cart Mandate from the HSP gateway (never trusts the caller's copy),
-  2. verifies the merchant's ES256K authorization and cart_hash,
-  3. evaluates the wallet's spend policy (limits, recipients, expiry, budgets, velocity),
-  4. only then decrypts the custodied key, signs the Payment Mandate (EIP-712) and
-     submits it to the gateway, and tracks the on-chain status.
-Denied requests never reach the signer — the block happens at the signing step.
+The agent (gemma4 chat, MCP-delegated clients, the OpenAI-compatible API) never holds a key. It asks the guard to pay
+an HSP order (``flow_id``) on the terms the buyer agreed to (``expected``: merchant, receiving address, amount,
+network, coin — the market's 402, i.e. the buyer's own state). The guard:
+  1. reads the order HSP holds (HSP Agentic Payment MCP: get_chain_config, get_order) and checks it field by field
+     against the agreed terms (``hspkit.hsp_mcp_checks``), never trusting the caller's or the server's copy;
+  2. evaluates the wallet's spend policy (limits, recipients, expiry, budgets, velocity, scope, sellers);
+  3. only then pays through ``hspkit.hsp_mcp_pay.pay_order``: the quote is checked, the payment chain is asked
+     (token contract, freeze lists, nonce, balance), the custodied key signs the object rebuilt from checked
+     values, HSP submits and settles, and the guard waits for HSP's confirmation.
+Denied requests never reach the signer. A payment counts as executed only after HSP confirmed it; a submitted payment
+without confirmation is ``unconfirmed`` (the money may have moved) and the reconcile loop resolves it.
+
+Treasury transfers (refunds, settlements) are EIP-3009 authorizations the custodied treasury signs and the guard
+sends on the payment chain itself (``hspkit.chain``); with no node configured they are left to an operator.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import secrets
-import time
 import weakref
 from collections.abc import Callable
-from datetime import timedelta
-from decimal import Decimal
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-import httpx
-from hspkit import es256k
-from hspkit.canonical import fmt_amount, hash_canonical, to_decimal, to_units
-from hspkit.db import Database, dumps, loads
-from hspkit.mandate import (
-    attach_signature,
-    build_payment_mandate,
-    checksum,
-    new_wallet,
-    sign_typed_data,
-    transfer_authorization,
-)
-from hspkit.merchant import SUCCESS_STATES, amount_due, meets_confirmation
-from hspkit.networks import find_token
-from hspkit.policy import Decision, GuardContext, PaymentIntent, ScopeState, SpendPolicy, evaluate
+from hspkit.auto_pay import chain_reasons
+from hspkit.canonical import fmt_amount, to_decimal, to_units
+from hspkit.chain import ChainError, GasKey, SendUnknown
+from hspkit.db import dumps, loads
+from hspkit.hsp_mcp import HspMcpError
+from hspkit.hsp_mcp_checks import HSP_QA_TOOL_PINS, Expected, check_order, check_tools
+from hspkit.hsp_mcp_pay import CLOCK_MARGIN_SEC, PayResult, pay_order, track_payment
+from hspkit.hsp_status import SUCCESS_STATES, confirmed_states, status_rank
+from hspkit.mandate import checksum, new_wallet, sign_typed_data, transfer_authorization
+from hspkit.networks import Token, find_token
+from hspkit.policy import Check, Decision, GuardContext, PaymentIntent, ScopeState, SpendPolicy, evaluate
+from hspkit.rail import RailConfig
 from hspkit.util import iso, iso_now, new_id, now, parse_iso
 
 from .custody import Custody
 from .rules import RULE_NAMES, channel_label, channel_of
-from .store import SCHEMA
+from .signatures import SignatureBook
+from .store import open_db
 
 log = logging.getLogger("agent_market.guard")
 
@@ -59,35 +62,143 @@ DEFAULT_POLICY: dict[str, dict[str, Any]] = {
     "treasury": {"max_per_tx_usd": "500.00", "daily_limit_usd": "5000.00",
                  "allowed_purposes": ["refund", "settlement", "payout"]},
 }
+PAYMENT_STATUS = {"allow": "executing", "deny": "blocked", "approval_required": "awaiting_approval"}
+EXPECTED_FIELDS = ("merchant_name", "pay_to", "amount_usd", "network", "coin")
+# what the host's item resolver may say about an order (anything else it returns is ignored)
+ITEM_STR = ("agent_id", "agent_name", "category", "seller_tier", "seller_score", "seller_onchain_average",
+            "listed_price_usd")
+ITEM_INT = ("seller_reviews", "seller_onchain_reviews", "seller_onchain_claimed")
+# transfer decisions that may move money (or already did): they hold a refund's amount and a batch id
+ACTIVE_TRANSFER = ("executing", "awaiting_approval", "unconfirmed", "executed", "manual")
+_OLD_DEFAULT_NETWORKS = ["hashkey-testnet"]  # the sandbox-era default every stored policy got
+_OLD_DEFAULT_VALIDITY = 300
+
+
+def _decide(checks: list[Check], allowed: str) -> Decision:
+    """The same three results as ``hspkit.policy.evaluate``, over the policy checks plus the HSP order checks."""
+    violations = [c for c in checks if not c.ok and c.severity != "info"]
+    blocking = [c for c in violations if c.severity == "block"]
+    if blocking:
+        return Decision(result="deny", checks=checks, violations=violations,
+                        summary="Blocked: " + "; ".join(f"{c.name} — {c.detail}" for c in blocking))
+    if violations:
+        return Decision(result="approval_required", checks=checks, violations=violations,
+                        summary="Awaiting approval: " + "; ".join(c.detail for c in violations))
+    return Decision(result="allow", checks=checks, violations=[], summary=allowed)
+
+
+def _merge_checks(old: list[dict[str, Any]] | None, new: list[Check]) -> list[dict[str, Any]]:
+    """Checks of a later step replace earlier checks with the same code; the rest keep their order."""
+    out = [dict(c) for c in old or []]
+    index = {c["code"]: i for i, c in enumerate(out)}
+    for c in new:
+        d = c.model_dump()
+        if d["code"] in index:
+            out[index[d["code"]]] = d
+        else:
+            index[d["code"]] = len(out)
+            out.append(d)
+    return out
+
+
+def _violations(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [c for c in checks if not c.get("ok") and c.get("severity") != "info"]
+
+
+def _totals_ok(contents: dict[str, Any]) -> bool:
+    """The order's display items add up to its total (no items: nothing to compare)."""
+    details = ((contents.get("payment_request") or {}).get("details") or {}) if isinstance(contents, dict) else {}
+    items = details.get("display_items") or []
+    if not items:
+        return True
+    try:
+        total = to_decimal(details["total"]["amount"]["value"])
+        return sum((to_decimal(i["amount"]["value"]) for i in items), start=Decimal(0)) == total
+    except (KeyError, TypeError, ValueError, InvalidOperation):
+        return False
+
+
+def _payment(res: PayResult) -> dict[str, Any] | None:
+    """HSP's payment object, with HSP's status of the order kept next to it."""
+    if res.payment is None and res.status is None:
+        return None
+    out = dict(res.payment or {})
+    if res.status:
+        out.setdefault("status", res.status)
+    return out
+
+
+def _when(v: Any) -> datetime | None:
+    try:
+        return parse_iso(v) if isinstance(v, str) else None
+    except ValueError:
+        return None
 
 
 class Guard:
-    def __init__(self, data_dir: Path, gateway_url: str, mode: str = "sandbox"):
-        data_dir.mkdir(parents=True, exist_ok=True)
-        self.db = Database(data_dir / "guard.db", SCHEMA)
-        self.custody = Custody(data_dir)
-        self.gateway_url = gateway_url.rstrip("/")
-        self.mode = mode
-        # sandbox: the gateway is the trust root — merchant directory, faucet, failure simulation
-        self.sandbox = mode == "sandbox"
-        # chain helpers (/sandbox/balances, /sandbox/chain/*: balances, relayer transfers). Also served by our live
-        # bridge in front of HashKey's HSP — the app turns this on after its health check. The bridge's merchant
-        # directory is never trusted in live mode (it may still list sandbox-era keys under our merchant's name).
-        self.helpers = self.sandbox
-        # one gateway client per event loop: the engine is reached from the server loop and, through the in-process
-        # transport, from any other loop that holds a guard client (tests, scripts)
-        self._http: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = weakref.WeakKeyDictionary()
-        self._tasks: list[asyncio.Task] = []
-        self._dir_synced = 0.0
-        # flow_id -> {"agent_id", "agent_name", "category"}: set by the host (the market owns the flow → skill mapping)
-        self.item_resolver: Callable[[str], dict[str, Any] | None] | None = None
+    receipt_timeout = 90.0       # how long a transfer waits for its receipt before it is reported unconfirmed
+    receipt_poll = 2.0
+    hsp_poll = 2.0               # query_payment interval while a payment waits for HSP's confirmation
+    approval_timeout = 120.0     # wait for HSP after a human approved
+    transfer_validity_sec = 900  # how long a treasury transfer authorization stays usable
+    reconcile_every = 5.0
 
-    async def http(self) -> httpx.AsyncClient:
+    def __init__(self, data_dir: Path, rail: RailConfig):
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self.db = open_db(str(data_dir / "guard.db"))
+        self.custody = Custody(data_dir)
+        self.rail = rail
+        self.signatures = SignatureBook(self.db)
+        self._tasks: list[asyncio.Task] = []
+        # one lock per wallet and event loop: a second payment of the same wallet waits, then meets the
+        # one-live-signature rule (asyncio locks belong to the loop they were first awaited on)
+        self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = \
+            weakref.WeakKeyDictionary()
+        self._tools_check: Check | None = None  # tool definitions of the QA server, compared once per process
+        # decisions a request of this process is executing right now; any other "executing" decision was left by a
+        # run that died (crash, cancelled request) and is finished by reconcile
+        self._inflight: set[str] = set()
+        # flow_id -> {"agent_id", "agent_name", "category", seller facts…}: set by the host (the market owns the
+        # order → skill → seller mapping and the seller's credit)
+        self.item_resolver: Callable[[str], dict[str, Any] | None] | None = None
+        self._migrate_policies()
+        # an approval being decided when the process stopped goes back to the queue (its decision never moved on)
+        self.db.execute("UPDATE approvals SET status = 'pending' WHERE status = 'approving' AND decision_id IN "
+                        "(SELECT id FROM decisions WHERE execution_status = 'awaiting_approval')")
+
+    def _level(self, wait_for: str | None) -> str:
+        """The confirmation a payment waits for: the rail's, or a stricter one the caller asks for — never looser."""
+        level = self.rail.confirmation
+        if wait_for in SUCCESS_STATES and status_rank(wait_for) > status_rank(level):
+            level = wait_for  # type: ignore[assignment]
+        return level
+
+    def _wallet_lock(self, wallet_id: str) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
-        c = self._http.get(loop)
-        if c is None or c.is_closed:
-            c = self._http[loop] = httpx.AsyncClient(timeout=15)
-        return c
+        locks = self._locks.get(loop)
+        if locks is None:
+            locks = self._locks[loop] = {}
+        lock = locks.get(wallet_id)
+        if lock is None:
+            lock = locks[wallet_id] = asyncio.Lock()
+        return lock
+
+    def _migrate_policies(self) -> None:
+        """Policies stored by the sandbox-era guard: its default network and its five-minute signature bound would
+        refuse every payment of the HSP testnet rail."""
+        for w in self.db.query("SELECT id, policy FROM wallets"):
+            pol = loads(w["policy"]) or {}
+            changed = False
+            if pol.get("allowed_networks") == _OLD_DEFAULT_NETWORKS and self.rail.token.network not in _OLD_DEFAULT_NETWORKS:
+                pol["allowed_networks"], changed = [self.rail.token.network], True
+            if pol.get("max_signature_validity_sec") == _OLD_DEFAULT_VALIDITY:
+                pol["max_signature_validity_sec"], changed = SpendPolicy().max_signature_validity_sec, True
+            if changed:
+                try:
+                    self.db.update("wallets", "id", w["id"], {"policy": SpendPolicy(**pol).model_dump_json(),
+                                                             "updated_at": iso_now()})
+                except ValueError:
+                    log.warning("stored policy of wallet %s could not be migrated", w["id"])
 
     # ================================================================ projects
     def bootstrap_project(self, name: str, admin: bool = False) -> str:
@@ -108,7 +219,13 @@ class Guard:
     def _policy_for(self, kind: str, override: dict[str, Any] | None) -> SpendPolicy:
         base = dict(DEFAULT_POLICY.get(kind, DEFAULT_POLICY["agent"]))
         base.update({k: v for k, v in (override or {}).items() if v is not None})
-        return SpendPolicy(**base)
+        pol = SpendPolicy(**base)
+        if not pol.allowed_networks:  # "the rail's network", written down so the policy reads the same later
+            pol = pol.model_copy(update={"allowed_networks": [self.rail.token.network]})
+        return pol
+
+    def _policy(self, w: dict[str, Any]) -> SpendPolicy:
+        return SpendPolicy(**loads(w["policy"]))
 
     def create_wallet(self, project: str, label: str, kind: str, owner: str | None,
                       policy: dict[str, Any] | None) -> dict[str, Any]:
@@ -135,7 +252,10 @@ class Guard:
         spent_24h = self._spent(w["id"], 24 * 3600)
         return {"id": w["id"], "project": w["project"], "label": w["label"], "kind": w["kind"], "owner": w["owner"],
                 "address": w["address"], "frozen": bool(w["frozen"]), "policy": loads(w["policy"]),
-                "spent_24h_usd": fmt_amount(spent_24h), "created_at": w["created_at"]}
+                "spent_24h_usd": fmt_amount(spent_24h),
+                "signed_24h_usd": fmt_amount(self.signatures.spent_24h(w["address"])),
+                "signature_wait_sec": self.signatures.seconds_left(w["address"]),
+                "network": self.rail.network_view(w["address"]), "created_at": w["created_at"]}
 
     def list_wallets(self, project: str | None, kind: str | None = None) -> list[dict[str, Any]]:
         sql, args = "SELECT * FROM wallets WHERE 1=1", []
@@ -169,26 +289,24 @@ class Guard:
         self.db.update("wallets", "id", wallet_id, {"frozen": int(frozen), "updated_at": iso_now()})
         return self.wallet_view(self.wallet_row(wallet_id))  # type: ignore[arg-type]
 
-    async def balances(self, address: str) -> list[dict[str, Any]]:
-        if not self.helpers:
-            return []
-        try:
-            r = await (await self.http()).get(f"{self.gateway_url}/sandbox/balances/{address}")
-            return r.json().get("balances", [])
-        except httpx.HTTPError:
-            return []
+    async def balances_with_error(self, address: str) -> tuple[list[dict[str, Any]], str | None]:
+        """The rail token's balance read from the payment chain. Never raises: no answer is an error note."""
+        tok = self.rail.token
+        view = self.rail.chain_view()
+        if view is None:
+            return [], "No node for the payment chain is configured"
+        raw = await view.balance(tok.contract, address)
+        if raw is None:
+            return [], f"The {tok.network} node did not answer"
+        amount = Decimal(raw).scaleb(-tok.decimals)
+        return [{"network": tok.network, "chain_id": tok.chain_id, "token": tok.coin, "contract": tok.contract,
+                 "amount": fmt_amount(amount), "raw": str(raw)}], None
 
-    async def faucet(self, wallet_id: str, amount: str, token: str) -> dict[str, Any]:
-        if not self.sandbox:
-            raise GuardHttpError(400, "faucet is only available in sandbox mode")
-        w = self.wallet_row(wallet_id)
-        if not w:
-            raise GuardHttpError(404, "wallet not found")
-        r = await (await self.http()).post(f"{self.gateway_url}/sandbox/faucet",
-                                           json={"address": w["address"], "amount": amount, "token": token})
-        if r.status_code >= 400:
-            raise GuardHttpError(r.status_code, r.json())
-        return r.json()["data"]
+    async def balances(self, address: str) -> list[dict[str, Any]]:
+        out, err = await self.balances_with_error(address)
+        if err:
+            log.info("balance of %s not read: %s", address, err)
+        return out
 
     # ================================================================ budgets
     def create_budget(self, project: str, wallet_id: str, scope_id: str, limit_usd: str, label: str | None,
@@ -246,26 +364,10 @@ class Guard:
             self.db.insert("spend", {"wallet_id": wallet_id, "decision_id": decision_id, "scope_id": scope_id,
                                      "amount_usd": amount, "status": status, "created_at": iso_now()})
 
-    # ================================================================ merchant directory
-    async def sync_merchants(self, force: bool = False) -> int:
-        if not self.sandbox or (not force and time.time() - self._dir_synced < 5):
-            return 0
-        try:
-            r = await (await self.http()).get(f"{self.gateway_url}/sandbox/merchants")
-            rows = r.json()
-        except (httpx.HTTPError, ValueError):
-            return 0
-        for m in rows:
-            self.db.insert("merchants", {"name": m["merchant_name"], "public_key_pem": m["public_key_pem"],
-                                         "pay_to": dumps(m.get("pay_to") or []), "app_key": m["app_key"],
-                                         "source": "sandbox", "updated_at": iso_now()}, or_replace=True)
-        # a merchant renamed or removed at the gateway leaves the directory too (manual entries are kept)
-        listed = [m["merchant_name"] for m in rows]
-        marks = ",".join("?" for _ in listed) or "''"
-        self.db.execute(f"DELETE FROM merchants WHERE source = 'sandbox' AND name NOT IN ({marks})", listed)
-        self._dir_synced = time.time()
-        return len(rows)
+    def _spend_status(self, decision_id: str) -> str | None:
+        return self.db.scalar("SELECT status FROM spend WHERE decision_id = ?", (decision_id,))
 
+    # ================================================================ merchant directory
     def rename_merchant(self, old_names: list[str] | tuple[str, ...], new_name: str) -> dict[str, int]:
         """A merchant changed its display name: carry every wallet's policy over (allowed merchants), relabel its
         treasury wallets and drop the old directory entries. Idempotent; decisions keep the name they were made for."""
@@ -302,77 +404,39 @@ class Guard:
         return self.merchant(name)  # type: ignore[return-value]
 
     def merchant(self, name: str) -> dict[str, Any] | None:
+        """Directory entry: manual entries plus the rail's own merchant (``rail.merchant`` → ``rail.pay_to``)."""
         m = self.db.one("SELECT * FROM merchants WHERE name = ?", (name,))
         if m:
             m["pay_to"] = loads(m["pay_to"], [])
+        if name == self.rail.merchant and self.rail.pay_to:
+            if not m:
+                m = {"name": name, "public_key_pem": None, "pay_to": [], "app_key": None, "source": "config",
+                     "updated_at": None}
+            if self.rail.pay_to.lower() not in {a.lower() for a in m["pay_to"]}:
+                m["pay_to"] = [*m["pay_to"], checksum(self.rail.pay_to)]
         return m
 
     def merchants(self) -> list[dict[str, Any]]:
-        rows = self.db.query("SELECT * FROM merchants ORDER BY name")
-        for r in rows:
-            r["pay_to"] = loads(r["pay_to"], [])
-            r.pop("public_key_pem", None)
-        return rows
-
-    # ================================================================ gateway
-    async def fetch_flow(self, flow_id: str) -> dict[str, Any]:
-        try:
-            r = await (await self.http()).get(f"{self.gateway_url}/api/v1/payment/flow/{flow_id}")
-        except httpx.HTTPError as e:
-            raise GuardHttpError(502, f"HSP gateway unreachable: {e}") from e
-        body = r.json()
-        if r.status_code != 200 or body.get("code") != 0:
-            raise GuardHttpError(404 if r.status_code == 404 else 502, f"flow lookup failed: {body.get('msg')}")
-        return body["data"]
+        names = {r["name"] for r in self.db.query("SELECT name FROM merchants")}
+        if self.rail.pay_to:
+            names.add(self.rail.merchant)
+        out = []
+        for n in sorted(names):
+            m = self.merchant(n)
+            if m:
+                m.pop("public_key_pem", None)
+                out.append(m)
+        return out
 
     # ================================================================ evaluation
-    def _merchant_signature(self, flow: dict[str, Any]) -> tuple[str, int | None]:
-        contents = flow["cart_mandate"]["contents"]
-        m = self.merchant(contents.get("merchant_name") or flow.get("merchant_name") or "")
-        if not m or not m.get("public_key_pem"):
-            return "unknown_merchant", None
-        try:
-            claims = es256k.verify_jwt(flow["cart_mandate"]["merchant_authorization"], m["public_key_pem"],
-                                       leeway=10 ** 9)
-        except es256k.JwtError:
-            return "invalid", None
-        if claims.get("cart_hash") != hash_canonical(contents):
-            return "hash_mismatch", claims.get("iat")
-        return "valid", claims.get("iat")
-
-    def _totals_ok(self, flow: dict[str, Any], idx: int) -> bool:
-        contents = flow["cart_mandate"]["contents"]
-        try:
-            d = contents["payment_request"]["details"]
-            items = d.get("display_items") or []
-            total = to_decimal(d["total"]["amount"]["value"])
-            if items and sum((to_decimal(i["amount"]["value"]) for i in items), start=Decimal(0)) != total:
-                return False
-            return to_decimal(amount_due(contents, idx)) == to_decimal(flow["options"][idx]["amount_due"])
-        except (KeyError, ValueError, IndexError):
-            return False
-
-    def _pick_method(self, flow: dict[str, Any], policy: SpendPolicy, method_index: int | None) -> int:
-        opts = flow.get("options") or []
-        if not opts:
-            raise GuardHttpError(400, "flow has no payment options")
-        if method_index is not None:
-            if method_index < 0 or method_index >= len(opts):
-                raise GuardHttpError(400, "method_index out of range")
-            return method_index
-        allowed_tok = {t.upper() for t in policy.allowed_tokens}
-        prefs = sorted(opts, key=lambda o: (o["coin"].upper() not in allowed_tok, o["network"] not in policy.allowed_networks,
-                                            o["coin"].upper() != "USDC"))
-        return int(prefs[0]["index"])
-
     def _context(self, w: dict[str, Any], policy: SpendPolicy, intent: PaymentIntent) -> GuardContext:
         since = iso(now() - timedelta(seconds=policy.velocity_window_sec))
         tx_in_window = int(self.db.scalar(
             "SELECT COUNT(*) FROM decisions WHERE wallet_id = ? AND created_at >= ? AND execution_status IN "
-            "('executed','executing','committed')", (w["id"], since)) or 0)
+            "('executed','executing','unconfirmed')", (w["id"], since)) or 0)
         dup = bool(intent.cart_mandate_id and self.db.one(
             "SELECT 1 FROM decisions WHERE wallet_id = ? AND cart_mandate_id = ? AND execution_status IN "
-            "('executed','executing','awaiting_approval')", (w["id"], intent.cart_mandate_id)))
+            "('executed','executing','awaiting_approval','unconfirmed')", (w["id"], intent.cart_mandate_id)))
         scope = None
         missing = False
         if intent.scope_id:
@@ -388,77 +452,163 @@ class Guard:
                             spent_24h_usd=fmt_amount(self._spent(w["id"], 24 * 3600)),
                             spent_30d_usd=fmt_amount(self._spent(w["id"], 30 * 24 * 3600)),
                             tx_in_window=tx_in_window, duplicate_cart=dup, scope=scope, scope_missing=missing,
-                            merchant_addresses=directory)
+                            merchant_addresses=directory, default_network=self.rail.token.network)
 
     def resolve_item(self, flow_id: str) -> dict[str, Any]:
-        """What a flow buys (agent id, name, category) from the host's server-side records — never from the caller."""
+        """What an order buys and from whom (agent id, name, category, the seller's credit) from the host's
+        server-side records — never from the caller. Fields of the wrong type are dropped, not trusted."""
         if not self.item_resolver:
             return {}
         try:
-            return self.item_resolver(flow_id) or {}
+            raw = self.item_resolver(flow_id) or {}
         except Exception:  # noqa: BLE001 - an unknown item falls back to the default skill rule
             log.exception("item resolver failed for %s", flow_id)
             return {}
+        out: dict[str, Any] = {}
+        for k in ITEM_STR:
+            if raw.get(k) is not None:
+                out[k] = str(raw[k])
+        for k in ITEM_INT:
+            v = raw.get(k)
+            if isinstance(v, int) and not isinstance(v, bool):
+                out[k] = v
+        if isinstance(raw.get("seller_exempt"), bool):
+            out["seller_exempt"] = raw["seller_exempt"]
+        for k in ("seller_score", "seller_onchain_average", "listed_price_usd"):
+            if k in out:
+                try:
+                    to_decimal(out[k])
+                except (InvalidOperation, ValueError, ArithmeticError):
+                    del out[k]
+        return out
 
     def context_for(self, w: dict[str, Any], policy: SpendPolicy, intent: PaymentIntent) -> GuardContext:
         """Evaluation context (spend so far, velocity, budgets, merchant directory) — also used for policy previews."""
         return self._context(w, policy, intent)
 
-    async def evaluate_payment(self, w: dict[str, Any], flow_id: str, method_index: int | None, scope_id: str | None,
-                               purpose: str | None, agent: str | None = None
-                               ) -> tuple[Decision, PaymentIntent, dict[str, Any], int]:
-        flow = await self.fetch_flow(flow_id)
-        policy = SpendPolicy(**loads(w["policy"]))
-        await self.sync_merchants()
-        idx = self._pick_method(flow, policy, method_index)
-        opt = flow["options"][idx]
-        contents = flow["cart_mandate"]["contents"]
-        sig_status, iat = self._merchant_signature(flow)
-        if sig_status in ("unknown_merchant", "invalid"):
-            # merchant may be new or may have rotated its key in the sandbox directory
-            await self.sync_merchants(force=True)
-            sig_status, iat = self._merchant_signature(flow)
-        intent = PaymentIntent(
-            kind="payment", payer=w["address"], merchant_name=contents.get("merchant_name"), pay_to=opt["pay_to"],
-            amount_usd=opt["amount_due"], token=opt["coin"], network=opt["network"], cart_mandate_id=contents["id"],
-            payment_request_id=contents["payment_request"]["details"]["id"], cart_expiry=parse_iso(contents["cart_expiry"]),
-            authorized_at=(now().fromtimestamp(iat, tz=now().tzinfo) if iat else None), merchant_signature=sig_status,
-            totals_consistent=self._totals_ok(flow, idx), purpose=purpose, scope_id=scope_id,
-            channel=channel_of(agent) if agent else None, **self.resolve_item(flow_id))
-        decision = evaluate(policy, intent, self._context(w, policy, intent))
-        already_paid = any(p.get("status") in SUCCESS_STATES or p.get("status") in
-                           ("payment-submitted", "payment-verified", "payment-processing") for p in flow.get("payments") or [])
-        if already_paid and not flow.get("multi_pay"):
-            decision.checks.append(decision.checks[0].model_copy(update={
-                "code": "FLOW_CONSUMED", "name": "Payment status", "ok": False, "severity": "block",
-                "detail": "This Cart Mandate has already been paid"}))
-            decision.violations.append(decision.checks[-1])
-            decision.result = "deny"
-            decision.summary = "Blocked: Cart Mandate already paid"
-        return decision, intent, flow, idx
+    def _expected(self, raw: Any) -> tuple[dict[str, str], Token]:
+        """The terms the buyer agreed to, checked for shape (their truth is checked against HSP's order)."""
+        if not isinstance(raw, dict) or any(not raw.get(k) for k in EXPECTED_FIELDS):
+            raise GuardHttpError(400, {"error": "expected_required", "message": (
+                "expected is required: the terms the buyer agreed to (" + ", ".join(EXPECTED_FIELDS) + ")")})
+        tok = find_token(str(raw["network"]), str(raw["coin"]))
+        if tok is None or not tok.testnet:
+            raise GuardHttpError(400, {"error": "unsupported_token",
+                                       "message": f"Unsupported payment token {raw['network']}:{raw['coin']} (testnets only)"})
+        try:
+            pay_to = checksum(str(raw["pay_to"]))
+            amount = to_decimal(raw["amount_usd"])
+        except (ValueError, TypeError, InvalidOperation, ArithmeticError):
+            raise GuardHttpError(400, {"error": "invalid_expected",
+                                       "message": "expected.pay_to must be an address and amount_usd an amount"}) from None
+        if not amount.is_finite() or amount <= 0:
+            raise GuardHttpError(400, {"error": "invalid_expected", "message": "expected.amount_usd must be above 0"})
+        return {"merchant_name": str(raw["merchant_name"]), "pay_to": pay_to, "amount_usd": str(raw["amount_usd"]),
+                "network": tok.network, "coin": tok.coin}, tok
 
+    def _expected_for(self, w: dict[str, Any], exp: dict[str, str], tok: Token) -> Expected:
+        return Expected(merchant_name=exp["merchant_name"], pay_to=exp["pay_to"], amount_usd=exp["amount_usd"],
+                        payer=w["address"], chain_id=tok.chain_id, token=tok.contract)
+
+    async def _tool_checks(self, client: Any) -> list[Check]:
+        """On the QA server the tool definitions are compared with the reviewed ones once per process."""
+        if not self.rail.is_qa:
+            return []
+        if self._tools_check is None:
+            (pinned,) = check_tools(await client.list_tools(), HSP_QA_TOOL_PINS)
+            if not pinned.ok:
+                pinned = pinned.model_copy(update={
+                    "severity": "block",
+                    "detail": pinned.detail + ". Payments stop until a person reviews the new definitions"})
+            self._tools_check = pinned
+        return [self._tools_check]
+
+    async def evaluate_payment(self, w: dict[str, Any], flow_id: str, expected: Any, scope_id: str | None,
+                               purpose: str | None, agent: str | None = None
+                               ) -> tuple[Decision, PaymentIntent, dict[str, Any]]:
+        """Order checks + policy. Returns the decision, the intent and ``facts`` (expected, cart_expiry, items)."""
+        exp, tok = self._expected(expected)
+        channel = channel_of(agent) if agent else None
+        policy = self._policy(w)
+        base = {"kind": "payment", "payer": w["address"], "merchant_name": exp["merchant_name"], "pay_to": exp["pay_to"],
+                "amount_usd": exp["amount_usd"], "token": tok.coin, "network": tok.network, "purpose": purpose,
+                "scope_id": scope_id, "channel": channel}
+        if w["frozen"]:  # the kill switch: nothing is asked of HSP and nothing is signed
+            intent = PaymentIntent(**base, **self.resolve_item(flow_id))
+            frozen = Check(code="WALLET_FROZEN", name="Freeze wallet", ok=False,
+                           detail="The wallet is frozen; every signature is blocked")
+            return _decide([frozen], ""), intent, {"expected": exp, "cart_expiry": None, "items": None}
+        try:
+            async with self.rail.client() as client:
+                extra = await self._tool_checks(client)
+                cfg = await client.get_chain_config()
+                order = await client.get_order(flow_id)
+        except HspMcpError as e:
+            if e.kind == "tool":
+                raise GuardHttpError(404, {"error": "hsp_order", "message": f"HSP could not read order {flow_id}: {e}"}) from e
+            raise GuardHttpError(502, {"error": "hsp_unreachable",
+                                       "message": f"Could not reach the HSP MCP server ({e}); nothing was paid"}) from e
+        order = order if isinstance(order, dict) else {}
+        order_checks = check_order(self._expected_for(w, exp, tok), order, cfg)
+        cm = order.get("cartmandate") if isinstance(order.get("cartmandate"), dict) else {}
+        contents = cm.get("contents") if isinstance(cm.get("contents"), dict) else {}
+        details = ((contents.get("payment_request") or {}).get("details") or {}) if contents else {}
+        items = [{"label": i.get("label"), "amount": (i.get("amount") or {}).get("value")}
+                 for i in details.get("display_items") or [] if isinstance(i, dict)] or None
+        cart_expiry = _when(contents.get("cart_expiry"))
+        blocking = any(not c.ok and c.severity == "block" for c in order_checks + extra)
+        entry = self.merchant(exp["merchant_name"])
+        known = bool(entry and exp["pay_to"].lower() in {a.lower() for a in entry["pay_to"]})
+        intent = PaymentIntent(
+            **base, cart_mandate_id=order.get("cart_mandate_id") or contents.get("id"),
+            payment_request_id=order.get("payment_request_id"), cart_expiry=cart_expiry,
+            merchant_signature="invalid" if blocking else "valid" if known else "unknown_merchant",
+            totals_consistent=_totals_ok(contents), **self.resolve_item(flow_id))
+        decision = evaluate(policy, intent, self._context(w, policy, intent))
+        decision = _decide(decision.checks + extra + order_checks, decision.summary)
+        return decision, intent, {"expected": exp, "cart_expiry": iso(cart_expiry), "items": items}
+
+    async def _signature_checks(self, w: dict[str, Any]) -> list[Check]:
+        """One live signature per wallet. The chain is asked first: a signature it shows used no longer counts."""
+        payer = w["address"]
+        view = self.rail.chain_view()
+        if view is not None:
+            try:
+                await self.signatures.refresh_spent(view, payer, self.rail.token.chain_id)
+            except Exception:  # noqa: BLE001 - no answer changes nothing
+                log.exception("signature refresh failed for %s", payer)
+        out: list[Check] = []
+        open_flows = self.signatures.paid_but_open(payer)
+        if open_flows:
+            out.append(Check(code="PAYMENT_UNRESOLVED", name="Unresolved earlier payment", ok=False, detail=(
+                f"The signature for order {', '.join(open_flows)} was used on chain but that payment is not confirmed. "
+                "The money may have left the wallet, so no new payment is made until it is resolved")))
+        left = self.signatures.seconds_left(payer)
+        out.append(Check(code="SIGNATURE_OUTSTANDING", name="Earlier signature", ok=left == 0, detail=(
+            "No earlier signature of this wallet can still be used" if left == 0 else
+            f"An earlier signature of this wallet can still be used for {left}s. One live signature per wallet keeps "
+            "an order from being paid twice; this is not a policy setting, and it clears by itself once the chain "
+            "shows that signature used or it expires")))
+        return out
+
+    # ================================================================ decisions
     def _record(self, project: str, w: dict[str, Any], decision: Decision, intent: PaymentIntent, *,
-                kind: str, flow: dict[str, Any] | None, method_index: int | None, agent: str | None,
-                context: dict[str, Any] | None, execution_status: str) -> str:
+                kind: str, flow_id: str | None, agent: str | None, context: dict[str, Any] | None,
+                execution_status: str, facts: dict[str, Any] | None = None) -> str:
         did = new_id("dec")
-        items = None
-        if flow:
-            d = flow["cart_mandate"]["contents"]["payment_request"]["details"]
-            items = [{"label": i["label"], "amount": i["amount"]["value"]} for i in d.get("display_items") or []]
-            for mod in d.get("modifiers") or []:
-                items += [{"label": i["label"], "amount": i["amount"]["value"], "fee": True}
-                          for i in mod.get("additional_display_items") or []]
+        facts = facts or {}
         self.db.insert("decisions", {
             "id": did, "project": project, "wallet_id": w["id"], "wallet_label": w["label"], "payer": w["address"],
             "agent": agent, "scope_id": intent.scope_id, "purpose": intent.purpose, "kind": kind,
-            "flow_id": flow["flow_id"] if flow else None, "merchant_name": intent.merchant_name,
+            "flow_id": flow_id, "merchant_name": intent.merchant_name,
             "cart_mandate_id": intent.cart_mandate_id, "payment_request_id": intent.payment_request_id,
             "pay_to": intent.pay_to, "amount_usd": fmt_amount(intent.amount_usd), "token": intent.token,
-            "network": intent.network, "method_index": method_index, "result": decision.result,
+            "network": intent.network, "method_index": None, "result": decision.result,
             "checks": dumps([c.model_dump() for c in decision.checks]),
             "violations": dumps([c.model_dump() for c in decision.violations]), "summary": decision.summary,
-            "context": dumps(context or {}), "items": dumps(items), "execution_status": execution_status,
-            "created_at": iso_now(), "updated_at": iso_now(),
+            "context": dumps(context or {}), "items": dumps(facts.get("items")), "execution_status": execution_status,
+            "expected": dumps(facts.get("expected")), "cart_expiry": facts.get("cart_expiry"),
+            "wait_for": facts.get("wait_for"), "created_at": iso_now(), "updated_at": iso_now(),
         })
         return did
 
@@ -466,11 +616,12 @@ class Guard:
         d = self.db.one("SELECT * FROM decisions WHERE id = ?", (did,))
         if not d:
             raise GuardHttpError(404, "decision not found")
-        for k in ("checks", "violations", "context", "items", "payment"):
+        for k in ("checks", "violations", "context", "items", "payment", "expected"):
             d[k] = loads(d.get(k), None)
         d["decision_id"] = d["id"]
         d["channel"] = channel_of(d.get("agent"))
         d["channel_label"] = channel_label(d["channel"])
+        d["explorer_url"] = self.rail.tx_url(d.get("tx_hash"))
         return d
 
     def decisions(self, project: str | None, *, wallet_id: str | None = None, result: str | None = None,
@@ -491,83 +642,170 @@ class Guard:
         args.append(max(1, min(limit, 500)))
         return [self.decision_view(r["id"]) for r in self.db.query(sql, args)]
 
+    def _new_approval(self, w: dict[str, Any], did: str) -> None:
+        aid = new_id("apr")
+        self.db.insert("approvals", {"id": aid, "decision_id": did, "project": w["project"], "wallet_id": w["id"],
+                                     "status": "pending", "created_at": iso_now()})
+        self.db.update("decisions", "id", did, {"approval_id": aid})
+
     # ================================================================ authorize payment
     async def authorize_payment(self, project: dict[str, Any], req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         w = self.wallet_for(project, req["wallet_id"])
-        decision, intent, flow, idx = await self.evaluate_payment(w, req["flow_id"], req.get("method_index"),
+        self._expected(req.get("expected"))  # 400 before anything else when the agreed terms are missing
+        async with self._wallet_lock(w["id"]):
+            w = self.wallet_row(w["id"]) or w  # the wallet may have been frozen while this payment waited
+            decision, intent, facts = await self.evaluate_payment(w, req["flow_id"], req.get("expected"),
                                                                   req.get("scope_id"), req.get("purpose"),
                                                                   req.get("agent"))
-        status = {"allow": "executing", "deny": "blocked", "approval_required": "awaiting_approval"}[decision.result]
-        did = self._record(w["project"], w, decision, intent, kind="payment", flow=flow, method_index=idx,
-                           agent=req.get("agent"), context=req.get("context"), execution_status=status)
-        if decision.result == "deny":
-            log.info("BLOCKED %s %s: %s", w["label"], intent.amount_usd, decision.summary)
-            return 403, self.decision_view(did)
-        if decision.result == "approval_required":
-            aid = new_id("apr")
-            self.db.insert("approvals", {"id": aid, "decision_id": did, "project": w["project"], "wallet_id": w["id"],
-                                         "status": "pending", "created_at": iso_now()})
-            self.db.update("decisions", "id", did, {"approval_id": aid})
-            return 202, self.decision_view(did)
-        return await self._execute_payment(did, w, flow, idx, req.get("wait_for") or "payment-included",
-                                           float(req.get("timeout_sec") or 30), simulate=req.get("simulate"))
+            if not w["frozen"]:
+                decision = _decide(decision.checks + await self._signature_checks(w), decision.summary)
+            did = self._record(w["project"], w, decision, intent, kind="payment", flow_id=req["flow_id"],
+                               agent=req.get("agent"), context=req.get("context"),
+                               execution_status=PAYMENT_STATUS[decision.result],
+                               facts={**facts, "wait_for": self._level(req.get("wait_for"))})
+            if decision.result == "deny":
+                log.info("BLOCKED %s %s: %s", w["label"], intent.amount_usd, decision.summary)
+                return 403, self.decision_view(did)
+            if decision.result == "approval_required":
+                self._new_approval(w, did)
+                return 202, self.decision_view(did)
+            return await self._execute_payment(did, w, float(req.get("timeout_sec") or 120))
 
-    async def _execute_payment(self, did: str, w: dict[str, Any], flow: dict[str, Any], idx: int, wait_for: str,
-                               timeout: float, simulate: str | None = None) -> tuple[int, dict[str, Any]]:
-        policy = SpendPolicy(**loads(w["policy"]))
-        d = self.decision_view(did)
-        self._spend(w["id"], did, d.get("scope_id"), d["amount_usd"], "reserved")
-        unsigned = build_payment_mandate(flow, idx, w["address"], valid_seconds=policy.max_signature_validity_sec)
-        key = self.custody.unseal(w["enc_key"])
-        signature = sign_typed_data(key, unsigned["typed_data"])
-        del key
-        pm = attach_signature(unsigned, signature)
-        request_id = pm["payment_mandate_contents"]["payment_response"]["request_id"]
-        self.db.update("decisions", "id", did, {"mandate_hash": unsigned["mandate_hash"], "signature": signature,
-                                                "updated_at": iso_now()})
+    async def _execute_payment(self, did: str, w: dict[str, Any], timeout: float) -> tuple[int, dict[str, Any]]:
+        self._inflight.add(did)
         try:
-            headers = {"X-Sandbox-Simulate": simulate} if (simulate and self.sandbox) else None
-            r = await (await self.http()).post(f"{self.gateway_url}/api/v1/payment/pay-mandate",
-                                               json={"flow_id": flow["flow_id"], "payment_mandate": pm}, headers=headers)
-            body = r.json()
-        except (httpx.HTTPError, ValueError) as e:
-            body = {"code": 10005, "msg": str(e)}
-        if body.get("code") != 0:
-            self._spend(w["id"], did, d.get("scope_id"), d["amount_usd"], "released")
-            self.db.update("decisions", "id", did, {"execution_status": "failed", "error": body.get("msg"),
-                                                    "updated_at": iso_now()})
-            return 502, self.decision_view(did)
-        payment = await self._wait_payment(flow["flow_id"], request_id, wait_for, timeout)
-        self._apply_payment(did, w["id"], payment)
-        return 200, self.decision_view(did)
+            return await self._run_payment(did, w, timeout)
+        finally:
+            self._inflight.discard(did)
 
-    async def _wait_payment(self, flow_id: str, request_id: str, wait_for: str, timeout: float) -> dict[str, Any] | None:
-        end = time.time() + timeout
-        payment = None
-        while True:
+    async def _run_payment(self, did: str, w: dict[str, Any], timeout: float) -> tuple[int, dict[str, Any]]:
+        d = self.decision_view(did)
+        exp, tok = self._expected(d["expected"])
+        expected = self._expected_for(w, exp, tok)
+        policy = self._policy(w)
+        self._spend(w["id"], did, d.get("scope_id"), d["amount_usd"], "reserved")
+        level = self._level(d.get("wait_for"))
+        view = self.rail.chain_view()
+        notes: list[Check] = []
+        meta: dict[str, Any] = {}
+        sig_ids: list[int] = []
+
+        async def approve(step: str, facts: dict[str, Any]) -> bool:
+            if step != "sign":
+                return True  # the payload to submit was checked against the signature by pay_order (check_final)
+            notes.clear()
+            reasons = (["No node for the payment chain is configured, so the chain cannot be asked before signing"]
+                       if view is None else await chain_reasons(view, facts))
+            notes.extend(Check(code="CHAIN_CHECK", name="Payment chain check", ok=False, detail=r) for r in reasons)
+            valid_for = int(facts.get("valid_for_sec") or 0)
+            if valid_for > policy.max_signature_validity_sec:
+                notes.append(Check(code="SIGNATURE_VALIDITY", name="Signature validity (policy)", ok=False, detail=(
+                    f"The signature would stay valid for {valid_for}s; the policy allows "
+                    f"{policy.max_signature_validity_sec}s")))
+            if notes:
+                return False
+            notes.append(Check(code="CHAIN_CHECK", name="Payment chain check", ok=True, detail=(
+                "Token contract, freeze lists, signature nonce and balance checked on the payment chain")))
+            meta.update(nonce=facts.get("nonce"), token=facts.get("token_address"), chain_id=facts.get("chain_id"),
+                        protocol=facts.get("protocol"), amount_token=str(facts.get("token_amount") or "0").split()[0])
+            return True
+
+        def on_signing(deadline: int) -> None:
+            sig_ids.append(self.signatures.note_signing(wallet_id=w["id"], payer=w["address"], flow_id=d["flow_id"],
+                                                        decision_id=did, deadline=deadline, meta=meta))
+
+        def sign(to_sign: dict[str, Any]) -> str:
+            key = self.custody.unseal(w["enc_key"])
             try:
-                flow = await self.fetch_flow(flow_id)
-                payment = next((p for p in flow.get("payments") or [] if p.get("request_id") == request_id), None)
-            except GuardHttpError:
-                payment = None
-            st = (payment or {}).get("status")
-            if wait_for == "none" or st == "payment-failed" or meets_confirmation(st, wait_for) or time.time() > end:
-                return payment
-            await asyncio.sleep(0.25)
+                return sign_typed_data(key, to_sign)
+            finally:
+                del key
 
-    def _apply_payment(self, did: str, wallet_id: str, payment: dict[str, Any] | None) -> None:
-        d = self.db.one("SELECT scope_id, amount_usd FROM decisions WHERE id = ?", (did,))
-        upd: dict[str, Any] = {"payment": dumps(payment), "updated_at": iso_now(), "execution_status": "executed"}
-        st = (payment or {}).get("status")
-        if payment and payment.get("tx_signature"):
-            upd["tx_hash"] = payment["tx_signature"]
-        if st == "payment-failed":
-            upd["execution_status"] = "failed"
-            upd["error"] = payment.get("status_reason") if payment else None
-            self._spend(wallet_id, did, d["scope_id"] if d else None, d["amount_usd"] if d else "0", "released")
-        elif st in SUCCESS_STATES:
-            self._spend(wallet_id, did, d["scope_id"] if d else None, d["amount_usd"] if d else "0", "committed")
+        try:
+            async with self.rail.client() as client:
+                res = await pay_order(client, d["flow_id"], expected, sign=sign, approve=approve,
+                                      wait_for=confirmed_states(level), timeout=timeout, poll=self.hsp_poll,
+                                      prior_signed_until=self.signatures.live_signature(w["address"]),
+                                      on_signing=on_signing)
+        except Exception as e:  # noqa: BLE001 - once a signature may exist, no error may read as "not paid"
+            log.exception("payment %s ended with an error", did)
+            res = PayResult("unknown" if sig_ids else "failed", reason=f"The payment ended with an error ({e})",
+                            flow_id=d["flow_id"])
+        return self._apply_result(did, w, res, notes, sig_ids[-1] if sig_ids else None)
+
+    def _apply_result(self, did: str, w: dict[str, Any], res: PayResult, notes: list[Check],
+                      sig_id: int | None) -> tuple[int, dict[str, Any]]:
+        d = self.decision_view(did)
+        signed_here = sig_id is not None
+        if sig_id is not None:
+            self.signatures.finish(sig_id, outcome=res.outcome, signed_until=res.signed_until,
+                                   attribution_verified=res.attribution_verified)
+        checks = _merge_checks(d["checks"], list(res.checks) + notes)
+        payment = _payment(res)
+        upd: dict[str, Any] = {"pay_outcome": res.outcome, "mandate_hash": res.signed_hash,
+                               "signed_until": res.signed_until if signed_here else None,
+                               "payment": dumps(payment), "updated_at": iso_now()}
+        tx = (payment or {}).get("tx_signature") or None
+        if tx:
+            upd["tx_hash"] = tx
+        # a signature made in this run is alive now: its budget stays reserved until reconcile sees it dead and unused
+        release = not signed_here
+        if res.outcome == "settled":
+            if res.attribution_verified is not True:
+                checks = _merge_checks(checks, [Check(code="ATTRIBUTION", name="Team attribution", ok=False,
+                                                      severity="info", detail=res.reason)])
+            self._spend(w["id"], did, d.get("scope_id"), d["amount_usd"], "committed")
+            upd.update(execution_status="executed", error=None)
+            status = 200
+        elif res.outcome in ("pending", "unknown"):
+            # submitted (or maybe submitted) and not confirmed: the money may have moved, the budget stays reserved
+            upd.update(execution_status="unconfirmed", error=res.reason)
+            status = 200
+        elif res.outcome in ("blocked", "declined"):
+            self._spend(w["id"], did, d.get("scope_id"), d["amount_usd"], "released" if release else "reserved")
+            why = "; ".join(f"{c['name']} — {c['detail']}" for c in _violations(checks) if c.get("severity") == "block")
+            prefix = ("Blocked after signing (the signature stays counted until it expires): " if signed_here
+                      else "Blocked before signing: ")
+            upd.update(execution_status="blocked", result="deny", error=res.reason, summary=prefix + (why or res.reason))
+            status = 403
+        else:
+            self._spend(w["id"], did, d.get("scope_id"), d["amount_usd"], "released" if release else "reserved")
+            upd.update(execution_status="failed", error=res.reason)
+            status = 502
+        upd.update(checks=dumps(checks), violations=dumps(_violations(checks)))
         self.db.update("decisions", "id", did, upd)
+        return status, self.decision_view(did)
+
+    async def _unused_on_chain(self, rows: list[dict[str, Any]]) -> bool | None:
+        """True when none of these signatures can move money any more: each is past its deadline and the chain shows
+        its EIP-3009 nonce unused in a finalized block and in the newest one. False when one was used. None when
+        that cannot be told now (still alive, a newer block shows it used but not final, or no answer)."""
+        view = self.rail.chain_view()
+        asked = False
+        for r in rows:
+            if r["authorization_seen"]:
+                return False
+            if not self.signatures.dead(r):
+                return None
+            if not (r["protocol"] == "eip3009" and r["nonce"] and r["token"]):
+                continue  # nothing the chain can be asked about; past its deadline it cannot be used
+            if view is None or r["chain_id"] != self.rail.token.chain_id:
+                return None
+            try:
+                if not asked:
+                    if await view.chain_id() != self.rail.token.chain_id:
+                        return None
+                    asked = True
+                final = await view.authorization_used(r["token"], r["payer"], r["nonce"], "finalized")
+                if final is True:
+                    self.signatures.mark_seen(r["id"], "finalized")
+                    return False
+                latest = await view.authorization_used(r["token"], r["payer"], r["nonce"], "latest")
+            except Exception:  # noqa: BLE001 - no answer: ask again next round
+                return None
+            if final is None or latest is not False:
+                return None
+        return True
 
     # ================================================================ approvals
     def approvals(self, project: str | None, status: str | None = "pending", *,
@@ -595,134 +833,287 @@ class Guard:
             raise GuardHttpError(404, "approval not found")
         if a["status"] != "pending":
             raise GuardHttpError(409, f"approval already {a['status']}")
-        self.db.update("approvals", "id", approval_id, {"status": "approved" if approve else "rejected", "note": note,
-                                                         "decided_by": by, "decided_at": iso_now()})
         d = self.decision_view(a["decision_id"])
         if not approve:
-            self.db.update("decisions", "id", d["id"], {"execution_status": "rejected", "updated_at": iso_now(),
-                                                        "summary": f"Human approval rejected: {note}" if note
-                                                        else "Human approval rejected"})
+            # claimed in one statement: a reject racing an approve (or another reject) finds it no longer pending
+            if not self.db.execute("UPDATE approvals SET status = 'rejected', note = ?, decided_by = ?, decided_at = ? "
+                                   "WHERE id = ? AND status = 'pending'", (note, by, iso_now(), approval_id)):
+                raise GuardHttpError(409, "approval already decided")
+            self.db.execute("UPDATE decisions SET execution_status = 'rejected', summary = ?, updated_at = ? "
+                            "WHERE id = ? AND execution_status = 'awaiting_approval'",
+                            (f"Human approval rejected: {note}" if note else "Human approval rejected", iso_now(),
+                             d["id"]))
             return 200, self.decision_view(d["id"])
-        w = self.wallet_row(d["wallet_id"])
-        assert w
-        if d["kind"] == "transfer":
-            return await self._execute_transfer_decision(d["id"], w)
-        decision, intent, flow, idx = await self.evaluate_payment(w, d["flow_id"], d["method_index"], d["scope_id"],
-                                                                  d["purpose"], d.get("agent"))
-        # the human approval satisfies every approval-severity rule (threshold, skill scope, channel, time window)
-        remaining = [v for v in decision.violations if v.severity != "approval" and v.code != "DUPLICATE_CART"]
-        if remaining:
-            self.db.update("decisions", "id", d["id"], {"result": "deny", "execution_status": "blocked",
-                                                        "summary": "Blocked on re-check after approval: "
-                                                                   + "; ".join(v.detail for v in remaining),
-                                                        "updated_at": iso_now()})
-            return 403, self.decision_view(d["id"])
-        self.db.update("decisions", "id", d["id"], {"result": "allow", "execution_status": "executing",
-                                                    "summary": f"Allowed after human approval ({by})", "updated_at": iso_now()})
-        return await self._execute_payment(d["id"], w, flow, idx, "payment-included", 30)
+        # claim the approval before anything is re-checked: a second approve (double click, UI and MCP at once)
+        # gets 409 instead of re-evaluating an order the first one is paying
+        if not self.db.execute("UPDATE approvals SET status = 'approving' WHERE id = ? AND status = 'pending'",
+                               (approval_id,)):
+            raise GuardHttpError(409, "approval already being decided")
+        decided = False
+        try:
+            w = self.wallet_row(d["wallet_id"])
+            assert w
+            async with self._wallet_lock(w["id"]):
+                w = self.wallet_row(w["id"]) or w  # frozen meanwhile? the re-check below sees it
+                # HSP unreachable → 502 and the approval goes back to pending, so the person can try again
+                if d["kind"] == "transfer":
+                    tok = find_token(d["network"], d["token"])
+                    if tok is None:
+                        raise GuardHttpError(400, "unsupported token")
+                    ctx = d.get("context") or {}
+                    decision, _ = await self._evaluate_transfer(w, tok, d["pay_to"], d["amount_usd"], d.get("purpose"),
+                                                                ctx.get("reference") or {}, ctx.get("memo"),
+                                                                exclude=d["id"])
+                else:
+                    decision, _intent, _facts = await self.evaluate_payment(w, d["flow_id"], d["expected"],
+                                                                            d["scope_id"], d["purpose"], d.get("agent"))
+                    if not w["frozen"]:
+                        decision = _decide(decision.checks + await self._signature_checks(w), decision.summary)
+                self.db.update("approvals", "id", approval_id, {"status": "approved", "note": note, "decided_by": by,
+                                                                 "decided_at": iso_now()})
+                decided = True
+                # the human approval satisfies every approval-severity rule (threshold, skill scope, channel, time
+                # window); a payment's own pending decision is not a duplicate of itself
+                remaining = [v for v in decision.violations if v.severity != "approval" and v.code != "DUPLICATE_CART"]
+                checks = dumps([c.model_dump() for c in decision.checks])
+                if remaining:
+                    self.db.update("decisions", "id", d["id"], {
+                        "result": "deny", "execution_status": "blocked", "checks": checks,
+                        "violations": dumps([c.model_dump() for c in remaining]),
+                        "summary": "Blocked on re-check after approval: " + "; ".join(v.detail for v in remaining),
+                        "updated_at": iso_now()})
+                    return 403, self.decision_view(d["id"])
+                self.db.update("decisions", "id", d["id"], {"result": "allow", "execution_status": "executing",
+                                                            "checks": checks,
+                                                            "summary": f"Allowed after human approval ({by})",
+                                                            "updated_at": iso_now()})
+                if d["kind"] == "payment":
+                    return await self._execute_payment(d["id"], w, self.approval_timeout)
+                self._spend(w["id"], d["id"], None, d["amount_usd"], "reserved")
+                self._inflight.add(d["id"])
+        finally:
+            if not decided:
+                self.db.execute("UPDATE approvals SET status = 'pending' WHERE id = ? AND status = 'approving'",
+                                (approval_id,))
+        return await self._execute_transfer_decision(d["id"], w)
 
     # ================================================================ transfers
-    async def authorize_transfer(self, project: dict[str, Any], req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        if not self.helpers:
-            raise GuardHttpError(501, "treasury transfers need an on-chain relayer: sandbox mode or the live bridge")
-        w = self.wallet_for(project, req["wallet_id"])
-        tok = find_token(req.get("network") or "hashkey-testnet", req.get("token") or "USDC")
-        if not tok:
-            raise GuardHttpError(400, "unsupported token")
-        to = checksum(req["to"])
-        amount = fmt_amount(req["amount_usd"])
-        purpose = req.get("purpose")
-        ref = req.get("reference") or {}
-        policy = SpendPolicy(**loads(w["policy"]))
-        ref_ok, ref_detail = await self._check_reference(w, purpose, to, amount, ref)
+    def _same_batch(self, wallet_id: str, purpose: str | None, ref: dict[str, Any],
+                    exclude: str | None = None) -> dict[str, Any] | None:
+        """A settlement or payout of this wallet with the same batch id that moved money or may still move it."""
+        batch = ref.get("batch_id") or ref.get("id")
+        if purpose not in ("settlement", "payout") or not batch:
+            return None
+        marks = ",".join("?" for _ in ACTIVE_TRANSFER)
+        for r in self.db.query(f"SELECT id, pay_to, amount_usd, token, network, context FROM decisions WHERE "
+                               f"kind = 'transfer' AND wallet_id = ? AND purpose = ? AND execution_status IN ({marks}) "
+                               "ORDER BY created_at", (wallet_id, purpose, *ACTIVE_TRANSFER)):
+            other = ((loads(r["context"], {}) or {}).get("reference") or {})
+            if r["id"] != exclude and str(other.get("batch_id") or other.get("id") or "") == str(batch):
+                return r
+        return None
+
+    async def _evaluate_transfer(self, w: dict[str, Any], tok: Token, to: str, amount: str, purpose: str | None,
+                                 ref: dict[str, Any], memo: str | None, *, exclude: str | None = None
+                                 ) -> tuple[Decision, PaymentIntent]:
+        policy = self._policy(w)
+        ref_ok, ref_detail = await self._check_reference(w, purpose, to, amount, ref, exclude=exclude)
         eval_policy = policy
         if purpose == "refund" and ref_ok:
             eval_policy = policy.model_copy(update={"allowed_recipients": [*policy.allowed_recipients, to.lower()]})
-        intent = PaymentIntent(kind="transfer", payer=w["address"], merchant_name=req.get("memo"), pay_to=to,
+        intent = PaymentIntent(kind="transfer", payer=w["address"], merchant_name=memo, pay_to=to,
                                amount_usd=amount, token=tok.coin, network=tok.network, purpose=purpose,
                                reference_ok=ref_ok, reference_detail=ref_detail)
-        decision = evaluate(eval_policy, intent, self._context(w, policy, intent))
-        status = {"allow": "executing", "deny": "blocked", "approval_required": "awaiting_approval"}[decision.result]
-        did = self._record(w["project"], w, decision, intent, kind="transfer", flow=None, method_index=None,
-                           agent=req.get("agent"), context={"reference": ref, "memo": req.get("memo"),
-                                                            "purpose": purpose}, execution_status=status)
-        if decision.result == "deny":
-            return 403, self.decision_view(did)
-        if decision.result == "approval_required":
-            aid = new_id("apr")
-            self.db.insert("approvals", {"id": aid, "decision_id": did, "project": w["project"], "wallet_id": w["id"],
-                                         "status": "pending", "created_at": iso_now()})
-            self.db.update("decisions", "id", did, {"approval_id": aid})
-            return 202, self.decision_view(did)
+        return evaluate(eval_policy, intent, self._context(w, policy, intent)), intent
+
+    async def authorize_transfer(self, project: dict[str, Any], req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        w = self.wallet_for(project, req["wallet_id"])
+        tok = find_token(req.get("network") or self.rail.token.network, req.get("token") or self.rail.token.coin)
+        if not tok or not tok.testnet:
+            raise GuardHttpError(400, "unsupported token (testnets only)")
+        try:
+            to = checksum(req["to"])
+            amount = fmt_amount(req["amount_usd"])
+        except (ValueError, TypeError, InvalidOperation, ArithmeticError):
+            raise GuardHttpError(400, "to must be an address and amount_usd an amount") from None
+        purpose = req.get("purpose")
+        ref = req.get("reference") or {}
+        if not isinstance(ref, dict):
+            raise GuardHttpError(400, "reference must be an object")
+        # the reference check and the decision that holds the amount are made under the wallet lock: a second refund
+        # of the same payment (or a second payout of the same batch) sees the first one, whatever state it is in
+        async with self._wallet_lock(w["id"]):
+            w = self.wallet_row(w["id"]) or w
+            same = self._same_batch(w["id"], purpose, ref)
+            if (same and same["pay_to"].lower() == to.lower() and to_decimal(same["amount_usd"]) == to_decimal(amount)
+                    and same["token"] == tok.coin and same["network"] == tok.network):
+                # the same payout again (a host retrying after "unconfirmed"): the existing decision, nothing sent
+                view = {**self.decision_view(same["id"]), "replayed": True}
+                return (202 if view["execution_status"] == "awaiting_approval" else 200), view
+            decision, intent = await self._evaluate_transfer(w, tok, to, amount, purpose, ref, req.get("memo"))
+            did = self._record(w["project"], w, decision, intent, kind="transfer", flow_id=ref.get("flow_id"),
+                               agent=req.get("agent"), context={"reference": ref, "memo": req.get("memo"),
+                                                                "purpose": purpose},
+                               execution_status=PAYMENT_STATUS[decision.result])
+            if decision.result == "deny":
+                return 403, self.decision_view(did)
+            if decision.result == "approval_required":
+                self._new_approval(w, did)
+                return 202, self.decision_view(did)
+            self._spend(w["id"], did, None, amount, "reserved")
+            self._inflight.add(did)
         return await self._execute_transfer_decision(did, w)
 
     async def _check_reference(self, w: dict[str, Any], purpose: str | None, to: str, amount: str,
-                               ref: dict[str, Any]) -> tuple[bool, str]:
+                               ref: dict[str, Any], *, exclude: str | None = None) -> tuple[bool, str]:
         if purpose == "refund":
             flow_id = ref.get("flow_id")
             if not flow_id:
-                return False, "A refund needs the original transaction's flow_id"
+                return False, "A refund needs the original payment's flow_id"
             try:
-                flow = await self.fetch_flow(flow_id)
-            except GuardHttpError:
-                return False, f"Original transaction {flow_id} not found"
-            paid = [p for p in flow.get("payments") or [] if p.get("status") in SUCCESS_STATES
-                    and (p.get("to_pay_address") or "").lower() == w["address"].lower()
-                    and (p.get("payer_address") or "").lower() == to.lower()]
-            if not paid:
-                return False, "The original transaction's payer and payee do not match the refund request"
-            total_paid = sum((to_decimal(p["order_amount"]) for p in paid), start=Decimal(0))
+                async with self.rail.client() as client:
+                    q = await client.query_payment(self.rail.merchant, flow_id=str(flow_id))
+            except HspMcpError as e:
+                return False, f"The original payment {flow_id} could not be looked up at HSP ({e})"
+            pay = q.get("payment") if isinstance(q.get("payment"), dict) else {}
+            if q.get("status") not in SUCCESS_STATES:
+                return False, f"The original payment {flow_id} is not settled (HSP status {q.get('status')})"
+            if q.get("attribution_verified") is not True:
+                return False, f"The original payment {flow_id} is not attributed to {self.rail.merchant}"
+            if (str(pay.get("to_pay_address") or "").lower() != w["address"].lower()
+                    or str(pay.get("payer_address") or "").lower() != to.lower()):
+                return False, "The original payment's payer and payee do not match the refund request"
+            try:
+                paid = to_decimal(pay.get("usd_amount") or pay.get("order_amount") or 0)
+            except (InvalidOperation, ValueError, ArithmeticError):
+                return False, "The original payment's amount cannot be read"
+            # every refund of this payment that moved money or still may: sent without a receipt yet, waiting for a
+            # person, being sent, or left to an operator
+            marks = ",".join("?" for _ in ACTIVE_TRANSFER)
             refunded = sum((to_decimal(r["amount_usd"]) for r in self.db.query(
-                "SELECT amount_usd FROM refunds WHERE flow_id = ?", (flow_id,))), start=Decimal(0))
-            if to_decimal(amount) > total_paid - refunded:
-                return False, (f"Exceeds the refundable amount: paid ${fmt_amount(total_paid)}, "
-                               f"already refunded ${fmt_amount(refunded)}")
-            return True, (f"Verified original transaction {paid[0].get('content_id')} (paid ${fmt_amount(total_paid)}) "
-                          "→ refund to the payer")
+                f"SELECT amount_usd FROM decisions WHERE kind = 'transfer' AND purpose = 'refund' AND flow_id = ? "
+                f"AND execution_status IN ({marks}) AND id != ?", (str(flow_id), *ACTIVE_TRANSFER, exclude or ""))),
+                start=Decimal(0))
+            if to_decimal(amount) > paid - refunded:
+                return False, (f"Exceeds the refundable amount: paid ${fmt_amount(paid)}, "
+                               f"already refunded or being refunded ${fmt_amount(refunded)}")
+            return True, f"Verified original payment {flow_id} (paid ${fmt_amount(paid)}) → refund to the payer"
         if purpose in ("settlement", "payout"):
             batch = ref.get("batch_id") or ref.get("id")
-            return bool(batch), f"Settlement batch {batch}" if batch else "A settlement batch id is required"
+            if not batch:
+                return False, "A settlement batch id is required"
+            other = self._same_batch(w["id"], purpose, ref, exclude)
+            if other:
+                return False, (f"Settlement batch {batch} is already paid or being paid (decision {other['id']}, "
+                               f"${fmt_amount(other['amount_usd'])} to {other['pay_to']})")
+            return True, f"Settlement batch {batch}"
         return False, "Transfer purpose not allowed"
 
     async def _execute_transfer_decision(self, did: str, w: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        self._inflight.add(did)
+        try:
+            return await self._run_transfer(did, w)
+        finally:
+            self._inflight.discard(did)
+
+    async def _run_transfer(self, did: str, w: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         d = self.decision_view(did)
         tok = find_token(d["network"], d["token"])
         assert tok
-        units = to_units(d["amount_usd"], tok.decimals)
+        chain = self.rail.chain() if tok.network == self.rail.token.network and tok.protocol == "eip3009" else None
+        if chain is None:
+            self._spend(w["id"], did, None, d["amount_usd"], "released")
+            self.db.update("decisions", "id", did, {
+                "execution_status": "manual", "updated_at": iso_now(),
+                "error": f"No sender is configured for {tok.coin} on {tok.network}: nothing was sent. "
+                         "An operator has to make this transfer"})
+            return 200, self.decision_view(did)
         ref = (d.get("context") or {}).get("reference") or {}
         purpose = d.get("purpose") or "transfer"
         self._spend(w["id"], did, None, d["amount_usd"], "reserved")
-        auth, td = transfer_authorization(tok.to_dict(), w["address"], d["pay_to"], units, 300,
-                                          f"{purpose}:{dumps(ref)}:{did}")
+        auth, td = transfer_authorization(tok.to_dict(), w["address"], d["pay_to"], to_units(d["amount_usd"], tok.decimals),
+                                          self.transfer_validity_sec, f"{purpose}:{dumps(ref)}:{did}")
         key = self.custody.unseal(w["enc_key"])
-        sig = sign_typed_data(key, td)
-        del key
         try:
-            r = await (await self.http()).post(f"{self.gateway_url}/sandbox/chain/transfer", json={
-                "network": tok.network, "token": tok.coin, "authorization": auth, "signature": sig,
-                "memo": (d.get("context") or {}).get("memo") or purpose, "kind": purpose, "ref": {**ref, "decision_id": did}})
-            body = r.json()
-        except (httpx.HTTPError, ValueError) as e:
-            # no answer is not a refusal: the gateway may be sending the transfer right now. The budget stays
-            # reserved and the decision says "unknown", so nobody takes this for "nothing went out" and sends again
-            self.db.update("decisions", "id", did, {"execution_status": "unknown", "error": f"No answer from the gateway: {e}",
-                                                    "signature": sig, "updated_at": iso_now()})
-            return 502, self.decision_view(did)
-        if body.get("code") != 0:
+            sig = sign_typed_data(key, td)
+        finally:
+            del key
+        gas_key = self.rail.gas_key() or GasKey(w["address"], lambda enc=w["enc_key"]: self.custody.unseal(enc))
+        record = {"kind": "transfer", "authorization": auth, "token": tok.contract, "network": tok.network,
+                  "chain_id": tok.chain_id, "sender": gas_key.address}
+        # written before anything is broadcast: if this run dies from here on, reconcile still knows which
+        # authorization may be on the chain and looks it up instead of anyone signing a new one
+        self.db.update("decisions", "id", did, {"signature": sig, "payment": dumps(record), "updated_at": iso_now()})
+        try:
+            sent = await chain.relay_transfer_with_authorization(tok, auth, sig, gas_key=gas_key)
+        except SendUnknown as e:
+            # no answer is not a refusal: the node may have the transaction. The budget stays reserved and the
+            # decision says "unconfirmed", so nobody takes this for "nothing went out" and sends again
+            self.db.update("decisions", "id", did, {
+                "execution_status": "unconfirmed", "tx_hash": e.tx_hash,
+                "payment": dumps({**record, "tx_hash": e.tx_hash}), "updated_at": iso_now(),
+                "error": f"Sent, but the node did not answer ({e}). Do not send again; the receipt is looked up later"})
+            return 200, self.decision_view(did)
+        except (ChainError, ValueError) as e:
             self._spend(w["id"], did, None, d["amount_usd"], "released")
-            self.db.update("decisions", "id", did, {"execution_status": "failed", "error": body.get("msg"),
-                                                    "signature": sig, "updated_at": iso_now()})
+            self.db.update("decisions", "id", did, {"execution_status": "failed", "updated_at": iso_now(),
+                                                    "error": f"The transfer was not sent: {e}"})
             return 502, self.decision_view(did)
-        tx_hash = body["data"]["tx_hash"]
-        tx = await self._wait_tx(tx_hash, 15)
-        ok = (tx or {}).get("status") == "included"
-        self._spend(w["id"], did, None, d["amount_usd"], "committed" if ok else "reserved")
-        if ok and purpose == "refund" and ref.get("flow_id"):
+        tx_hash = sent["tx_hash"]
+        record = {**record, "tx_hash": tx_hash}
+        self.db.update("decisions", "id", did, {"tx_hash": tx_hash, "updated_at": iso_now(), "payment": dumps(record)})
+        ok = await chain.wait_receipt(tx_hash, self.receipt_timeout, self.receipt_poll)
+        return self._finish_transfer(did, w, await self._transfer_outcome(chain, record, ok))
+
+    async def _transfer_outcome(self, chain: Any, record: dict[str, Any], ok: bool | None) -> str | None:
+        """Receipt → outcome. A reverted transaction does not prove nothing moved: an EIP-3009 authorization is
+        public once it is in the pool, and anyone may submit it first, which makes ours revert while the money
+        moves under the other transaction. So the token contract is asked whether the authorization was used."""
+        if ok is True:
+            return "included"
+        if ok is None:
+            return None
+        auth = record.get("authorization") or {}
+        try:
+            used = await chain.authorization_used(record["token"], auth["from"], auth["nonce"])
+        except (ChainError, KeyError, ValueError):
+            return None  # cannot tell: stays unconfirmed, reconcile asks again
+        return "moved" if used else "reverted"
+
+    def _finish_transfer(self, did: str, w: dict[str, Any], outcome: str | None) -> tuple[int, dict[str, Any]]:
+        """``outcome``: included | moved (the authorization was used by another transaction) | reverted | expired
+        (never included, and the authorization can no longer be used) | None (not known yet). A decision another
+        path already finished is left as it is."""
+        d = self.decision_view(did)
+        if d["execution_status"] not in ("executing", "unconfirmed"):
+            return (502 if d["execution_status"] == "failed" else 200), d
+        ref = (d.get("context") or {}).get("reference") or {}
+        receipt = {"included": "included", "moved": "used_by_another_transaction", "reverted": "reverted",
+                   "expired": "expired", None: None}[outcome]
+        record = {**(d.get("payment") or {}), "receipt": receipt}
+        if outcome is None:
+            self.db.update("decisions", "id", did, {
+                "execution_status": "unconfirmed", "payment": dumps(record), "updated_at": iso_now(),
+                "error": "Sent; no receipt yet. Do not send again: the receipt is looked up later"})
+            return 200, self.decision_view(did)
+        if outcome in ("reverted", "expired"):
+            self._spend(w["id"], did, None, d["amount_usd"], "released")
+            error = ("The transfer was included but reverted, and its authorization is unused: nothing moved"
+                     if outcome == "reverted" else
+                     "The transfer was never included and its authorization expired unused: nothing moved")
+            self.db.update("decisions", "id", did, {"execution_status": "failed", "payment": dumps(record),
+                                                    "updated_at": iso_now(), "error": error})
+            return 502, self.decision_view(did)
+        self._spend(w["id"], did, None, d["amount_usd"], "committed")
+        if d.get("purpose") == "refund" and ref.get("flow_id"):
             self.db.insert("refunds", {"flow_id": ref["flow_id"], "decision_id": did, "amount_usd": d["amount_usd"],
                                        "created_at": iso_now()})
-            self._credit_refund(ref["flow_id"], d["pay_to"], d["amount_usd"], did, tx_hash)
-        self.db.update("decisions", "id", did, {"execution_status": "executed" if ok else "failed" if tx and tx.get("status") == "failed" else "executed",
-                                                "tx_hash": tx_hash, "signature": sig, "payment": dumps(tx),
+            self._credit_refund(ref["flow_id"], d["pay_to"], d["amount_usd"], did,
+                                d.get("tx_hash") if outcome == "included" else "")
+        note = None if outcome == "included" else (
+            "Our transaction reverted because the authorization had already been used by another transaction: "
+            "the money moved under that transaction")
+        self.db.update("decisions", "id", did, {"execution_status": "executed", "payment": dumps(record), "error": note,
                                                 "updated_at": iso_now()})
         return 200, self.decision_view(did)
 
@@ -741,56 +1132,146 @@ class Guard:
                                               "decision_id": refund_did, "at": iso_now()})
         self.db.update("decisions", "id", orig["id"], {"context": dumps(ctx), "updated_at": iso_now()})
 
-    async def _wait_tx(self, tx_hash: str, timeout: float) -> dict[str, Any] | None:
-        end = time.time() + timeout
-        tx = None
-        while time.time() < end:
-            try:
-                r = await (await self.http()).get(f"{self.gateway_url}/sandbox/chain/txs/{tx_hash}")
-                if r.status_code == 200:
-                    tx = r.json()
-                    if tx.get("status") in ("included", "failed"):
-                        return tx
-            except httpx.HTTPError:
-                pass
-            await asyncio.sleep(0.25)
-        return tx
-
-    # ================================================================ reconcile & stats
+    # ================================================================ reconcile
     async def reconcile(self) -> None:
-        rows = self.db.query("SELECT id, wallet_id, flow_id, payment FROM decisions WHERE kind = 'payment' AND "
-                             "execution_status = 'executed' AND updated_at >= ?",
-                             (iso(now() - timedelta(hours=2)),))
+        """Resolve what a request could not finish: runs that died while executing, unconfirmed payments (HSP
+        status), signatures the chain shows used, budgets held for signatures that can no longer be used,
+        unconfirmed transfers (receipts) and expired approvals."""
+        self._recover_stale()
+        await self._reconcile_payments()
+        await self._reconcile_signatures()
+        await self._reconcile_transfers()
+        self._expire_approvals()
+
+    def _recover_stale(self) -> None:
+        """Decisions left "executing" by a run that is gone (the process stopped, or the request was cancelled).
+        Whatever may have left the wallet is handed to the normal unconfirmed path; a run that ended before
+        anything was signed is closed and its budget released."""
+        for r in self.db.query("SELECT id, kind, wallet_id, scope_id, amount_usd, payment FROM decisions "
+                               "WHERE execution_status = 'executing'"):
+            if r["id"] in self._inflight:
+                continue
+            if r["kind"] == "payment":
+                may_have_left = bool(self.signatures.for_decision(r["id"]))
+            else:
+                may_have_left = bool((loads(r["payment"], {}) or {}).get("authorization"))
+            if may_have_left:
+                self.db.update("decisions", "id", r["id"], {
+                    "execution_status": "unconfirmed", "updated_at": iso_now(),
+                    "error": "The guard stopped while this ran; its outcome is looked up (do not pay or send again)"})
+            else:
+                self._spend(r["wallet_id"], r["id"], r["scope_id"] if r["kind"] == "payment" else None,
+                            r["amount_usd"], "released")
+                self.db.update("decisions", "id", r["id"], {
+                    "execution_status": "failed", "updated_at": iso_now(),
+                    "error": "The guard stopped before anything was signed: nothing was paid or sent"})
+
+    async def _reconcile_payments(self) -> None:
+        rows = self.db.query("SELECT id FROM decisions WHERE kind = 'payment' AND execution_status = 'unconfirmed'")
         for r in rows:
-            p = loads(r["payment"], {}) or {}
-            if p.get("status") in ("payment-finalized", "payment-failed"):
+            if r["id"] in self._inflight:
                 continue
+            d = self.decision_view(r["id"])
+            w = self.wallet_row(d["wallet_id"])
+            if not w or not d.get("expected") or not d.get("flow_id"):
+                continue
+            exp, tok = self._expected(d["expected"])
             try:
-                flow = await self.fetch_flow(r["flow_id"])
-            except GuardHttpError:
+                async with self.rail.client() as client:
+                    res = await track_payment(client, self._expected_for(w, exp, tok), d["flow_id"],
+                                              wait_for=confirmed_states(self._level(d.get("wait_for"))),
+                                              timeout=0, poll=0)
+            except Exception:  # noqa: BLE001 - HSP not reachable now: ask again next round
                 continue
-            req = p.get("request_id")
-            pay = next((x for x in flow.get("payments") or [] if not req or x.get("request_id") == req), None)
-            if pay:
-                self._apply_payment(r["id"], r["wallet_id"], pay)
-        # expire approvals whose cart expired
-        for a in self.db.query("SELECT a.id, d.flow_id FROM approvals a JOIN decisions d ON d.id = a.decision_id "
+            upd: dict[str, Any] = {"payment": dumps(_payment(res)), "pay_outcome": res.outcome, "updated_at": iso_now()}
+            tx = (res.payment or {}).get("tx_signature")
+            if tx:
+                upd["tx_hash"] = tx
+            sigs = self.signatures.for_decision(d["id"])
+            if res.outcome == "settled":
+                self.signatures.set_outcome(d["id"], "settled", res.attribution_verified)
+                self._spend(w["id"], d["id"], d.get("scope_id"), d["amount_usd"], "committed")
+                upd.update(execution_status="executed", result="allow", error=None)
+            elif res.outcome == "failed":
+                self.signatures.set_outcome(d["id"], "failed", res.attribution_verified)
+                if any(s["authorization_seen"] for s in sigs):
+                    # HSP says failed, the chain says the signature was used: the money may have moved. It stays
+                    # unconfirmed with its budget reserved, for an operator (PAYMENT_UNRESOLVED holds the wallet)
+                    upd["error"] = ("HSP reports the payment failed, but the chain shows its signature used: the money "
+                                    "may have moved. Left for an operator")
+                else:
+                    # the budget is released by _reconcile_signatures once the signature is dead and unused on chain
+                    upd.update(execution_status="failed", error=res.reason)
+            elif await self._unused_on_chain(sigs) is True:
+                # HSP never confirmed and the signature can no longer move money: nothing was paid
+                self._spend(w["id"], d["id"], d.get("scope_id"), d["amount_usd"], "released")
+                upd.update(execution_status="failed",
+                           error="Not confirmed by HSP, and the signature expired unused on chain: nothing was paid")
+            self.db.update("decisions", "id", d["id"], upd)
+
+    async def _reconcile_signatures(self) -> None:
+        view = self.rail.chain_view()
+        if view is not None:
+            for payer in self.signatures.live_payers():
+                try:
+                    await self.signatures.refresh_spent(view, payer, self.rail.token.chain_id)
+                except Exception:  # noqa: BLE001
+                    log.exception("signature refresh failed for %s", payer)
+        # budgets held for signatures that left the wallet without a settled payment
+        for d in self.db.query("SELECT d.id, d.wallet_id, d.scope_id, d.amount_usd FROM decisions d JOIN spend s "
+                               "ON s.decision_id = d.id WHERE d.kind = 'payment' AND s.status = 'reserved' "
+                               "AND d.execution_status IN ('blocked', 'failed')"):
+            unused = await self._unused_on_chain(self.signatures.for_decision(d["id"]))
+            if unused is True:
+                self._spend(d["wallet_id"], d["id"], d["scope_id"], d["amount_usd"], "released")
+            elif unused is False:
+                # the chain shows the signature used: money moved after all, so HSP is asked again
+                self.db.update("decisions", "id", d["id"], {
+                    "execution_status": "unconfirmed", "updated_at": iso_now(),
+                    "error": "The signature was used on chain after the payment had stopped; checking with HSP"})
+
+    async def _reconcile_transfers(self) -> None:
+        chain = self.rail.chain()
+        if chain is None:
+            return
+        for r in self.db.query("SELECT id, wallet_id FROM decisions WHERE kind = 'transfer' "
+                               "AND execution_status = 'unconfirmed'"):
+            if r["id"] in self._inflight:
+                continue
+            d = self.decision_view(r["id"])
+            w = self.wallet_row(r["wallet_id"])
+            record = d.get("payment") or {}
+            auth = record.get("authorization") or {}
+            if not w or not auth:
+                continue
+            outcome: str | None = None
+            try:
+                rec = await chain.receipt(d["tx_hash"]) if d.get("tx_hash") else None
+                if rec:
+                    outcome = await self._transfer_outcome(chain, record, str(rec.get("status")) in ("0x1", "1"))
+                elif await chain.authorization_used(record["token"], auth["from"], auth["nonce"]):
+                    outcome = "moved"  # included under another hash (e.g. sent by someone else): the money moved
+                elif int(auth.get("validBefore") or 0) + CLOCK_MARGIN_SEC < int(now().timestamp()):
+                    outcome = "expired"  # never included, and it can never move money now
+            except ChainError:
+                continue
+            if outcome is not None:
+                self._finish_transfer(d["id"], w, outcome)
+
+    def _expire_approvals(self) -> None:
+        for a in self.db.query("SELECT a.id, d.cart_expiry FROM approvals a JOIN decisions d ON d.id = a.decision_id "
                                "WHERE a.status = 'pending' AND d.kind = 'payment'"):
-            try:
-                flow = await self.fetch_flow(a["flow_id"])
-            except GuardHttpError:
-                continue
-            if flow.get("expired"):
+            exp = _when(a["cart_expiry"])
+            if exp is not None and exp <= now():
                 self.db.update("approvals", "id", a["id"], {"status": "expired", "decided_at": iso_now()})
 
     async def _loop(self) -> None:
         while True:
             try:
                 await self.reconcile()
-                await self.sync_merchants()
             except Exception:  # noqa: BLE001
                 log.exception("reconcile failed")
-            await asyncio.sleep(3)
+            await asyncio.sleep(self.reconcile_every)
 
     def start(self) -> None:
         self._tasks.append(asyncio.create_task(self._loop()))
@@ -799,23 +1280,21 @@ class Guard:
         for t in self._tasks:
             t.cancel()
         self._tasks.clear()
-        c = self._http.pop(asyncio.get_running_loop(), None)
-        if c is not None:
-            await c.aclose()
 
+    # ================================================================ stats
     def wallet_stats(self, wallet_id: str) -> dict[str, Any]:
         """Decision counts, spend and violation codes for one guarded wallet (the user's agent wallet)."""
         w = self.wallet_row(wallet_id)
         if not w:
             raise GuardHttpError(404, "wallet not found")
-        policy = SpendPolicy(**loads(w["policy"]))
+        policy = self._policy(w)
         rows = self.db.query("SELECT result, execution_status, amount_usd, violations, kind, agent, approval_id, context, "
                              "created_at FROM decisions WHERE wallet_id = ? ORDER BY created_at", (wallet_id,))
         zero = Decimal(0)
         # disjoint final-result buckets: allowed (auto or after a human approval) / approvals (still waiting, rejected,
         # withdrawn or expired) / blocked — plus approval_requests / approved across them
         tot = {"decisions": 0, "allowed": 0, "blocked": 0, "approvals": 0, "approval_requests": 0, "approved": 0,
-               "executed": 0, "failed": 0}
+               "executed": 0, "unconfirmed": 0, "failed": 0}
         spent, blocked_usd, refunded = zero, zero, zero
         codes: dict[str, int] = {}
         chans: dict[str, dict[str, Any]] = {}
@@ -846,6 +1325,8 @@ class Guard:
                 c["spent_usd"] += amt
                 for f in (loads(r["context"], {}) or {}).get("refunds") or []:
                     refunded += to_decimal(f.get("amount_usd") or 0)
+            elif r["execution_status"] == "unconfirmed":
+                tot["unconfirmed"] += 1
             elif r["execution_status"] == "failed":
                 tot["failed"] += 1
         spent_24h = self._spent(wallet_id, 24 * 3600)
@@ -860,6 +1341,7 @@ class Guard:
                 "daily_remaining_usd": fmt_amount(max(zero, daily - spent_24h)),
                 "monthly_limit_usd": fmt_amount(monthly) if monthly is not None else None,
                 "monthly_remaining_usd": fmt_amount(max(zero, monthly - spent_30d)) if monthly is not None else None,
+                "signature_wait_sec": self.signatures.seconds_left(w["address"]),
                 "violation_codes": sorted(({"code": k, "name": RULE_NAMES.get(k, k), "count": n} for k, n in codes.items()),
                                           key=lambda x: (-x["count"], x["code"])),
                 "channels": sorted(({**c, "spent_usd": fmt_amount(c["spent_usd"])} for c in chans.values()),
@@ -895,4 +1377,4 @@ class Guard:
                 "violation_codes": sorted(({"code": k, "count": v} for k, v in codes.items()), key=lambda x: -x["count"]),
                 "pending_approvals": pending, "wallets": int(self.db.scalar(
                     "SELECT COUNT(*) FROM wallets" + (" WHERE project = ?" if project else ""), args) or 0),
-                "mode": self.mode, "gateway_url": self.gateway_url}
+                "rail": self.rail.public()}

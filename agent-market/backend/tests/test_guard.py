@@ -1,387 +1,901 @@
-"""Spend Guard built into the conversational agent.
+"""Spend Guard on the HSP MCP rail, against in-process doubles only (no network).
 
-1. Engine end-to-end (ported from the former stand-alone service): provider paywall (402) → PayingClient →
-   embedded guard (policy + signing, in-process transport) → HSP gateway sandbox; blocks, approvals, refunds.
-2. HspRuntime on top of the embedded guard (treasury, paywall, refund).
-3. The user-facing guard (Delego): overview, decision log, policy / freeze / reset, approvals,
-   per-session decisions and the agent's read-only guard answer.
+The HSP server is ``hspkit.hsp_mcp_fake.FakeHspMcp`` and the payment chain ``hspkit.chain_fake.FakeChainNode``. Orders
+are created the way the market creates them (``HspMcpClient.create_order`` with ``hsp_mcp_pay.cart_mandate``); the
+guard is driven through ``EmbeddedGuard.client`` exactly as the market drives it.
 """
 import asyncio
-import time
-from contextlib import asynccontextmanager
-from pathlib import Path
+import json
+from datetime import timedelta
 
 import pytest
 from agent_market.guard import EmbeddedGuard
-from conftest import login
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
-from hsp_gateway.app import create_app as gateway_app
-from hspkit.bootstrap import ensure_merchant
-from hspkit.db import Database
-from hspkit.guard_client import ApprovalPending, PaymentBlocked
-from hspkit.merchant import HspMerchantClient
-from hspkit.runtime import HspRuntime, MerchantSpec
-from hspkit.testing import UvicornThread, free_port
-from hspkit.x402 import PAYMENT_HEADER, PayingClient, Paywall, request_fingerprint
+from agent_market.guard.service import Guard
+from hspkit.chain_fake import FakeChainNode
+from hspkit.db import dumps
+from hspkit.guard_client import ApprovalPending, GuardError, PaymentBlocked
+from hspkit.hsp_mcp import MCP_QA_URL, HspMcpClient
+from hspkit.hsp_mcp_fake import USDC, FakeHspMcp
+from hspkit.hsp_mcp_pay import cart_mandate
+from hspkit.networks import find_token
+from hspkit.rail import RailConfig
+from hspkit.util import iso, new_id, now
+
+TEAM = "Call of Agents"
+SEPOLIA_USDC = find_token("sepolia", "USDC")
+SELLER = "0x2222222222222222222222222222222222222222"
+ATTACKER = "0x9999999999999999999999999999999999999999"
+DOMAIN = {"name": "USDC", "version": "2", "chainId": 11155111, "verifyingContract": USDC}
 
 
-# ====================================================================== 1. engine end-to-end
-def provider_app(state: dict) -> FastAPI:
-    app = FastAPI()
+class World:
+    """One fake HSP server, one fake payment chain, one embedded guard with a market treasury and a buyer wallet."""
 
-    @app.post("/paid")
-    async def paid(request: Request):
-        pw: Paywall = state["paywall"]
-        body = await request.json()
-        price = body.get("price", "0.05")
-        fp = request_fingerprint("/paid", body)
-        pid = request.headers.get(PAYMENT_HEADER)
-        if pid:
-            order, reason = await pw.verify(pid, request_hash=fp, resource="/paid")
-            if reason != "paid":
-                return JSONResponse({"error": reason}, status_code=402)
-            return {"result": f"echo:{body.get('q')}", "receipt": pw.receipt(order)}
-        order = await pw.create(resource="/paid", items=[{"label": "echo call", "amount": price}],
-                                fees=[{"label": "fee", "amount": "0.01"}], request_hash=fp,
-                                ttl=body.get("ttl", 600))
-        return JSONResponse(pw.requirement(order), status_code=402)
+    def __init__(self, tmp_path, *, mcp_url: str = "https://fake.hsp/", rpc_url: str | None = "https://node.test"):
+        self.fake = FakeHspMcp()
+        self.node = FakeChainNode(dict(DOMAIN))
+        self.rail = RailConfig(mcp_url=mcp_url, merchant=TEAM, rpc_url=rpc_url, chain_transport=self.node.transport,
+                               client_factory=lambda: HspMcpClient("https://fake.hsp/", transport=self.fake.transport))
+        self.emb = EmbeddedGuard(tmp_path / "guard", self.rail)
+        g = self.emb.guard
+        g.hsp_poll, g.receipt_poll, g.receipt_timeout = 0, 0.01, 0.2
+        self.settle_on_chain = True  # HSP's settlement shows on the chain (the nonce is used, the money moves)
+        submit = self.fake._submit_payment
 
-    @app.post("/webhook")
-    async def webhook(request: Request):
-        raw = await request.body()
-        pw: Paywall = state["paywall"]
-        payload = pw.merchant.verify_webhook(raw, request.headers.get("x-signature"))
-        pw.handle_webhook(payload)
-        return {"ok": True}
+        def submit_and_settle(payment_mandate_json: str) -> dict:
+            out = submit(payment_mandate_json)
+            if self.settle_on_chain:
+                msg = self.fake.signatures[-1]["message"]
+                self.node.spend(msg["from"], msg["nonce"])
+                value = int(msg["value"])
+                self.node.set_balance(msg["from"], self.node.token_balance(msg["from"]) - value)
+                self.node.set_balance(msg["to"], self.node.token_balance(msg["to"]) + value)
+            return out
 
-    return app
+        self.fake._submit_payment = submit_and_settle
 
+    async def setup(self, **policy):
+        self.provider = self.emb.client("provider")
+        self.treasury = await self.provider.create_wallet(f"{TEAM} treasury", "treasury")
+        self.rail.pay_to = self.treasury["address"]  # the custodial treasury receives the market's sales
+        self.cg = self.emb.client("consumer")
+        self.agent = await self.cg.create_wallet("research agent", "agent", policy={
+            "max_per_tx_usd": "0.50", "daily_limit_usd": "1.00", "allowed_merchants": [TEAM], **policy})
+        return self
 
-@pytest.fixture(scope="module")
-def engine(tmp_path_factory):
-    gport = free_port()
-    gw = UvicornThread(gateway_app(tmp_path_factory.mktemp("gw"), f"http://127.0.0.1:{gport}", block_time=0.2),
-                       port=gport).start()
-    emb = EmbeddedGuard(tmp_path_factory.mktemp("guard"), gw.url)
-    state: dict = {}
-    prov = UvicornThread(provider_app(state)).start()
-    data = Path(tmp_path_factory.mktemp("prov"))
+    async def order(self, amount: str = "0.05", *, minutes: int = 10, pay_to: str | None = None) -> tuple[str, dict]:
+        to = pay_to or self.rail.pay_to
+        cart = cart_mandate(order_id=new_id("ord"), payment_request_id=new_id("pr"), label="echo call",
+                            amount_usd=amount, token=SEPOLIA_USDC, cart_expiry=now() + timedelta(minutes=minutes))
+        async with self.rail.client() as c:
+            created = await c.create_order(TEAM, to, cart)
+        return created["flow_id"], {"merchant_name": TEAM, "pay_to": to, "amount_usd": amount, "network": "sepolia",
+                                    "coin": "USDC"}
 
-    async def setup():
-        pg = emb.client("provider")
-        treasury = await pg.create_wallet("provider treasury", "treasury")
-        cfg = await ensure_merchant(gateway_url=gw.url, data_dir=data, name="Echo Provider",
-                                    webhook_url=f"{prov.url}/webhook", pay_to=treasury["address"])
-        state["paywall"] = Paywall(Database(data / "p.db"), HspMerchantClient(cfg), prefix="ECHO")
-        state["treasury"] = treasury
-        state["provider_guard"] = pg
-        cg = emb.client("consumer")
-        agent = await cg.create_wallet("research agent", "agent", fund={"USDC": "10"},
-                                       policy={"max_per_tx_usd": "0.50", "daily_limit_usd": "1.00",
-                                               "allowed_merchants": ["Echo Provider"]})
-        state["consumer_guard"] = cg
-        state["agent"] = agent
-        await asyncio.sleep(0.6)
+    async def pay(self, amount: str = "0.05", **kw) -> dict:
+        flow_id, expected = await self.order(amount)
+        return await self.cg.authorize(self.agent["id"], flow_id, expected=expected, agent="tester:t", **kw)
 
-    asyncio.run(setup())
-    yield {"gw": gw, "emb": emb, "prov": prov, **state}
-    prov.stop()
-    gw.stop()
+    async def spent(self) -> str:
+        return (await self.cg.get_wallet(self.agent["id"]))["spent_24h_usd"]
 
 
-def test_paid_call_success_and_receipt(engine):
-    async def run():
-        events = []
-        pc = PayingClient(engine["consumer_guard"], engine["agent"]["id"], agent="tester", on_event=events.append)
-        res = await pc.request("POST", f"{engine['prov'].url}/paid", json_body={"q": "hello", "price": "0.05"})
-        assert res.status_code == 200, res.data
-        assert res.data["result"] == "echo:hello"
-        assert res.receipt["tx_hash"] and res.receipt["amount"] == "0.06"
-        steps = [e["step"] for e in events]
-        assert steps[:4] == ["mandate", "guard", "guard", "sign"] and "hsp" in steps and steps[-1] == "result"
-        w = await engine["consumer_guard"].get_wallet(engine["agent"]["id"])
-        assert w["spent_24h_usd"] == "0.06"
-    asyncio.run(run())
+def codes(d: dict) -> set[str]:
+    return {v["code"] for v in d.get("violations") or []}
 
 
-def test_policy_blocks_at_signing(engine):
-    async def run():
-        cg, wid, url = engine["consumer_guard"], engine["agent"]["id"], f"{engine['prov'].url}/paid"
-        pc = PayingClient(cg, wid, agent="tester")
-        with pytest.raises(PaymentBlocked) as e:  # per-tx limit
-            await pc.request("POST", url, json_body={"q": "big", "price": "0.80"})
-        codes = {v["code"] for v in e.value.decision["violations"]}
-        assert "PER_TX_LIMIT" in codes and e.value.decision["signature"] is None
-        await cg.set_policy(wid, {"max_cart_ttl_sec": 300})  # cart TTL too long (expiry policy)
+def expire_signatures(g: Guard) -> None:
+    """Move every signature's deadline into the past (instead of waiting an hour)."""
+    g.db.execute("UPDATE signatures SET signed_until = ?, signing_until = NULL", (int(now().timestamp()) - 1000,))
+
+
+def expire_transfer(g: Guard, did: str) -> None:
+    rec = g.decision_view(did)["payment"]
+    rec["authorization"]["validBefore"] = str(int(now().timestamp()) - 300)
+    g.db.update("decisions", "id", did, {"payment": dumps(rec)})
+
+
+def spend_status(g: Guard, did: str) -> str | None:
+    return g.db.scalar("SELECT status FROM spend WHERE decision_id = ?", (did,))
+
+
+def project(g: Guard, name: str) -> dict:
+    return g.db.one("SELECT * FROM projects WHERE name = ?", (name,))
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+@pytest.fixture
+def world(tmp_path):
+    w = World(tmp_path)
+    run(w.setup())
+    return w
+
+
+# ====================================================================== paying
+def test_paid_order_settles_and_records(world):
+    async def go():
+        d = await world.pay("0.05")
+        assert d["execution_status"] == "executed" and d["pay_outcome"] == "settled" and d["result"] == "allow"
+        assert d["tx_hash"] and d["explorer_url"] == f"https://sepolia.etherscan.io/tx/{d['tx_hash']}"
+        assert d["payment"]["status"] in ("payment-included", "payment-safe", "payment-finalized")
+        assert d["mandate_hash"] and d["signed_until"] and d["flow_id"] and d["expected"]["amount_usd"] == "0.05"
+        ok = {c["code"] for c in d["checks"] if c["ok"]}
+        assert {"ORDER_PAYEE", "ORDER_AMOUNT", "MERCHANT_SIGNATURE", "TYPED_DATA_TO", "CHAIN_CHECK",
+                "SIGNATURE_OUTSTANDING", "RECIPIENT_NOT_ALLOWED"} <= ok
+        assert not d["violations"]
+        assert await world.spent() == "0.05"
+        assert world.node.token_balance(world.treasury["address"]) == 40_000_000 + 50_000
+        # the chain shows the first signature used, so the next purchase does not wait for it to expire
+        d2 = await world.pay("0.04")
+        assert d2["execution_status"] == "executed" and await world.spent() == "0.09"
+        assert len(world.fake.submitted) == 2
+    run(go())
+    rows = world.emb.guard.db.query("SELECT * FROM signatures")
+    assert len(rows) == 2 and all(r["outcome"] == "settled" and r["attribution_verified"] == 1 for r in rows)
+    assert all(r["signing_until"] is None for r in rows)
+    assert rows[0]["authorization_seen"] == "finalized"  # asked when the second purchase was checked
+
+
+def test_expected_terms_are_required(world):
+    async def go():
+        flow_id, _ = await world.order()
+        with pytest.raises(GuardError) as e:
+            await world.cg.authorize(world.agent["id"], flow_id, expected={})
+        assert e.value.status == 400 and "expected" in str(e.value)
+        with pytest.raises(GuardError) as e:  # a mainnet token is never agreed to
+            await world.cg.authorize(world.agent["id"], flow_id, expected={
+                "merchant_name": TEAM, "pay_to": SELLER, "amount_usd": "0.05", "network": "ethereum", "coin": "USDC"})
+        assert e.value.status == 400
+    run(go())
+    assert world.emb.guard.db.scalar("SELECT COUNT(*) FROM decisions") == 0
+
+
+def test_policy_blocks_before_signing(world):
+    async def go():
+        cg, wid = world.cg, world.agent["id"]
+        with pytest.raises(PaymentBlocked) as e:  # per-transaction limit
+            await world.pay("0.80")
+        assert "PER_TX_LIMIT" in codes(e.value.decision) and e.value.decision["mandate_hash"] is None
+        await cg.set_policy(wid, {"max_cart_ttl_sec": 300})  # the order lives longer than the policy accepts
+        flow_id, expected = await world.order(minutes=60)
         with pytest.raises(PaymentBlocked) as e:
-            await pc.request("POST", url, json_body={"q": "ttl", "price": "0.05", "ttl": 3600})
-        assert "CART_TTL_TOO_LONG" in {v["code"] for v in e.value.decision["violations"]}
-        await cg.set_policy(wid, {"max_cart_ttl_sec": 10800})
-        await cg.set_policy(wid, {"allowed_merchants": []})  # recipient not allowed
+            await cg.authorize(wid, flow_id, expected=expected)
+        assert "CART_TTL_TOO_LONG" in codes(e.value.decision)
+        await cg.set_policy(wid, {"max_cart_ttl_sec": 10800, "allowed_merchants": []})  # recipient not allowed
         with pytest.raises(PaymentBlocked) as e:
-            await pc.request("POST", url, json_body={"q": "x", "price": "0.05"})
-        assert "RECIPIENT_NOT_ALLOWED" in {v["code"] for v in e.value.decision["violations"]}
-        await cg.set_policy(wid, {"allowed_merchants": ["Echo Provider"]})
-        await cg.create_budget(wid, "session-1", "0.10", label="chat")  # scope budget
-        pc2 = PayingClient(cg, wid, agent="tester", scope_id="session-1")
-        ok = await pc2.request("POST", url, json_body={"q": "a", "price": "0.05"})
-        assert ok.status_code == 200
+            await world.pay()
+        assert "RECIPIENT_NOT_ALLOWED" in codes(e.value.decision)
+        await cg.set_policy(wid, {"allowed_merchants": [TEAM], "allowed_networks": ["hashkey-testnet"]})
         with pytest.raises(PaymentBlocked) as e:
-            await pc2.request("POST", url, json_body={"q": "b", "price": "0.05"})
-        assert "SCOPE_BUDGET" in {v["code"] for v in e.value.decision["violations"]}
-    asyncio.run(run())
+            await world.pay()
+        assert "NETWORK_NOT_ALLOWED" in codes(e.value.decision)
+        await cg.set_policy(wid, {"allowed_networks": []})  # empty: the rail's network
+        await cg.create_budget(wid, "session-1", "0.08", label="chat")  # scope budget
+        flow_id, expected = await world.order("0.05")
+        ok = await cg.authorize(wid, flow_id, expected=expected, scope_id="session-1")
+        assert ok["execution_status"] == "executed"
+        flow_id, expected = await world.order("0.05")
+        with pytest.raises(PaymentBlocked) as e:
+            await cg.authorize(wid, flow_id, expected=expected, scope_id="session-1")
+        assert "SCOPE_BUDGET" in codes(e.value.decision)
+        await cg.set_policy(wid, {"daily_limit_usd": "0.06"})  # 24 h limit
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay("0.02")
+        assert "DAILY_LIMIT" in codes(e.value.decision)
+    run(go())
+    assert len(world.fake.signatures) == 1  # only the one allowed payment was ever signed
 
 
-def test_approval_flow_and_refund(engine):
-    async def run():
-        cg, wid = engine["consumer_guard"], engine["agent"]["id"]
-        await cg.set_policy(wid, {"require_approval_over_usd": "0.03", "daily_limit_usd": "5"})
-        pc = PayingClient(cg, wid, agent="tester")
-        with pytest.raises(ApprovalPending) as e:
-            await pc.request("POST", f"{engine['prov'].url}/paid", json_body={"q": "needs-approval", "price": "0.05"})
+def test_tampered_order_is_blocked_before_signing(world):
+    async def go():
+        world.fake.tamper["order_pay_to"] = ATTACKER  # HSP's stored order names another receiving address
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay()
         d = e.value.decision
+        assert {"ORDER_PAYEE", "MERCHANT_SIGNATURE"} <= codes(d) and d["mandate_hash"] is None
+        assert "prepare_payment" not in world.fake.calls
+        world.fake.tamper.clear()
+        world.fake.tamper["to"] = ATTACKER  # the order is honest, the quote to sign pays someone else
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay()
+        d = e.value.decision
+        assert d["execution_status"] == "blocked" and d["pay_outcome"] == "blocked" and "TYPED_DATA_TO" in codes(d)
+        assert d["summary"].startswith("Blocked before signing")
+        world.fake.tamper.clear()
+        flow_id, expected = await world.order("0.05")  # the buyer agreed to less than the order asks
+        with pytest.raises(PaymentBlocked) as e:
+            await world.cg.authorize(world.agent["id"], flow_id, expected={**expected, "amount_usd": "0.01"})
+        assert "ORDER_AMOUNT" in codes(e.value.decision)
+        assert await world.spent() == "0.00"
+    run(go())
+    assert world.fake.signatures == [] and world.fake.submitted == []
+
+
+def test_same_order_is_not_paid_twice(world):
+    async def go():
+        flow_id, expected = await world.order()
+        first = await world.cg.authorize(world.agent["id"], flow_id, expected=expected)
+        assert first["execution_status"] == "executed"
+        with pytest.raises(PaymentBlocked) as e:
+            await world.cg.authorize(world.agent["id"], flow_id, expected=expected)
+        assert {"ORDER_STATUS", "DUPLICATE_CART"} & codes(e.value.decision)
+    run(go())
+    assert len(world.fake.submitted) == 1
+
+
+def test_hsp_unreachable_records_nothing(world):
+    async def go():
+        flow_id, expected = await world.order()
+        world.fake.forbidden = True  # the egress IP is not allow-listed
+        with pytest.raises(GuardError) as e:
+            await world.cg.authorize(world.agent["id"], flow_id, expected=expected)
+        assert e.value.status == 502 and "hsp_unreachable" in json.dumps(e.value.body)
+    run(go())
+    assert world.emb.guard.db.scalar("SELECT COUNT(*) FROM decisions") == 0
+
+
+# ====================================================================== approvals
+def test_approval_approve_reject_and_expiry(world):
+    async def go():
+        cg, wid = world.cg, world.agent["id"]
+        await cg.set_policy(wid, {"require_approval_over_usd": "0.03"})
+        with pytest.raises(ApprovalPending) as e:
+            await world.pay("0.05")
+        d = e.value.decision
+        assert d["execution_status"] == "awaiting_approval" and world.fake.signatures == []
         approved = await cg.approve(d["approval_id"], "ok by human")
         assert approved["execution_status"] == "executed" and approved["tx_hash"]
-        await cg.set_policy(wid, {"require_approval_over_usd": None})
-        # refund from the provider treasury back to the payer (reference verified)
-        pg, tid, payer, flow_id = engine["provider_guard"], engine["treasury"]["id"], engine["agent"]["address"], approved["flow_id"]
-        with pytest.raises(PaymentBlocked) as e:
-            await pg.transfer(tid, payer, "5.00", purpose="refund", reference={"flow_id": flow_id})
-        assert "REFERENCE_CHECK" in {v["code"] for v in e.value.decision["violations"]}
-        before = (await cg.get_wallet(wid))["spent_24h_usd"]
-        r = await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": flow_id}, memo="cancel")
-        assert r["execution_status"] == "executed" and r["tx_hash"]
-        after = (await cg.get_wallet(wid))["spent_24h_usd"]
-        assert float(before) - float(after) == pytest.approx(0.06)  # refund credits the payer's daily spend
-        orig = await cg.get_decision(approved["decision_id"])
-        assert orig["context"]["refunds"][0]["tx_hash"] == r["tx_hash"]
-        with pytest.raises(PaymentBlocked):  # second refund exceeds the refundable amount
-            await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": flow_id})
-        with pytest.raises(PaymentBlocked) as e:  # refund to someone else
-            await pg.transfer(tid, "0x000000000000000000000000000000000000dEaD", "0.01", purpose="refund",
-                              reference={"flow_id": flow_id})
-        assert "RECIPIENT_NOT_ALLOWED" in {v["code"] for v in e.value.decision["violations"]}
-        with pytest.raises(PaymentBlocked):  # treasury cannot pay for arbitrary purposes
-            await pg.transfer(tid, payer, "0.01", purpose="shopping", reference={"id": "x"})
-    asyncio.run(run())
-    st = engine["emb"].guard.wallet_stats(engine["agent"]["id"])
-    assert st["approval_requests"] >= 1 and st["approved"] >= 1 and st["blocked"] >= 1 and st["refunded_usd"] == "0.06"
+        with pytest.raises(ApprovalPending) as e:
+            await world.pay("0.05")
+        rejected = await cg.reject(e.value.decision["approval_id"], "no")
+        assert rejected["execution_status"] == "rejected" and len(world.fake.submitted) == 1
+        with pytest.raises(GuardError) as err:  # a handled approval cannot be decided again
+            await cg.approve(e.value.decision["approval_id"])
+        assert err.value.status == 409
+        # the order expires while the person thinks: approving re-checks it and blocks
+        flow_id, expected = await world.order("0.05")
+        with pytest.raises(ApprovalPending) as e:
+            await cg.authorize(wid, flow_id, expected=expected)
+        world.fake.orders[flow_id]["contents"]["cart_expiry"] = iso(now() - timedelta(seconds=5))
+        with pytest.raises(PaymentBlocked) as blocked:
+            await cg.approve(e.value.decision["approval_id"])
+        assert "CART_EXPIRED" in codes(blocked.value.decision)
+        # an approval still pending when its order expires is closed by the reconcile loop
+        flow_id, expected = await world.order("0.05")
+        with pytest.raises(ApprovalPending) as e:
+            await cg.authorize(wid, flow_id, expected=expected)
+        world.emb.guard.db.update("decisions", "id", e.value.decision["decision_id"],
+                                  {"cart_expiry": iso(now() - timedelta(seconds=1))})
+        await world.emb.guard.reconcile()
+        return e.value.decision["approval_id"]
+    expired = run(go())
+    g = world.emb.guard
+    assert next(a for a in g.approvals(None, None) if a["id"] == expired)["status"] == "expired"
+    st = g.wallet_stats(world.agent["id"])
+    assert st["approval_requests"] >= 4 and st["approved"] >= 1 and st["blocked"] >= 1
     assert st["allowed"] + st["approvals"] + st["blocked"] == st["decisions"]  # disjoint buckets
     assert st["channels"][0]["channel"] == "tester"
 
 
-def test_simulated_onchain_failure_releases_spend(engine):
-    from hspkit.x402 import PaymentFailed
-
-    async def run():
-        cg = engine["consumer_guard"]
-        before = (await cg.get_wallet(engine["agent"]["id"]))["spent_24h_usd"]
-        pc = PayingClient(cg, engine["agent"]["id"], agent="tester")
-        with pytest.raises(PaymentFailed):
-            await pc.request("POST", f"{engine['prov'].url}/paid", json_body={"q": "sim", "price": "0.02"}, simulate="fail")
-        after = (await cg.get_wallet(engine["agent"]["id"]))["spent_24h_usd"]
-        assert before == after  # a failed on-chain payment does not consume the budget
-    asyncio.run(run())
-
-
-def test_frozen_wallet_blocks_and_keys_stay_sealed(engine):
-    async def run():
-        cg = engine["consumer_guard"]
-        await cg.freeze(engine["agent"]["id"], True)
-        pc = PayingClient(cg, engine["agent"]["id"], agent="tester")
+def test_frozen_wallet_blocks_and_keys_stay_sealed(world):
+    async def go():
+        await world.cg.freeze(world.agent["id"], True)
+        before = list(world.fake.calls)
         with pytest.raises(PaymentBlocked) as e:
-            await pc.request("POST", f"{engine['prov'].url}/paid", json_body={"q": "frozen", "price": "0.02"})
-        assert "WALLET_FROZEN" in {v["code"] for v in e.value.decision["violations"]}
-        await cg.freeze(engine["agent"]["id"], False)
-        # another project's key cannot see this wallet; the stored key is encrypted
-        with pytest.raises(Exception):  # noqa: B017 - GuardError 404
-            await engine["provider_guard"].get_wallet(engine["agent"]["id"])
-    asyncio.run(run())
-    row = engine["emb"].guard.wallet_row(engine["agent"]["id"])
+            await world.pay()
+        assert codes(e.value.decision) == {"WALLET_FROZEN"}
+        assert world.fake.calls[len(before):] == ["create_order"]  # nothing but the order itself reached HSP
+        await world.cg.freeze(world.agent["id"], False)
+        with pytest.raises(GuardError) as err:  # another project's key cannot see this wallet
+            await world.provider.get_wallet(world.agent["id"])
+        assert err.value.status == 404
+    run(go())
+    row = world.emb.guard.wallet_row(world.agent["id"])
     assert row and not row["enc_key"].startswith("0x") and len(row["enc_key"]) > 80
 
 
-# ====================================================================== 2. HspRuntime on the embedded guard
-def test_runtime_end_to_end(tmp_path):
-    gport = free_port()
-    gw = UvicornThread(gateway_app(tmp_path / "gw", f"http://127.0.0.1:{gport}", block_time=0.2), port=gport).start()
-    emb = EmbeddedGuard(tmp_path / "guard", gw.url)
-    port = free_port()
-    rt = HspRuntime("demo", tmp_path / "app", f"http://127.0.0.1:{port}", guard=emb.client("demo"), gateway_url=gw.url)
-    state = {}
-
-    @asynccontextmanager
-    async def lifespan(app):
-        emb.start()
-        await rt.start([MerchantSpec("shop", "Demo Shop", prefix="DS")])
-        state["wallet"] = await rt.agent_wallet("agent:a", "Agent A", fund={"USDC": "5"},
-                                                policy={"allowed_merchants": ["Demo Shop"]})
-        yield
-        await rt.stop()
-        await emb.stop()
-
-    app = FastAPI(lifespan=lifespan)
-    app.include_router(rt.webhook_router())
-
-    @app.post("/thing")
-    async def thing(request: Request):
-        pw = rt.paywalls["shop"]
-        pid = request.headers.get(PAYMENT_HEADER)
-        if pid:
-            order, reason = await pw.verify(pid, resource="/thing")
-            if reason != "paid":
-                return JSONResponse({"error": reason}, status_code=402)
-            return {"ok": True, "receipt": pw.receipt(order)}
-        order = await pw.create(resource="/thing", items=[{"label": "thing", "amount": "0.25"}])
-        return JSONResponse(pw.requirement(order), status_code=402)
-
-    srv = UvicornThread(app, port=port).start()
-    try:
-        async def run():
-            await asyncio.sleep(0.5)
-            pc = rt.paying_client(state["wallet"]["id"], agent="t")
-            res = await pc.request("POST", f"{srv.url}/thing", json_body={})
-            assert res.status_code == 200 and res.data["receipt"]["amount"] == "0.25"
-            await asyncio.sleep(1.5)
-            order = rt.paywalls["shop"].get(res.data["receipt"]["payment_id"])
-            assert order["hsp_status"] in ("payment-safe", "payment-finalized", "payment-included")
-            refund = await rt.refund("shop", order, memo="test refund")
-            assert refund["execution_status"] == "executed"
-        asyncio.run(run())
-    finally:
-        srv.stop()
-        gw.stop()
+# ====================================================================== the payment chain
+def test_chain_refuses_before_signing(world):
+    async def go():
+        payer = world.agent["address"]
+        world.node.frozen.add(payer.lower())  # the token issuer froze the payer
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay()
+        d = e.value.decision
+        assert "CHAIN_CHECK" in codes(d) and d["pay_outcome"] == "declined" and "frozen" in json.dumps(d["violations"])
+        world.node.frozen.clear()
+        world.node.set_balance(payer, 10)  # not enough money
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay()
+        assert "balance is too low" in json.dumps(e.value.decision["violations"])
+        world.node.set_balance(payer, 40_000_000)
+        world.node.down = True  # no answer is a refusal, not a pass
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay()
+        assert "CHAIN_CHECK" in codes(e.value.decision)
+        world.node.down = False
+        assert await world.spent() == "0.00"  # refused payments do not consume the budget
+        await world.cg.set_policy(world.agent["id"], {"max_signature_validity_sec": 600})
+        with pytest.raises(PaymentBlocked) as e:  # HSP quotes a one-hour signature; the policy allows ten minutes
+            await world.pay()
+        assert "SIGNATURE_VALIDITY" in codes(e.value.decision)
+    run(go())
+    assert world.fake.signatures == []
 
 
-# ====================================================================== 3. user-facing guard (Delego)
-def _codes(d: dict) -> set[str]:
-    return {v["code"] for v in d.get("violations") or []}
+def test_one_live_signature_per_wallet(world):
+    async def go():
+        world.settle_on_chain = False  # HSP says settled, the chain does not show the signature used yet
+        first = await world.pay()
+        assert first["execution_status"] == "executed"
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay()
+        d = e.value.decision
+        assert codes(d) == {"SIGNATURE_OUTSTANDING"} and "not a policy setting" in d["summary"]
+        assert d["execution_status"] == "blocked"
+        msg = world.fake.signatures[-1]["message"]
+        world.node.spend(msg["from"], msg["nonce"], final=False)  # newest block only: enough for a payment that is over
+        second = await world.pay()
+        assert second["execution_status"] == "executed"
+        msg = world.fake.signatures[-1]["message"]
+        world.node.spend(msg["from"], msg["nonce"])
+        # two purchases at once from one wallet: the second waits for the first, then meets the live signature
+        world.settle_on_chain = False
+        signed = len(world.fake.signatures)
+        results = await asyncio.gather(world.pay(), world.pay(), return_exceptions=True)
+        assert sorted(type(r).__name__ for r in results) == ["PaymentBlocked", "dict"]
+        blocked = next(r for r in results if isinstance(r, PaymentBlocked))
+        assert codes(blocked.decision) == {"SIGNATURE_OUTSTANDING"}
+        assert len(world.fake.signatures) == signed + 1
+    run(go())
 
 
-def test_guard_overview_and_human_controls(stack):
-    c = login(stack["market"].url)
-    ov = c.get("/api/v1/me/guard").json()
-    assert ov["embedded"] is True and ov["mode"] == "sandbox"
-    pol = ov["wallet"]["policy"]
-    assert pol["max_per_tx_usd"] == "1.00" and pol["require_approval_over_usd"] == "0.08"
-    assert pol["allowed_merchants"] == ["AgentPort"] and ov["default_policy"]["daily_limit_usd"] == "10.00"
-    assert {"PER_TX_LIMIT", "SCOPE_BUDGET", "APPROVAL_THRESHOLD", "WALLET_FROZEN"} <= {r["code"] for r in ov["rules"]}
-    assert any(m["name"] == "AgentPort" and m["pay_to"] for m in ov["merchants"])
-    assert not any(m["name"] == "Agent Market" for m in ov["merchants"])
-    assert {"decisions", "blocked", "spent_24h_usd", "daily_remaining_usd", "channels"} <= set(ov["stats"])
-    system = c.get("/api/v1/system").json()
-    assert system["hsp"]["guard"]["embedded"] is True and "guard_url" not in system["hsp"]
-
-    # the human tightens the policy → the next paid call is blocked before the signature
-    w = c.put("/api/v1/me/policy", json={"max_per_tx_usd": "0.001", "allowed_tokens": ["usdc", "USDC"]}).json()
-    assert w["policy"]["max_per_tx_usd"] == "0.001" and w["policy"]["allowed_tokens"] == ["USDC"]
-    res = c.post("/api/v1/me/calls", json={"agent_id": "translator-lite",
-                                            "input": {"text": "Hello", "target_lang": "ko"}, "wait": True}).json()
-    assert res["status"] == "blocked" and "PER_TX_LIMIT" in _codes(res["decision"])
-    did = res["decision"]["decision_id"]
-    d = c.get(f"/api/v1/me/decisions/{did}").json()
-    assert d["result"] == "deny" and d["signature"] is None and d["channel"] == "web" and d["channel_label"] == "Web"
-    assert any(x["decision_id"] == did for x in c.get("/api/v1/me/decisions", params={"result": "deny"}).json())
-    assert all(x["channel"] == "web" for x in c.get("/api/v1/me/decisions", params={"channel": "web"}).json())
-
-    # kill switch
-    c.post("/api/v1/me/guard/policy/reset")
-    assert c.post("/api/v1/me/guard/freeze", json={"frozen": True}).json()["frozen"] is True
-    res = c.post("/api/v1/me/calls", json={"agent_id": "translator-lite",
-                                            "input": {"text": "Frozen", "target_lang": "ko"}, "wait": True}).json()
-    assert res["status"] == "blocked" and "WALLET_FROZEN" in _codes(res["decision"])
-    assert c.post("/api/v1/me/guard/freeze", json={"frozen": False}).json()["frozen"] is False
-
-    # null clears an optional limit, invalid values are rejected, reset restores the demo default
-    assert c.put("/api/v1/me/policy", json={"require_approval_over_usd": None}).json()["policy"]["require_approval_over_usd"] is None
-    assert c.put("/api/v1/me/policy", json={"daily_limit_usd": "-1"}).status_code == 400
-    assert c.put("/api/v1/me/policy", json={"velocity_max_tx": 0}).status_code == 400
-    assert c.put("/api/v1/me/policy", json={}).status_code == 400
-    assert c.post("/api/v1/me/guard/policy/reset").json()["policy"] == ov["default_policy"]
-
-    stats = c.get("/api/v1/me/guard").json()["stats"]
-    assert stats["blocked"] >= 2 and any(v["code"] == "WALLET_FROZEN" for v in stats["violation_codes"])
-    assert any(ch["channel"] == "web" and ch["label"] == "Web" for ch in stats["channels"])
-
-    # another user cannot read this wallet's decisions
-    other = login(stack["market"].url, "provider", "provider1234")
-    assert other.get(f"/api/v1/me/decisions/{did}").status_code == 404
-    assert all(x["wallet_id"] != d["wallet_id"] for x in other.get("/api/v1/me/decisions").json())
+def test_unconfirmed_payment_is_resolved_by_reconcile(world):
+    async def go():
+        world.fake.inject["submit_payment"] = "drop"  # submitted, the answer is lost
+        d = await world.pay()
+        assert d["execution_status"] == "unconfirmed" and d["pay_outcome"] == "unknown"
+        assert await world.spent() == "0.05"  # the money may have moved: the budget stays reserved
+        with pytest.raises(PaymentBlocked) as e:  # and nothing is bought again meanwhile
+            await world.pay()
+        assert {"PAYMENT_UNRESOLVED", "SIGNATURE_OUTSTANDING"} & codes(e.value.decision)
+        for _ in range(5):
+            await world.emb.guard.reconcile()
+        done = await world.cg.get_decision(d["decision_id"])
+        assert done["execution_status"] == "executed" and done["tx_hash"] and await world.spent() == "0.05"
+        # HSP has not confirmed within the request's wait: unconfirmed, then resolved the same way
+        world.emb.guard.hsp_poll = 0.05
+        pending = await world.pay(timeout_sec=0.001)
+        assert pending["execution_status"] == "unconfirmed" and pending["pay_outcome"] == "pending"
+        for _ in range(5):
+            await world.emb.guard.reconcile()
+        assert (await world.cg.get_decision(pending["decision_id"]))["execution_status"] == "executed"
+    run(go())
 
 
-def test_chat_session_decisions_and_approval_from_guard(stack):
-    c = login(stack["market"].url)
-    s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.50", "title": "Guard approval"}).json()
-    run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages", json={"text": "Draw a cat in HD quality"}).json()
-    end, appr = time.time() + 40, None
-    while time.time() < end and not appr:
-        pend = c.get("/api/v1/me/approvals").json()
-        appr = next((a for a in pend if a["decision"].get("session_id") == s["id"]), None)
-        time.sleep(0.3)
-    assert appr, "chat payment should wait for a human approval"
-    assert appr["decision"]["channel"] == "chat" and appr["decision"]["session_title"] == "Guard approval"
-    ok = c.post(f"/api/v1/me/approvals/{appr['id']}/approve", json={}).json()
-    assert ok["execution_status"] == "executed" and ok["tx_hash"]
-    end = time.time() + 60
-    while time.time() < end:
-        r = c.get(f"/api/v1/chat/runs/{run['run_id']}").json()
-        if r["status"] != "running":
-            break
-        time.sleep(0.3)
-    st = c.get("/api/v1/me/guard").json()["stats"]
-    assert st["approved"] >= 1 and st["allowed"] + st["approvals"] + st["blocked"] == st["decisions"]
-    decided = [a for a in c.get("/api/v1/me/approvals", params={"status": "all"}).json() if a["id"] == appr["id"]]
-    assert decided and decided[0]["status"] == "approved" and decided[0]["decided_by"] == "demo"
-    mine = c.get("/api/v1/me/decisions", params={"session_id": s["id"]}).json()
-    assert mine and all(x["scope_id"] == s["scope_id"] and x["session_id"] == s["id"] for x in mine)
-    budgets = {b["scope_id"]: b for b in c.get("/api/v1/me/guard").json()["budgets"]}
-    b = budgets[s["scope_id"]]
-    assert b["kind"] == "chat" and b["session_id"] == s["id"] and b["spent_usd"] == "0.088" and b["decisions"] >= 1
-    assert c.get("/api/v1/me/decisions", params={"session_id": "chat_missing"}).status_code == 404
+def test_tool_definitions_are_pinned_on_the_qa_server(tmp_path):
+    w = World(tmp_path, mcp_url=MCP_QA_URL)  # the fake's tool list differs from the reviewed QA definitions
+    run(w.setup())
+
+    async def go():
+        with pytest.raises(PaymentBlocked) as e:
+            await w.pay()
+        assert "TOOLS_PINNED" in codes(e.value.decision)
+    run(go())
+    assert w.fake.calls.count("prepare_payment") == 0
 
 
-def test_agent_answers_guard_questions_without_paying(stack):
-    c = login(stack["market"].url)
-    s = c.post("/api/v1/chat/sessions", json={"budget_usd": "0.30"}).json()
-    run = c.post(f"/api/v1/chat/sessions/{s['id']}/messages", json={"text": "How much budget is left in this conversation?"}).json()
-    end, r = time.time() + 30, {}
-    while time.time() < end:
-        r = c.get(f"/api/v1/chat/runs/{run['run_id']}").json()
-        if r["status"] != "running":
-            break
-        time.sleep(0.3)
-    answer = next(e["content"] for e in r["events"] if e["type"] == "assistant")
-    assert "Spend Guard" in answer and "$0.30" in answer and "Only you" in answer
-    assert not any(e["type"] == "tool_call" for e in r["events"])
+# ====================================================================== seller rules
+def test_seller_rules(world):
+    facts: dict = {}
+    world.emb.guard.item_resolver = lambda flow_id: facts
+
+    async def verdict(amount: str = "0.05") -> dict:
+        flow_id, expected = await world.order(amount)
+        return await world.cg.evaluate(world.agent["id"], flow_id, expected=expected)
+
+    async def go():
+        cg, wid = world.cg, world.agent["id"]
+        assert (await verdict())["result"] == "allow"  # no seller rule set: none runs
+        await cg.set_policy(wid, {"min_seller_tier": "BRONZE"})
+        facts.update(agent_id="echo", seller_tier="NEW", seller_reviews=1)
+        assert "SELLER_TIER" in codes(await verdict())
+        facts.clear()  # facts not known: the rule that needs them refuses
+        assert "SELLER_TIER" in codes(await verdict())
+        facts.update(seller_exempt=True)  # run by the market itself
+        assert (await verdict())["result"] == "allow"
+        facts.clear()
+        await cg.set_policy(wid, {"min_seller_tier": None, "new_seller_max_usd": "0.02"})
+        facts.update(seller_reviews=0, listed_price_usd="0.05")
+        assert "SELLER_NEW_CAP" in codes(await verdict())
+        facts.update(listed_price_usd="0.02")  # the cap applies to the larger of the price and what moves
+        assert "SELLER_NEW_CAP" in codes(await verdict("0.05"))
+        assert (await verdict("0.02"))["result"] == "allow"
+        await cg.set_policy(wid, {"new_seller_max_usd": None, "min_seller_score": "3.5", "min_seller_reviews": 2})
+        facts.update(seller_reviews=4, seller_score="2.9")
+        assert "SELLER_SCORE" in codes(await verdict())
+        facts.update(seller_score="4.2")
+        assert (await verdict())["result"] == "allow"
+        await cg.set_policy(wid, {"min_onchain_reviews": 1})
+        facts.update(seller_onchain_reviews=1, seller_onchain_claimed=3, seller_onchain_average="4.5")
+        assert "SELLER_ONCHAIN" in codes(await verdict())  # the market claims more than the chain holds
+        facts.update(seller_onchain_claimed=1)
+        assert (await verdict())["result"] == "allow"
+        facts.update(seller_reviews="many")  # a fact of the wrong type is dropped, never trusted
+        assert "SELLER_SCORE" in codes(await verdict())
+    run(go())
+    assert world.emb.guard.db.scalar("SELECT COUNT(*) FROM decisions") == 0  # evaluate is a dry run
 
 
-def test_mcp_approval_link_points_to_guard(stack):
-    import httpx2
-    from hspkit.mandatepay import spec as mp
-    from mcp import Client
-    from mcp.client.streamable_http import streamable_http_client
+# ====================================================================== treasury transfers
+def test_refund_with_reference_check(world):
+    async def go():
+        cg = world.cg
+        paid = await world.pay("0.06")
+        pg, tid, payer, flow_id = world.provider, world.treasury["id"], world.agent["address"], paid["flow_id"]
+        with pytest.raises(PaymentBlocked) as e:  # more than was paid
+            await pg.transfer(tid, payer, "5.00", purpose="refund", reference={"flow_id": flow_id})
+        assert "REFERENCE_CHECK" in codes(e.value.decision)
+        before = await world.spent()
+        held = world.node.token_balance(payer)
+        r = await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": flow_id}, memo="cancel")
+        assert r["execution_status"] == "executed" and r["tx_hash"] and r["payment"]["receipt"] == "included"
+        assert r["network"] == "sepolia" and r["token"] == "USDC"  # the rail's token by default
+        assert world.node.token_balance(payer) == held + 60_000
+        assert float(before) - float(await world.spent()) == pytest.approx(0.06)  # the payer's budget comes back
+        orig = await cg.get_decision(paid["decision_id"])
+        assert orig["context"]["refunds"][0]["tx_hash"] == r["tx_hash"]
+        with pytest.raises(PaymentBlocked):  # a second refund exceeds the refundable amount
+            await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": flow_id})
+        with pytest.raises(PaymentBlocked) as e:  # refund to someone else
+            await pg.transfer(tid, ATTACKER, "0.01", purpose="refund", reference={"flow_id": flow_id})
+        assert {"REFERENCE_CHECK", "RECIPIENT_NOT_ALLOWED"} <= codes(e.value.decision)
+        with pytest.raises(PaymentBlocked):  # treasury cannot pay for arbitrary purposes
+            await pg.transfer(tid, payer, "0.01", purpose="shopping", reference={"id": "x"})
+    run(go())
+    st = world.emb.guard.wallet_stats(world.agent["id"])
+    assert st["refunded_usd"] == "0.06"
 
-    base = stack["market"].url
-    c = login(base)
-    tok = c.post("/api/v1/me/tokens", json={"label": "mcp-approval"}).json()["token"]
 
-    async def mcp_hd():  # a genuine MCP delegated call (the channel is never taken from a request body)
-        http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {tok}"}, timeout=120)
-        async with Client(streamable_http_client(f"{base}/mcp", http_client=http)) as m:
-            return await m.call_tool("skill_image_gen", {"prompt": "a lighthouse", "quality": "hd"})
+def test_settlement_payout(world):
+    async def go():
+        pg, tid = world.provider, world.treasury["id"]
+        await pg.set_policy(tid, {"allowed_recipients": [SELLER]})
+        with pytest.raises(PaymentBlocked) as e:
+            await pg.transfer(tid, SELLER, "0.03", purpose="settlement", reference={})
+        assert "REFERENCE_CHECK" in codes(e.value.decision)
+        r = await pg.transfer(tid, SELLER, "0.03", purpose="settlement", reference={"batch_id": "b1"})
+        assert r["execution_status"] == "executed"
+        assert world.node.token_balance(SELLER) == 40_000_000 + 30_000
+        sent = world.node.sent[-1]
+        assert sent["from"] == world.treasury["address"].lower()  # no gas key configured: the treasury pays gas
+    run(go())
 
-    res = asyncio.run(mcp_hd())
-    st = (res.meta or {}).get(mp.META_STATUS) or {}
-    assert "/delego/guard?approval=" in str(st.get("approvalUrl"))
-    end, appr = time.time() + 30, None
-    while time.time() < end and not appr:
-        appr = next((a for a in c.get("/api/v1/me/approvals").json() if a["decision"]["channel"] == "mcp"), None)
-        time.sleep(0.3)
-    assert appr and appr["id"] == st.get("approvalId")
-    rej = c.post(f"/api/v1/me/approvals/{appr['id']}/reject", json={"note": "no"}).json()
-    assert rej["execution_status"] == "rejected"
-    from agent_market import mcp_bridge, mcp_server
-    for mod in (mcp_bridge, mcp_server):                     # approval links point at the Delego guard console
-        src = Path(mod.__file__).read_text(encoding="utf-8")
-        assert "/delego/guard?approval=" in src and "/chat/guard?approval=" not in src and "/wallet?approval=" not in src
+
+def test_transfer_outcomes_unconfirmed_reverted_refused(world):
+    g, node = world.emb.guard, world.node
+
+    async def payout(batch: str) -> dict:
+        try:
+            return await world.provider.transfer(world.treasury["id"], SELLER, "0.01", purpose="payout",
+                                                 reference={"batch_id": batch})
+        except GuardError as e:
+            assert e.status == 502
+            return e.body
+
+    async def treasury_spent() -> str:
+        return (await world.provider.get_wallet(world.treasury["id"]))["spent_24h_usd"]
+
+    async def go():
+        await world.provider.set_policy(world.treasury["id"], {"allowed_recipients": [SELLER]})
+        node.pending = True  # sent, no receipt within the wait
+        d = await payout("b-pending")
+        assert d["execution_status"] == "unconfirmed" and d["tx_hash"] and await treasury_spent() == "0.01"
+        node.pending = False
+        node.mine()
+        await g.reconcile()
+        assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "executed"
+        node.lose_reply_next = True  # the node took it, its answer was lost: never sent again
+        d = await payout("b-lost")
+        assert d["execution_status"] == "unconfirmed" and d["tx_hash"]
+        sends = len(node.sent)
+        await g.reconcile()
+        assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "executed"
+        assert len(node.sent) == sends
+        node.revert_next = True  # included and reverted
+        d = await payout("b-revert")
+        assert d["execution_status"] == "failed" and "reverted" in d["error"]
+        node.refuse_next = "insufficient funds for gas * price + value"  # refused: nothing sent
+        d = await payout("b-refused")
+        assert d["execution_status"] == "failed" and "not sent" in d["error"]
+        node.drop_next = True  # lost before the node had it: unconfirmed until the authorization expires unused
+        d = await payout("b-dropped")
+        assert d["execution_status"] == "unconfirmed"
+        await g.reconcile()
+        assert (await world.provider.get_decision(d["decision_id"]))["execution_status"] == "unconfirmed"
+        expire_transfer(g, d["decision_id"])
+        await g.reconcile()
+        done = await world.provider.get_decision(d["decision_id"])
+        assert done["execution_status"] == "failed" and done["payment"]["receipt"] == "expired"
+        assert "never included" in done["error"] and "reverted" not in done["error"]
+        assert await treasury_spent() == "0.02"  # the two that moved money
+    run(go())
+
+
+def test_transfer_without_a_node_is_manual(tmp_path):
+    w = World(tmp_path, rpc_url=None)
+    run(w.setup())
+
+    async def go():
+        await w.provider.set_policy(w.treasury["id"], {"allowed_recipients": [SELLER]})
+        d = await w.provider.transfer(w.treasury["id"], SELLER, "0.01", purpose="payout", reference={"batch_id": "b"})
+        assert d["execution_status"] == "manual" and not d["tx_hash"] and "nothing was sent" in d["error"]
+        assert (await w.provider.get_wallet(w.treasury["id"]))["spent_24h_usd"] == "0.00"
+        with pytest.raises(PaymentBlocked) as e:  # and a payment cannot ask the chain before signing
+            await w.pay()
+        assert "CHAIN_CHECK" in codes(e.value.decision)
+    run(go())
+    assert w.node.sent == []
+
+
+# ====================================================================== wallet view and stored data
+def test_wallet_view_balances_and_network(world):
+    async def go():
+        w = await world.cg.get_wallet(world.agent["id"])
+        assert w["balances"] == [{"network": "sepolia", "chain_id": 11155111, "token": "USDC", "contract": USDC,
+                                  "amount": "40.00", "raw": "40000000"}] and w["balances_error"] is None
+        assert w["network"]["faucet_url"] == "https://faucet.circle.com" and w["policy"]["allowed_networks"] == ["sepolia"]
+        assert w["network"]["address_url"].endswith(world.agent["address"])
+        world.node.down = True
+        w = await world.cg.get_wallet(world.agent["id"])
+        assert w["balances"] == [] and "did not answer" in w["balances_error"]
+        st = await world.cg.stats()
+        assert st["rail"]["network"] == "sepolia" and "gateway_url" not in st
+        merchants = {m["name"]: m for m in world.emb.guard.merchants()}
+        assert merchants[TEAM]["pay_to"] == [world.treasury["address"]] and merchants[TEAM]["source"] == "config"
+    run(go())
+
+
+def test_sandbox_era_policies_are_migrated(tmp_path, world):
+    g = world.emb.guard
+    old = {**json.loads(g.wallet_row(world.agent["id"])["policy"]), "allowed_networks": ["hashkey-testnet"],
+           "max_signature_validity_sec": 300}
+    g.db.update("wallets", "id", world.agent["id"], {"policy": dumps(old)})
+    again = Guard(tmp_path / "guard", world.rail)
+    pol = json.loads(again.wallet_row(world.agent["id"])["policy"])
+    assert pol["allowed_networks"] == ["sepolia"] and pol["max_signature_validity_sec"] == 3600
+
+
+# ====================================================================== review findings (C1)
+def test_wait_for_can_only_tighten_the_rail_confirmation(world):
+    async def go():
+        world.rail.confirmation = "payment-finalized"  # the operator wants finality
+        d = await world.pay(wait_for="payment-included")  # the agent asks for less: ignored
+        assert d["execution_status"] == "executed" and d["payment"]["status"] == "payment-finalized"
+        assert d["wait_for"] == "payment-finalized"
+        world.rail.confirmation = "payment-included"
+        d = await world.pay(wait_for="payment-finalized")  # the agent asks for more: honoured
+        assert d["payment"]["status"] == "payment-finalized" and d["wait_for"] == "payment-finalized"
+    run(go())
+
+
+def test_hsp_failed_payment_keeps_budget_until_the_signature_is_dead_and_unused(world):
+    g = world.emb.guard
+    submit = world.fake._submit_payment
+
+    def submit_then_fail(payment_mandate_json: str) -> dict:
+        out = submit(payment_mandate_json)
+        flow = world.fake.submitted[-1]["flow_id"]
+        world.fake.orders[flow]["status"] = "payment-failed"
+        return out
+
+    async def go():
+        world.fake._submit_payment = submit_then_fail
+        world.settle_on_chain = False  # nothing reaches the chain
+        with pytest.raises(GuardError) as e:
+            await world.pay("0.05")
+        d = e.value.body
+        assert e.value.status == 502 and d["execution_status"] == "failed" and d["pay_outcome"] == "failed"
+        assert spend_status(g, d["decision_id"]) == "reserved"  # the signature is still alive
+        await g.reconcile()
+        assert spend_status(g, d["decision_id"]) == "reserved"
+        expire_signatures(g)
+        await g.reconcile()  # dead, and the chain shows it unused in a finalized block: nothing moved
+        assert spend_status(g, d["decision_id"]) == "released" and await world.spent() == "0.00"
+        # HSP says failed, but the chain shows the signature used: the money moved, nothing is released and the
+        # decision does not flip between failed and unconfirmed
+        with pytest.raises(GuardError) as e:
+            await world.pay("0.05")
+        d = e.value.body
+        msg = world.fake.signatures[-1]["message"]
+        expire_signatures(g)
+        world.node.spend(msg["from"], msg["nonce"])
+        seen = []
+        for _ in range(4):
+            await g.reconcile()
+            seen.append(g.decision_view(d["decision_id"])["execution_status"])
+        assert seen == ["unconfirmed"] * 4 and spend_status(g, d["decision_id"]) == "reserved"
+        assert "operator" in g.decision_view(d["decision_id"])["error"]
+        assert g.signatures.paid_but_open(world.agent["address"]) == [d["flow_id"]]
+    run(go())
+
+
+def test_block_after_signing_holds_the_budget_and_a_late_settlement_is_executed(world):
+    g = world.emb.guard
+
+    async def go():
+        world.fake.tamper["final_pay_to"] = ATTACKER  # the payload to submit pays someone else: caught after signing
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay("0.05")
+        d = e.value.decision
+        assert d["summary"].startswith("Blocked after signing") and "FINAL_MATCH" in codes(d)
+        assert spend_status(g, d["decision_id"]) == "reserved" and world.fake.submitted == []
+        await g.reconcile()
+        assert spend_status(g, d["decision_id"]) == "reserved"  # alive: it could still be used
+        expire_signatures(g)
+        await g.reconcile()
+        assert spend_status(g, d["decision_id"]) == "released"
+        # the same again, but this time the signature is used on chain after all and HSP later shows it settled
+        with pytest.raises(PaymentBlocked) as e:
+            await world.pay("0.05")
+        d, msg = e.value.decision, world.fake.signatures[-1]["message"]
+        world.node.spend(msg["from"], msg["nonce"])
+        await g.reconcile()
+        assert g.decision_view(d["decision_id"])["execution_status"] == "unconfirmed"
+        order = world.fake.orders[d["flow_id"]]
+        order["status"], order["queries"] = "payment-finalized", 3
+        world.fake.submitted.append({"flow_id": d["flow_id"], "from": msg["from"], "to": msg["to"],
+                                     "value": int(msg["value"])})
+        await g.reconcile()
+        done = g.decision_view(d["decision_id"])
+        assert done["execution_status"] == "executed" and done["result"] == "allow"
+        assert spend_status(g, d["decision_id"]) == "committed"
+        st = g.wallet_stats(world.agent["id"])
+        assert st["executed"] == 1 and st["blocked"] == 1  # the settled one is not counted as blocked
+    run(go())
+
+
+def test_unconfirmed_payment_that_never_reached_hsp_is_failed_once_its_signature_is_dead(world):
+    g = world.emb.guard
+
+    async def go():
+        world.fake.inject["submit_payment"] = "refuse"  # signed, finalized, the submit never arrives
+        d = await world.pay("0.05")
+        assert d["execution_status"] == "unconfirmed" and d["pay_outcome"] == "unknown"
+        for _ in range(2):
+            await g.reconcile()
+        assert g.decision_view(d["decision_id"])["execution_status"] == "unconfirmed"
+        expire_signatures(g)
+        await g.reconcile()
+        done = g.decision_view(d["decision_id"])
+        assert done["execution_status"] == "failed" and "expired unused" in done["error"]
+        assert spend_status(g, d["decision_id"]) == "released"
+    run(go())
+
+
+def test_concurrent_approvals_cannot_overwrite_each_other(world, monkeypatch):
+    g = world.emb.guard
+    slow = g.evaluate_payment
+
+    async def evaluate_slowly(*a, **kw):
+        await asyncio.sleep(0.01)  # an HSP round trip
+        return await slow(*a, **kw)
+
+    monkeypatch.setattr(g, "evaluate_payment", evaluate_slowly)
+
+    async def go():
+        cg = world.cg
+        await cg.set_policy(world.agent["id"], {"require_approval_over_usd": "0.03"})
+        with pytest.raises(ApprovalPending) as e:
+            await world.pay("0.05")
+        aid, did = e.value.decision["approval_id"], e.value.decision["decision_id"]
+        results = await asyncio.gather(cg.approve(aid), cg.approve(aid), return_exceptions=True)
+        assert sorted(type(r).__name__ for r in results) == ["GuardError", "dict"]
+        assert next(r for r in results if isinstance(r, GuardError)).status == 409
+        d = await cg.get_decision(did)
+        assert d["execution_status"] == "executed" and d["result"] == "allow" and len(world.fake.submitted) == 1
+        msg = world.fake.signatures[-1]["message"]
+        world.node.spend(msg["from"], msg["nonce"])
+        with pytest.raises(ApprovalPending) as e:  # approve and reject at once: one wins, the other gets 409
+            await world.pay("0.05")
+        aid, did = e.value.decision["approval_id"], e.value.decision["decision_id"]
+        results = await asyncio.gather(cg.approve(aid), cg.reject(aid), return_exceptions=True)
+        assert sum(isinstance(r, GuardError) and r.status == 409 for r in results) == 1
+        d = await cg.get_decision(did)
+        a = next(x for x in g.approvals(None, None) if x["id"] == aid)
+        assert (a["status"], d["execution_status"]) in (("approved", "executed"), ("rejected", "rejected"))
+    run(go())
+
+
+def test_hsp_unreachable_on_approval_leaves_it_pending(world):
+    async def go():
+        await world.cg.set_policy(world.agent["id"], {"require_approval_over_usd": "0.03"})
+        with pytest.raises(ApprovalPending) as e:
+            await world.pay("0.05")
+        world.fake.forbidden = True
+        with pytest.raises(GuardError) as err:
+            await world.cg.approve(e.value.decision["approval_id"])
+        assert err.value.status == 502
+        world.fake.forbidden = False
+        assert (await world.cg.approve(e.value.decision["approval_id"]))["execution_status"] == "executed"
+    run(go())
+
+
+def test_refund_is_not_paid_twice_while_the_first_is_unconfirmed(world):
+    async def go():
+        pg, tid, payer = world.provider, world.treasury["id"], world.agent["address"]
+        paid = await world.pay("0.06")
+        held = world.node.token_balance(payer)
+        world.node.pending = True  # the first refund gets no receipt within the wait
+        first = await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": paid["flow_id"]})
+        assert first["execution_status"] == "unconfirmed"
+        with pytest.raises(PaymentBlocked) as e:
+            await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": paid["flow_id"]})
+        assert "REFERENCE_CHECK" in codes(e.value.decision) and "being refunded" in json.dumps(e.value.decision)
+        # two refunds at once: the second sees the first's decision under the treasury's lock
+        msg = world.fake.signatures[-1]["message"]
+        world.node.spend(msg["from"], msg["nonce"])
+        world.node.pending = False
+        world.node.mine()
+        paid2 = await world.pay("0.04")
+        world.node.pending = True
+        results = await asyncio.gather(*(pg.transfer(tid, payer, "0.04", purpose="refund",
+                                                     reference={"flow_id": paid2["flow_id"]}) for _ in range(2)),
+                                       return_exceptions=True)
+        assert sorted(type(r).__name__ for r in results) == ["PaymentBlocked", "dict"]
+        world.node.pending = False
+        world.node.mine()
+        await world.emb.guard.reconcile()
+        assert world.node.token_balance(payer) == held - 40_000 + 60_000 + 40_000  # each payment refunded once
+    run(go())
+
+
+def test_approved_transfer_is_checked_again(world):
+    g = world.emb.guard
+
+    async def go():
+        pg, tid, payer = world.provider, world.treasury["id"], world.agent["address"]
+        await pg.set_policy(tid, {"allowed_recipients": [SELLER], "require_approval_over_usd": "0.01"})
+        with pytest.raises(ApprovalPending) as e:
+            await pg.transfer(tid, SELLER, "0.03", purpose="settlement", reference={"batch_id": "b-frozen"})
+        await pg.freeze(tid, True)  # the kill switch, pulled while the approval waits
+        with pytest.raises(PaymentBlocked) as blocked:
+            await pg.approve(e.value.decision["approval_id"])
+        assert "WALLET_FROZEN" in codes(blocked.value.decision) and world.node.sent == []
+        await pg.freeze(tid, False)
+        paid = await world.pay("0.06")
+        with pytest.raises(ApprovalPending) as e:
+            await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": paid["flow_id"]})
+        world.fake.tamper["attribution"] = False  # HSP no longer attributes the original payment to the market
+        with pytest.raises(PaymentBlocked) as blocked:
+            await pg.approve(e.value.decision["approval_id"])
+        assert "REFERENCE_CHECK" in codes(blocked.value.decision)
+        world.fake.tamper.clear()
+        assert world.node.sent == [] and g.db.scalar("SELECT COUNT(*) FROM refunds") == 0
+    run(go())
+
+
+def test_settlement_batch_is_paid_once(world):
+    async def go():
+        pg, tid = world.provider, world.treasury["id"]
+        await pg.set_policy(tid, {"allowed_recipients": [SELLER]})
+        world.node.pending = True
+        first = await pg.transfer(tid, SELLER, "0.03", purpose="settlement", reference={"batch_id": "b1"})
+        assert first["execution_status"] == "unconfirmed"
+        again = await pg.transfer(tid, SELLER, "0.03", purpose="settlement", reference={"batch_id": "b1"})
+        assert again["decision_id"] == first["decision_id"] and again["replayed"] is True  # a retry, nothing sent
+        assert len(world.node.sent) == 1
+        with pytest.raises(PaymentBlocked) as e:  # other terms under the same batch id
+            await pg.transfer(tid, SELLER, "0.05", purpose="settlement", reference={"batch_id": "b1"})
+        assert "REFERENCE_CHECK" in codes(e.value.decision) and "already paid" in json.dumps(e.value.decision)
+        world.node.pending = False
+        world.node.mine()
+        await world.emb.guard.reconcile()
+        done = await pg.transfer(tid, SELLER, "0.03", purpose="settlement", reference={"batch_id": "b1"})
+        assert done["decision_id"] == first["decision_id"] and done["execution_status"] == "executed"
+        assert len(world.node.sent) == 1 and world.node.token_balance(SELLER) == 40_000_000 + 30_000
+    run(go())
+
+
+def test_transfer_whose_authorization_was_used_by_another_transaction_counts_as_moved(world):
+    g, node = world.emb.guard, world.node
+    mine = node.mine
+
+    def front_run_then_mine() -> None:
+        # someone copies the authorization out of the pool and gets it in first: ours reverts, the money moves
+        for h in list(node.pool):
+            node._execute("0x" + "77" * 20, node.txs[h]["to"], node.txs[h]["data"], dry_run=False)
+        mine()
+
+    async def go():
+        pg, tid, payer = world.provider, world.treasury["id"], world.agent["address"]
+        paid = await world.pay("0.06")
+        held = node.token_balance(payer)
+        node.mine = front_run_then_mine
+        r = await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": paid["flow_id"]})
+        assert r["execution_status"] == "executed" and r["payment"]["receipt"] == "used_by_another_transaction"
+        assert node.token_balance(payer) == held + 60_000 and spend_status(g, r["decision_id"]) == "committed"
+        with pytest.raises(PaymentBlocked):  # recorded as refunded: no second refund
+            await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": paid["flow_id"]})
+        # the same, found by reconcile
+        await pg.set_policy(tid, {"allowed_recipients": [SELLER]})
+        node.pending = True
+        d = await pg.transfer(tid, SELLER, "0.01", purpose="payout", reference={"batch_id": "b-front"})
+        assert d["execution_status"] == "unconfirmed"
+        node.pending = False
+        node.mine()
+        await g.reconcile()
+        done = g.decision_view(d["decision_id"])
+        assert done["execution_status"] == "executed" and done["payment"]["receipt"] == "used_by_another_transaction"
+    run(go())
+
+
+def test_runs_that_died_are_finished_by_reconcile(world):
+    g, node = world.emb.guard, world.node
+
+    async def until(cond) -> None:
+        for _ in range(500):
+            if cond():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("condition not reached")
+
+    async def cancelled(task: asyncio.Task) -> None:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    async def go():
+        consumer, provider = project(g, "consumer"), project(g, "provider")
+        # a payment cancelled while it waits for HSP's confirmation (after submit)
+        g.hsp_poll = 0.05
+        flow_id, expected = await world.order("0.05")
+        task = asyncio.create_task(g.authorize_payment(consumer, {
+            "wallet_id": world.agent["id"], "flow_id": flow_id, "expected": expected,
+            "wait_for": "payment-finalized", "timeout_sec": 60}))
+        await until(lambda: world.fake.submitted)
+        await cancelled(task)
+        did = g.db.scalar("SELECT id FROM decisions WHERE flow_id = ?", (flow_id,))
+        assert g.decision_view(did)["execution_status"] == "executing" and spend_status(g, did) == "reserved"
+        for _ in range(6):
+            await g.reconcile()
+        assert g.decision_view(did)["execution_status"] == "executed" and spend_status(g, did) == "committed"
+        # a transfer that died after signing, before broadcasting: the authorization is on record
+        await world.provider.set_policy(world.treasury["id"], {"allowed_recipients": [SELLER]})
+        chain = world.rail.chain()
+
+        async def die(*a, **kw):
+            raise asyncio.CancelledError
+
+        chain.relay_transfer_with_authorization = die
+        req = {"wallet_id": world.treasury["id"], "to": SELLER, "amount_usd": "0.01", "purpose": "payout"}
+        with pytest.raises(asyncio.CancelledError):
+            await g.authorize_transfer(provider, {**req, "reference": {"batch_id": "b-dead"}})
+        del chain.relay_transfer_with_authorization
+        tid = g.db.scalar("SELECT id FROM decisions WHERE kind = 'transfer' ORDER BY rowid DESC LIMIT 1")
+        assert g.decision_view(tid)["payment"]["authorization"] and node.sent == []
+        await g.reconcile()
+        assert g.decision_view(tid)["execution_status"] == "unconfirmed"  # it may still be broadcast by someone
+        expire_transfer(g, tid)
+        await g.reconcile()
+        assert g.decision_view(tid)["execution_status"] == "failed" and spend_status(g, tid) == "released"
+        # a transfer cancelled while it waits for its receipt
+        node.pending, g.receipt_timeout = True, 60
+        task = asyncio.create_task(g.authorize_transfer(provider, {**req, "reference": {"batch_id": "b-wait"}}))
+        await until(lambda: node.sent)
+        await cancelled(task)
+        node.pending = False
+        node.mine()
+        await g.reconcile()
+        tid = g.db.scalar("SELECT id FROM decisions WHERE kind = 'transfer' ORDER BY rowid DESC LIMIT 1")
+        assert g.decision_view(tid)["execution_status"] == "executed" and node.token_balance(SELLER) == 40_000_000 + 10_000
+    run(go())
+
+
+def test_every_emitted_check_code_has_a_name():
+    from agent_market.guard.rules import RULE_NAMES
+    assert {"PAYLOAD_MATCH", "FINAL_MATCH", "ATTRIBUTION", "ORDER_STATUS", "CHAIN_CHECK", "SIGNATURE_OUTSTANDING",
+            "PAYMENT_UNRESOLVED", "SIGNATURE_VALIDITY", "TOOLS_PINNED"} <= set(RULE_NAMES)

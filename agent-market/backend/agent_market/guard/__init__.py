@@ -14,29 +14,30 @@ from pathlib import Path
 
 import httpx
 from hspkit.guard_client import GuardClient
+from hspkit.rail import RailConfig
 
 from .api import build_api
 from .rules import CHANNELS, RULES, channel_label, channel_of
 from .service import DEFAULT_POLICY, Guard, GuardHttpError
 
-__all__ = ["CHANNELS", "DEFAULT_POLICY", "RULES", "EmbeddedGuard", "Guard", "GuardHttpError", "build_api",
-           "channel_label", "channel_of"]
+__all__ = ["CHANNELS", "DEFAULT_POLICY", "RULES", "EmbeddedGuard", "Guard", "GuardHttpError", "RailConfig",
+           "build_api", "channel_label", "channel_of"]
 
 
 class EmbeddedGuard:
     BASE_URL = "http://spend-guard.internal"
 
-    def __init__(self, data_dir: str | Path, gateway_url: str, mode: str = "sandbox"):
-        self.guard = Guard(Path(data_dir), gateway_url, mode)
+    def __init__(self, data_dir: str | Path, rail: RailConfig):
+        self.guard = Guard(Path(data_dir), rail)
         self.api = build_api(self.guard)
         # raise_app_exceptions=False: an engine error becomes an HTTP 500 → GuardError, exactly like a remote guard
         self.transport = httpx.ASGITransport(app=self.api, raise_app_exceptions=False)
 
     @property
-    def mode(self) -> str:
-        return self.guard.mode
+    def rail(self) -> RailConfig:
+        return self.guard.rail
 
-    def client(self, project: str, *, timeout: float = 60.0) -> GuardClient:
+    def client(self, project: str, *, timeout: float = 300.0) -> GuardClient:
         """Guard-protocol client for ``project`` (key issued from the embedded store, never leaves the process)."""
         key = self.guard.bootstrap_project(project)
         return GuardClient(self.BASE_URL, key, timeout=timeout, transport=self.transport)

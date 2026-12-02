@@ -18,7 +18,7 @@ def intent(amount: str = "0.05", agent: str = "image-gen", category: str = "Imag
 
 
 def ctx(at: datetime = NOW) -> GuardContext:
-    return GuardContext(now=at, merchant_addresses={"AgentPort": [PAY_TO]})
+    return GuardContext(now=at, default_network="hashkey-testnet", merchant_addresses={"AgentPort": [PAY_TO]})
 
 
 def policy(**kw) -> SpendPolicy:

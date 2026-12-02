@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .canonical import fmt_amount, to_decimal
+from .networks import TOKENS
 
 Severity = Literal["block", "approval", "info"]
 Result = Literal["allow", "deny", "approval_required"]
@@ -24,6 +25,9 @@ CHANNELS: dict[str, str] = {"chat": "Delego chat", "a2a": "A2A (external agent �
                             "openai": "OpenAI-compatible API", "web": "Web", "api": "HTTP API"}
 ACTION_LABEL: dict[str, str] = {"allow": "Auto-pay", "approval": "Pay after human approval", "block": "Block"}
 WEEKDAYS_KO = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")  # name kept for importers; values are English
+# seller credit tiers, lowest first (the same order as hspkit.auto_pay.TIERS and hspkit.reputation)
+SELLER_TIERS = ("RESTRICTED", "NEW", "BRONZE", "SILVER", "GOLD")
+_NETWORKS = frozenset(t.network for t in TOKENS)
 
 
 def _money_or_none(v: str | None) -> str | None:
@@ -109,11 +113,13 @@ class SpendPolicy(BaseModel):
     allowed_recipients: list[str] = Field(default_factory=list)
     allowed_merchants: list[str] = Field(default_factory=list)
     blocked_recipients: list[str] = Field(default_factory=list)
-    allowed_networks: list[str] = Field(default_factory=lambda: ["hashkey-testnet"])
+    # empty: the rail's payment network (the guard writes it in when it creates a wallet)
+    allowed_networks: list[str] = Field(default_factory=list)
     allowed_tokens: list[str] = Field(default_factory=lambda: ["USDC", "USDT"])
     min_remaining_sec: int = 20
     max_cart_ttl_sec: int = 3 * 3600
-    max_signature_validity_sec: int = 300
+    # HSP decides how long a quote's signature stays valid (QA: one hour); a smaller bound here refuses such quotes
+    max_signature_validity_sec: int = Field(3600, ge=1)
     velocity_max_tx: int = 30
     velocity_window_sec: int = 60
     block_duplicate_cart: bool = True
@@ -125,11 +131,52 @@ class SpendPolicy(BaseModel):
     # method: which payment channels may spend, and when
     channel_rules: dict[str, Action] = Field(default_factory=dict)
     time_window: TimeWindow | None = None
+    # seller rules (payments only; each runs only when set): the seller's credit at the market and on chain
+    min_seller_tier: str | None = None        # sellers below this tier are not paid (RESTRICTED never is)
+    min_seller_score: str | None = None       # …nor sellers whose average is below this, once they have enough reviews
+    min_seller_reviews: int = Field(3, ge=0)  # reviews needed before min_seller_score applies
+    new_seller_max_usd: str | None = None     # a smaller ceiling for sellers nobody has reviewed yet
+    min_onchain_reviews: int = Field(0, ge=0)  # > 0: the seller's on-chain review record is checked as well
 
-    @field_validator("max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd", "require_approval_over_usd")
+    @field_validator("max_per_tx_usd", "daily_limit_usd", "monthly_limit_usd", "require_approval_over_usd",
+                     "new_seller_max_usd")
     @classmethod
     def _money(cls, v: str | None) -> str | None:
         return _money_or_none(v)
+
+    @field_validator("min_seller_score")
+    @classmethod
+    def _score(cls, v: str | None) -> str | None:
+        if v is None or v == "":
+            return None
+        d = to_decimal(v)
+        if d <= 0 or d > 5:
+            raise ValueError("min_seller_score must be between 0 and 5 (reviews score 1–5)")
+        return fmt_amount(d)
+
+    @field_validator("min_seller_tier")
+    @classmethod
+    def _tier(cls, v: str | None) -> str | None:
+        if v is None or v == "":
+            return None
+        t = v.strip().upper()
+        if t not in SELLER_TIERS:
+            raise ValueError(f"min_seller_tier must be one of {', '.join(SELLER_TIERS)}")
+        return t
+
+    @field_validator("allowed_networks")
+    @classmethod
+    def _networks(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for n in v:
+            n = (n or "").strip()
+            if not n:
+                continue
+            if n not in _NETWORKS:
+                raise ValueError(f"unknown network: {n}")
+            if n not in out:
+                out.append(n)
+        return out
 
     @field_validator("channel_rules")
     @classmethod
@@ -176,6 +223,15 @@ class PaymentIntent(BaseModel):
     agent_name: str | None = None
     category: str | None = None
     channel: str | None = None
+    # the seller's credit (resolved by the host from its own records; None = not known)
+    seller_exempt: bool | None = None          # a seller the market itself runs: no seller rule applies
+    seller_tier: str | None = None
+    seller_score: str | None = None            # average review score at the market
+    seller_reviews: int | None = None          # reviews counted at the market
+    seller_onchain_reviews: int | None = None  # reviews the review contract holds (read from the chain)
+    seller_onchain_average: str | None = None
+    seller_onchain_claimed: int | None = None  # how many on-chain reviews the market says the seller has
+    listed_price_usd: str | None = None        # the seller's listed price (before market fees)
 
 
 class ScopeState(BaseModel):
@@ -196,6 +252,7 @@ class GuardContext(BaseModel):
     scope: ScopeState | None = None
     scope_missing: bool = False
     merchant_addresses: dict[str, list[str]] = Field(default_factory=dict)  # trusted directory name -> pay_to list
+    default_network: str | None = None  # the rail's network: what an empty ``allowed_networks`` allows
 
 
 class Check(BaseModel):
@@ -234,6 +291,92 @@ def skill_action(policy: SpendPolicy, agent_id: str | None, category: str | None
     return (r.action if r else policy.default_skill_action), r
 
 
+def _int_or_none(v: int | None) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def seller_checks(policy: SpendPolicy, intent: PaymentIntent) -> list[Check]:
+    """The seller rules (ported from ``hspkit.auto_pay.seller_ok`` / ``seller_chain_reason``). A seller the market
+    runs itself passes. A fact a rule needs that is not known fails that rule: a seller nobody can vouch for is not
+    paid on the strength of what is missing."""
+    out: list[Check] = []
+    exempt = intent.seller_exempt is True
+    price = to_decimal(intent.amount_usd)
+    if intent.listed_price_usd:  # the cap is on what moves, and never below the seller's own price
+        price = max(price, to_decimal(intent.listed_price_usd))
+    reviews = _int_or_none(intent.seller_reviews)
+    who = intent.agent_name or intent.agent_id or "the seller"
+
+    def add(code: str, name: str, ok: bool, detail: str) -> None:
+        out.append(Check(code=code, name=name, ok=ok, severity="block", detail=detail))
+
+    if policy.min_seller_tier is not None:
+        tier = (intent.seller_tier or "").upper() or None
+        if exempt:
+            add("SELLER_TIER", "Seller tier", True, f"{who} is run by the market itself")
+        elif tier not in SELLER_TIERS:
+            add("SELLER_TIER", "Seller tier", False, f"The tier of {who} is not known ({intent.seller_tier!r})")
+        else:
+            ok = tier != "RESTRICTED" and SELLER_TIERS.index(tier) >= SELLER_TIERS.index(policy.min_seller_tier)
+            add("SELLER_TIER", "Seller tier", ok, f"{who} is {tier} (policy: {policy.min_seller_tier} or higher)")
+    if policy.min_seller_score is not None:
+        need = to_decimal(policy.min_seller_score)
+        if exempt:
+            add("SELLER_SCORE", "Seller rating", True, f"{who} is run by the market itself")
+        elif reviews is None:
+            add("SELLER_SCORE", "Seller rating", False, f"The review count of {who} is not known")
+        elif reviews < policy.min_seller_reviews:
+            add("SELLER_SCORE", "Seller rating", True,
+                f"{reviews} review(s): the minimum average applies from {policy.min_seller_reviews} reviews")
+        elif intent.seller_score is None:
+            add("SELLER_SCORE", "Seller rating", False, f"The average review score of {who} is not known")
+        else:
+            avg = to_decimal(intent.seller_score)
+            add("SELLER_SCORE", "Seller rating", avg >= need,
+                f"Average {fmt_amount(avg)} over {reviews} review(s) (policy minimum {fmt_amount(need)})")
+    if policy.new_seller_max_usd is not None:
+        cap = to_decimal(policy.new_seller_max_usd)
+        if exempt:
+            add("SELLER_NEW_CAP", "New seller limit", True, f"{who} is run by the market itself")
+        elif price <= cap:
+            add("SELLER_NEW_CAP", "New seller limit", True, f"{_usd(price)} is within the new-seller limit {_usd(cap)}")
+        elif reviews is None:
+            add("SELLER_NEW_CAP", "New seller limit", False,
+                f"{_usd(price)} is over the new-seller limit {_usd(cap)} and the review count of {who} is not known")
+        else:
+            add("SELLER_NEW_CAP", "New seller limit", reviews > 0,
+                f"{who} has {reviews} review(s); unreviewed sellers are paid at most {_usd(cap)} (price {_usd(price)})")
+    if policy.min_onchain_reviews > 0:
+        name = "On-chain review record"
+        count = _int_or_none(intent.seller_onchain_reviews)
+        claimed = _int_or_none(intent.seller_onchain_claimed) or 0
+        if exempt:
+            add("SELLER_ONCHAIN", name, True, f"{who} is run by the market itself")
+        elif count is None:
+            add("SELLER_ONCHAIN", name, False,
+                f"The on-chain review record of {who} could not be read (no node, or not the buyer-signed contract)")
+        elif count < claimed:
+            add("SELLER_ONCHAIN", name, False,
+                f"The market reports {claimed} on-chain review(s), the chain holds {count}")
+        elif (policy.min_seller_score is not None and count >= policy.min_seller_reviews
+              and intent.seller_onchain_average is None):
+            add("SELLER_ONCHAIN", name, False,
+                f"{who} has {count} on-chain review(s), but their on-chain average is not known")
+        elif (policy.min_seller_score is not None and count >= policy.min_seller_reviews
+              and to_decimal(intent.seller_onchain_average) < to_decimal(policy.min_seller_score)):
+            add("SELLER_ONCHAIN", name, False,
+                f"On-chain average {fmt_amount(to_decimal(intent.seller_onchain_average))} over {count} review(s) is "
+                f"below the policy minimum {policy.min_seller_score}")
+        elif (count < policy.min_onchain_reviews and policy.new_seller_max_usd is not None
+              and price > to_decimal(policy.new_seller_max_usd)):
+            add("SELLER_ONCHAIN", name, False,
+                f"{count} on-chain review(s) (fewer than {policy.min_onchain_reviews}): paid at most "
+                f"{_usd(policy.new_seller_max_usd)} (price {_usd(price)})")
+        else:
+            add("SELLER_ONCHAIN", name, True, f"{count} on-chain review(s)")
+    return out
+
+
 def evaluate(policy: SpendPolicy, intent: PaymentIntent, ctx: GuardContext) -> Decision:
     checks: list[Check] = []
 
@@ -257,8 +400,9 @@ def evaluate(policy: SpendPolicy, intent: PaymentIntent, ctx: GuardContext) -> D
             else "Display items do not add up to the amount to sign")
 
     # 2. network / token
-    add("NETWORK_NOT_ALLOWED", "Allowed networks", intent.network in policy.allowed_networks,
-        f"{intent.network} ({'allowed' if intent.network in policy.allowed_networks else 'not in the allow list'})")
+    networks = policy.allowed_networks or ([ctx.default_network] if ctx.default_network else [])
+    add("NETWORK_NOT_ALLOWED", "Allowed networks", intent.network in networks,
+        f"{intent.network} ({'allowed' if intent.network in networks else 'not in the allow list'})")
     tok_ok = intent.token.upper() in {t.upper() for t in policy.allowed_tokens}
     add("TOKEN_NOT_ALLOWED", "Allowed tokens", tok_ok, f"{intent.token} ({'allowed' if tok_ok else 'not in the allow list'})")
 
@@ -281,19 +425,21 @@ def evaluate(policy: SpendPolicy, intent: PaymentIntent, ctx: GuardContext) -> D
         (f"Recipient {intent.merchant_name or ''} {intent.pay_to} allowed" if rec_ok
          else f"Recipient {intent.merchant_name or '?'} {intent.pay_to} is not an allowed recipient{merchant_note}"))
 
-    # 4. merchant authorization (Cart Mandate JWT)
+    # 4. the merchant's order (the guard sets merchant_signature from the HSP order checks)
     if intent.kind == "payment":
-        ms = intent.merchant_signature
+        ms, name = intent.merchant_signature, "HSP order checks"
         if ms == "valid":
-            add("MERCHANT_SIGNATURE", "Merchant signature (JWT)", True, "ES256K signature and cart_hash verified")
+            add("MERCHANT_SIGNATURE", name, True,
+                "The HSP order matches the agreed terms and the merchant's registered receiving address")
         elif ms == "unknown_merchant":
-            add("MERCHANT_SIGNATURE", "Merchant signature (JWT)", not policy.require_merchant_signature,
-                "Merchant public key is unknown, so the Cart Mandate signature could not be verified",
+            add("MERCHANT_SIGNATURE", name, not policy.require_merchant_signature,
+                "The merchant or this receiving address is not in the guard's merchant directory",
                 "block" if policy.require_merchant_signature else "info")
         else:
-            reason = {"invalid": "Signature verification failed", "hash_mismatch": "cart_hash mismatch (possible cart tampering)",
-                      "expired": "merchant_authorization expired"}.get(ms, ms)
-            add("MERCHANT_SIGNATURE", "Merchant signature (JWT)", False, reason)
+            reason = {"invalid": "The HSP order differs from the agreed terms",
+                      "hash_mismatch": "The order's contents changed (possible tampering)",
+                      "expired": "The merchant's order authorization expired"}.get(ms, ms)
+            add("MERCHANT_SIGNATURE", name, False, reason)
 
     # 5. expiry
     if intent.kind == "payment":
@@ -386,7 +532,12 @@ def evaluate(policy: SpendPolicy, intent: PaymentIntent, ctx: GuardContext) -> D
                 add("TIME_WINDOW", "Allowed hours", False, f"Outside allowed hours ({tw.describe()}) — {now_txt}",
                     "block" if tw.outside == "block" else "approval")
 
-    # 10. human approval threshold
+    # 10. seller credit — payments only, each rule only when the policy sets it
+    if intent.kind == "payment":
+        for c in seller_checks(policy, intent):
+            checks.append(c)
+
+    # 11. human approval threshold
     if policy.require_approval_over_usd is not None:
         thr = to_decimal(policy.require_approval_over_usd)
         add("APPROVAL_THRESHOLD", "Approval threshold", amount <= thr,

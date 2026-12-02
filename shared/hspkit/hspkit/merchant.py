@@ -18,35 +18,12 @@ import httpx
 from . import es256k
 from .canonical import canonical_json, fmt_amount, hash_canonical, to_decimal
 from .hmac_auth import sign_headers, verify_webhook
+from .hsp_status import STATUS_FLOW, SUCCESS_STATES, TERMINAL, meets_confirmation, money, status_rank
 from .networks import X402_METHOD, Token
 from .util import iso, now
 
-STATUS_FLOW = [
-    "payment-required",
-    "payment-submitted",
-    "payment-verified",
-    "payment-processing",
-    "payment-included",
-    "payment-safe",
-    "payment-finalized",
-]
-TERMINAL = {"payment-finalized", "payment-failed"}
-SUCCESS_STATES = {"payment-included", "payment-safe", "payment-finalized"}
-
-
-def status_rank(status: str | None) -> int:
-    if not status:
-        return -1
-    try:
-        return STATUS_FLOW.index(status)
-    except ValueError:
-        return -1
-
-
-def meets_confirmation(status: str | None, level: str) -> bool:
-    if status == "payment-failed" or status is None:
-        return False
-    return status_rank(status) >= status_rank(level)
+# moved to hspkit.hsp_status; re-exported here until this module is removed with the sandbox
+__all__ = ["STATUS_FLOW", "SUCCESS_STATES", "TERMINAL", "meets_confirmation", "money", "status_rank"]
 
 
 class HspError(Exception):
@@ -71,10 +48,6 @@ class MerchantConfig:
     @property
     def public_key_pem(self) -> str:
         return es256k.public_pem_from_private(self.private_key_pem)
-
-
-def money(value: Any) -> dict[str, str]:
-    return {"currency": "USD", "value": fmt_amount(value)}
 
 
 def flow_id_from_url(payment_url: str) -> str:

@@ -82,17 +82,17 @@ We defined a new standard that carries **payment request → payment proof → r
 - It also covers human approval, refunds for failed runs, and automatic refunds when a paid result is never collected.
 - The reference implementation is `shared/hspkit/hspkit/mandatepay` (server and client extensions, guard and local-key payers, a transport layer for the OpenAI SDK).
 
-## 결제 안전망 — 서명 전 대조 · 리뷰와 신용 · 체인 기록
+## Payment safety net — pre-signature checks · reviews and credit · on-chain record
 
-에이전트가 돈을 내는 순간과 그 뒤를 지킨다. 자세한 내용과 위협 대응표는 [docs/SAFETY-NET.md](docs/SAFETY-NET.md).
+This guards the moment an agent pays and what comes after it. Details and the threat response table are in [docs/SAFETY-NET.md](docs/SAFETY-NET.md).
 
-- **서명 전 대조** — HSP MCP 서버가 준 주문·견적·서명 내용을 합의한 값과 24개 항목으로 대조하고, 지갑은 로컬에서 다시 만든 표준형만 서명한다. 살아 있는 서명이 있으면 다시 서명하지 않고, 서명이 나간 뒤 응답이 없으면 "실패"가 아니라 "알 수 없음"으로 본다. (`scripts/hsp-mcp-pay.py`)
-- **리뷰 → 신용 등급** — 결제가 확인된 지불자만, 결제당 한 번 리뷰한다. 등급(NEW·BRONZE·SILVER·GOLD·RESTRICTED)이 호출당 가격 상한과 출금 보류 시간을 정하고, 나쁜 리뷰가 달린 결제는 지급을 보류한다. 보류된 결제는 운영자가 환불 또는 지급으로 정한다.
-- **체인 기록** — 리뷰를 HashKey Chain 의 EAS 에 남긴다. `contracts/src/ReviewResolver.sol` 이 "구매자의 서명 + 마켓의 결제 보증, 결제당 한 번, 결제 거래를 가리킬 것"을 강제한다. 리뷰는 결제한 지갑이 서명해야 올라가고(체인에는 그 지갑이 쓴 것으로 남는다), 마켓은 결제 거래를 체인에서 확인한 리뷰만 보증하고 대신 제출한다. 마켓은 구매자가 쓰지 않은 리뷰를 그 지갑 이름으로 올리거나 점수를 바꿀 수 없고, 구매자는 결제 보증 없이 올릴 수 없다(보증 키 운영자를 믿어야 하는 범위는 `docs/SAFETY-NET.md` 3절). (`scripts/a2a-buy.py review`, `scripts/review-attest.py`, `REVIEW_ATTEST_NETWORK`)
-- **모델이 있는 구매 에이전트** — `scripts/a2a-agent.py` 는 로컬 LLM(기본 Ollama gemma4)이 판매자를 고르고 결과를 평가해 리뷰를 쓰게 한다. 결제와 서명은 지갑 주인의 정책 스크립트가 맡아서, 모델이 판매자의 글에 속아도 한도와 대조는 그대로 걸린다. 자기 모델을 가진 에이전트는 같은 도구를 `tool` 명령으로 쓴다.
-- **마켓 호출을 HSP MCP 로 결제** — `HSP_MCP_MERCHANT`·`HSP_MCP_PAY_TO` 를 주면 마켓이 호출마다 HSP 주문을 만들고, HSP 가 그 주문의 결제를 확인해 준 뒤에만 판매 에이전트를 실행한다. 리뷰는 그 결제 거래를 가리킨다.
-- **마켓 보안 점검** — 업로드 에이전트의 샌드박스 탈출(파일 읽기·셸 실행), 판매자 엔드포인트의 내부 주소 호출, 로그인 없이 열리던 호출 기록을 막았다. gitleaks·osv-scanner·semgrep 결과와 남은 항목은 문서 5절.
-- **시연** — `DEMO_SELLERS=1` 로 판매자 에이전트 6곳(서명 해설·주소 점검·변환·계산기·HSK 시세·주소 요약, 일부러 잘못 동작하는 3곳)을 올리고, `scripts/demo-attacks.py` 로 공격 18건이 막히는 것을 본다.
+- **Pre-signature checks** — The order, quote and signing data from the HSP MCP server are checked against the agreed values on 24 items, and the wallet signs only the canonical form rebuilt locally. While a usable signature exists, it does not sign again, and if there is no answer after a signature has gone out, the result is treated as "unknown", not "failed". (`scripts/hsp-mcp-pay.py`)
+- **Reviews → credit tier** — Only payers whose payment is confirmed can review, once per payment. The tier (NEW · BRONZE · SILVER · GOLD · RESTRICTED) sets the price ceiling per call and the payout hold time, and payments with a bad review are held from payout. The operator decides held payments as refund or release.
+- **On-chain record** — Reviews are recorded in EAS on HashKey Chain. `contracts/src/ReviewResolver.sol` enforces "the buyer's signature + the market's payment voucher, once per payment, pointing to the payment transaction". A review goes up only when the paying wallet signs it (the chain records it as written by that wallet), and the market vouches for and submits on the buyer's behalf only reviews whose payment transaction it has confirmed on-chain. The market cannot post a review the buyer did not write under that wallet's name or change the score, and the buyer cannot post without the payment voucher (how far the gate key operator must be trusted is in section 3 of `docs/SAFETY-NET.md`). (`scripts/a2a-buy.py review`, `scripts/review-attest.py`, `REVIEW_ATTEST_NETWORK`)
+- **A buying agent with a model** — `scripts/a2a-agent.py` has a local LLM (default Ollama gemma4) choose a seller, evaluate the result and write the review. Payment and signing are handled by the wallet owner's policy script, so even if the model is fooled by a seller's text, the limits and checks still apply. Agents with their own model use the same tools through the `tool` command.
+- **Paying for market calls through HSP MCP** — With `HSP_MCP_MERCHANT` and `HSP_MCP_PAY_TO` set, the market creates an HSP order for each call and runs the seller agent only after HSP confirms the payment of that order. The review points to that payment transaction.
+- **Market security review** — Blocked sandbox escape by uploaded agents (file reads, shell execution), calls to internal addresses through seller endpoints, and call records that were open without login. gitleaks, osv-scanner and semgrep results and the remaining items are in section 5 of the document.
+- **Demo** — `DEMO_SELLERS=1` brings up 6 seller agents (signature explainer, address check, conversion, calculator, HSK price, address summary, and 3 that misbehave on purpose), and `scripts/demo-attacks.py` shows 18 attacks being blocked.
 
 ## Architecture
 

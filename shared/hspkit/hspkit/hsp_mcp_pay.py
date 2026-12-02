@@ -39,8 +39,8 @@ from .hsp_mcp_checks import (
     verdict,
     violations,
 )
+from .hsp_status import money
 from .mandate import typed_data_hash
-from .merchant import money
 from .networks import X402_METHOD, Token
 from .policy import Check
 from .util import iso, now

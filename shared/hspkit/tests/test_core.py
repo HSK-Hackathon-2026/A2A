@@ -113,7 +113,7 @@ def _intent(**kw):
 
 def test_policy_allow_and_blocks():
     pol = SpendPolicy(max_per_tx_usd="0.50", daily_limit_usd="1.00", allowed_merchants=["Shop"])
-    ctx = GuardContext(now=now(), merchant_addresses={"Shop": ["0xbeef"]})
+    ctx = GuardContext(now=now(), default_network="hashkey-testnet", merchant_addresses={"Shop": ["0xbeef"]})
     assert evaluate(pol, _intent(), ctx).result == "allow"
     # per-tx
     d = evaluate(pol, _intent(amount_usd="0.60"), ctx)
@@ -126,12 +126,12 @@ def test_policy_allow_and_blocks():
     assert any(v.code == "CART_EXPIRING" for v in evaluate(pol, _intent(cart_expiry=now() + timedelta(seconds=5)), ctx).violations)
     assert any(v.code == "CART_TTL_TOO_LONG" for v in evaluate(pol, _intent(cart_expiry=now() + timedelta(days=30)), ctx).violations)
     # daily
-    ctx2 = GuardContext(now=now(), spent_24h_usd="0.95", merchant_addresses={"Shop": ["0xbeef"]})
+    ctx2 = GuardContext(now=now(), default_network="hashkey-testnet", spent_24h_usd="0.95", merchant_addresses={"Shop": ["0xbeef"]})
     assert any(v.code == "DAILY_LIMIT" for v in evaluate(pol, _intent(), ctx2).violations)
     # tampered cart
     assert evaluate(pol, _intent(merchant_signature="hash_mismatch"), ctx).result == "deny"
     # scope budget
-    ctx3 = GuardContext(now=now(), merchant_addresses={"Shop": ["0xbeef"]},
+    ctx3 = GuardContext(now=now(), default_network="hashkey-testnet", merchant_addresses={"Shop": ["0xbeef"]},
                         scope=ScopeState(scope_id="s", limit_usd="0.20", spent_usd="0.15"))
     assert any(v.code == "SCOPE_BUDGET" for v in evaluate(pol, _intent(scope_id="s"), ctx3).violations)
     # approval threshold
