@@ -1105,6 +1105,106 @@ def test_the_signed_authorization_of_a_transfer_is_not_handed_out(world):
     run(go())
 
 
+def test_a_refund_after_the_orders_time_is_checked_on_the_chain(world):
+    """HSP answers nothing about an order once its time is over, and a refund is often decided later than that (a
+    bad review). It is then checked against the payment transaction: that much must have moved from the refund's
+    recipient to the treasury, and no payment is refunded twice, whichever way each refund was checked."""
+    node = world.node
+
+    def why(e) -> str:
+        return next(v["detail"] for v in e.value.decision["violations"] if v["code"] == "REFERENCE_CHECK")
+
+    async def go():
+        pg, tid, payer, treasury = world.provider, world.treasury["id"], world.agent["address"], world.treasury["address"]
+        paid = await world.pay("0.06")
+        flow, tx = paid["flow_id"], paid["tx_hash"]
+        node.record_transfer(tx, payer, treasury, 60_000)  # HSP's settlement, as the chain shows it afterwards
+        world.fake.timed_out.add(flow)
+
+        async def refund(to: str, amount: str, **reference):
+            return await pg.transfer(tid, to, amount, purpose="refund", reference={"flow_id": flow, **reference})
+
+        with pytest.raises(PaymentBlocked) as e:  # nothing to check on the chain
+            await refund(payer, "0.06")
+        assert "names no payment transaction" in why(e)
+        with pytest.raises(PaymentBlocked) as e:  # a transaction the chain does not know
+            await refund(payer, "0.06", tx_hash="0x" + "11" * 32)
+        assert "not a successful transaction" in why(e)
+        node.record_transfer("0x" + "22" * 32, payer, treasury, 60_000, ok=False)
+        with pytest.raises(PaymentBlocked) as e:  # one that failed
+            await refund(payer, "0.06", tx_hash="0x" + "22" * 32)
+        assert "not a successful transaction" in why(e)
+        node.record_transfer("0x" + "33" * 32, ATTACKER, treasury, 60_000)
+        with pytest.raises(PaymentBlocked) as e:  # somebody else's payment
+            await refund(payer, "0.06", tx_hash="0x" + "33" * 32)
+        assert "holds no USDC transfer from the refund's recipient" in why(e)
+        with pytest.raises(PaymentBlocked) as e:  # the real payment, but the money would go to someone else
+            await refund(ATTACKER, "0.06", tx_hash=tx)
+        assert "holds no USDC transfer from the refund's recipient" in why(e)
+        with pytest.raises(PaymentBlocked) as e:  # more than it moved
+            await refund(payer, "0.07", tx_hash=tx)
+        assert "Exceeds the refundable amount" in why(e)
+
+        odd = "0x" + "44" * 32
+        node.record_transfer(odd, payer, treasury, 60_000)
+        node.receipts[odd]["logs"][0]["address"] = "0x" + "ab" * 20  # another token's Transfer does not count
+        with pytest.raises(PaymentBlocked) as e:
+            await refund(payer, "0.06", tx_hash=odd)
+        assert "holds no USDC transfer from the refund's recipient" in why(e)
+        node.receipts[odd]["logs"][0].update(address=node.token, data="0x")  # a log that cannot be read
+        with pytest.raises(PaymentBlocked) as e:
+            await refund(payer, "0.06", tx_hash=odd)
+        assert "could not be read" in why(e)
+        node.receipts[odd].pop("blockNumber")  # …and a receipt that does not say where it is
+        with pytest.raises(PaymentBlocked) as e:
+            await refund(payer, "0.06", tx_hash=odd)
+        assert "is final could not be read" in why(e)
+
+        node.final_lag = 50  # the payment's block is not final yet: the chain could still take it back
+        with pytest.raises(PaymentBlocked) as e:
+            await refund(payer, "0.06", tx_hash=tx)
+        assert "not in a finalized block yet" in why(e)
+        node.final_lag = 0
+
+        held = node.token_balance(payer)
+        r = await refund(payer, "0.06", tx_hash=tx)
+        assert r["execution_status"] == "executed" and node.token_balance(payer) == held + 60_000
+        assert r["context"]["reference"]["payment_tx"] == tx.lower()
+        ok = next(c for c in r["checks"] if c["code"] == "REFERENCE_CHECK")
+        assert ok["ok"] and "checked on the payment chain instead" in ok["detail"]
+        with pytest.raises(PaymentBlocked) as e:  # once
+            await refund(payer, "0.01", tx_hash=tx)
+        assert "Exceeds the refundable amount" in why(e)
+        other_flow, _ = await world.order("0.06")  # the same transaction named under another order HSP is silent about
+        world.fake.timed_out.add(other_flow)
+        with pytest.raises(PaymentBlocked) as e:
+            await pg.transfer(tid, payer, "0.06", purpose="refund", reference={"flow_id": other_flow, "tx_hash": tx})
+        assert "Exceeds the refundable amount" in why(e) and node.token_balance(payer) == held + 60_000
+
+        # a payment refunded while HSP still answered is remembered by its transaction too
+        paid2 = await world.pay("0.05")
+        r2 = await pg.transfer(tid, payer, "0.05", purpose="refund",  # (the tag is the guard's, not the caller's)
+                               reference={"flow_id": paid2["flow_id"], "payment_tx": "0x" + "99" * 32})
+        assert r2["execution_status"] == "executed" and r2["context"]["reference"]["payment_tx"] == paid2["tx_hash"].lower()
+        node.record_transfer(paid2["tx_hash"], payer, treasury, 50_000)
+        late = {"flow_id": other_flow, "tx_hash": paid2["tx_hash"]}
+        with pytest.raises(PaymentBlocked) as e:
+            await pg.transfer(tid, payer, "0.05", purpose="refund", reference=dict(late))
+        assert "Exceeds the refundable amount" in why(e)
+
+        # a refund kept without its payment transaction (sent by an earlier version, or HSP named none) may have been
+        # for this very payment under another order: with one to the same address, the refund is left to a person
+        g = world.emb.guard
+        ctx = json.loads(g.db.one("SELECT context FROM decisions WHERE id = ?", (r2["decision_id"],))["context"])
+        del ctx["reference"]["payment_tx"]
+        g.db.update("decisions", "id", r2["decision_id"], {"context": dumps(ctx)})
+        held = node.token_balance(payer)
+        with pytest.raises(PaymentBlocked) as e:
+            await pg.transfer(tid, payer, "0.05", purpose="refund", reference=dict(late))
+        assert "kept without its payment transaction" in why(e) and node.token_balance(payer) == held
+    run(go())
+
+
 def test_every_emitted_check_code_has_a_name():
     from agent_market.guard.rules import RULE_NAMES
     assert {"PAYLOAD_MATCH", "FINAL_MATCH", "ATTRIBUTION", "ORDER_STATUS", "CHAIN_CHECK", "SIGNATURE_OUTSTANDING",

@@ -95,10 +95,14 @@ class HspRuntime:
 
     async def refund(self, order: dict[str, Any], *, amount: str | None = None, memo: str = "refund") -> dict[str, Any]:
         """Send a paid order's money back to its payer from the pay-to wallet (guard-checked transfer on the payment
-        chain). ``order``: ``{payer, amount, flow_id}``. Raises ``ValueError`` when nothing can be sent from here."""
+        chain). ``order``: ``{payer, amount, flow_id}`` and, when known, ``tx_hash`` (the payment transaction: what
+        the guard checks once HSP no longer answers about the order). Raises ``ValueError`` when nothing can be sent
+        from here."""
         if self.payee is None:
             raise ValueError("The market does not hold the key of the receiving address: an operator refunds by hand")
         if not order.get("payer") or not order.get("flow_id"):
             raise ValueError("The order names no payer or no HSP flow")
         return await self.guard.transfer(self.payee["id"], order["payer"], amount or order["amount"], purpose="refund",
-                                         reference={"flow_id": order["flow_id"]}, memo=memo)
+                                         reference={"flow_id": order["flow_id"],
+                                                    **({"tx_hash": order["tx_hash"]} if order.get("tx_hash") else {})},
+                                         memo=memo)

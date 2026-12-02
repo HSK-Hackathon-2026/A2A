@@ -388,8 +388,8 @@ class Market:
             return None, {**manual, "note": "The money is at an address whose key the market does not hold: the "
                                             "operator refunds the payer by hand"}
         try:
-            d = await self.rt.refund({"payer": order["payer"], "amount": order["amount_usd"], "flow_id": order["flow_id"]},
-                                     memo=memo)
+            d = await self.rt.refund({"payer": order["payer"], "amount": order["amount_usd"], "flow_id": order["flow_id"],
+                                      "tx_hash": order.get("tx_hash")}, memo=memo)
         except PaymentBlocked as e:
             return None, {**manual, "decision_id": e.decision.get("decision_id"),
                           "error": e.decision.get("summary") or str(e)}

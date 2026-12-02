@@ -23,6 +23,7 @@ from eth_utils import keccak, to_checksum_address
 from hexbytes import HexBytes
 
 from .auto_pay import domain_separator
+from .chain import TOPIC_TRANSFER
 
 GAS_USED = 60_000
 BASE_FEE = 10**9
@@ -58,6 +59,7 @@ class FakeChainNode:
         self.native_default = 10**18
         self.nonces: dict[str, int] = {}
         self.block = 1_000
+        self.final_lag = 0          # how many blocks the newest finalized block is behind the newest one
         self.txs: dict[str, dict[str, Any]] = {}
         self.receipts: dict[str, dict[str, Any]] = {}
         self.pool: list[str] = []          # accepted, not yet in a block (``pending`` keeps them here)
@@ -88,6 +90,16 @@ class FakeChainNode:
 
     def set_balance(self, address: str, units: int) -> None:
         self.balances[address.lower()] = units
+
+    def record_transfer(self, tx_hash: str, sender: str, recipient: str, units: int, *, ok: bool = True) -> None:
+        """A transaction somebody else sent (HSP's settlement of a payment) as the node shows it afterwards: its
+        receipt with the token's Transfer log."""
+        topics = [TOPIC_TRANSFER, *("0x" + "0" * 24 + a.lower()[2:] for a in (sender, recipient))]
+        log = {"address": self.token, "topics": topics, "data": hex(units)}
+        self.block += 1
+        self.receipts[tx_hash] = {"transactionHash": tx_hash, "blockNumber": hex(self.block),
+                                  "status": "0x1" if ok else "0x0", "gasUsed": hex(GAS_USED), "from": sender.lower(),
+                                  "to": self.token, "logs": [log] if ok else []}
 
     def mine(self) -> None:
         """Put every pooled transaction into a new block."""
@@ -129,7 +141,8 @@ class FakeChainNode:
         if method == "eth_blockNumber":
             return self._ok(rid, hex(self.block))
         if method == "eth_getBlockByNumber":
-            return self._ok(rid, {"number": hex(self.block), "baseFeePerGas": hex(BASE_FEE)})
+            lag = self.final_lag if params and params[0] == "finalized" else 0
+            return self._ok(rid, {"number": hex(self.block - lag), "baseFeePerGas": hex(BASE_FEE)})
         if method == "eth_gasPrice":
             return self._ok(rid, hex(BASE_FEE))
         if method == "eth_maxPriorityFeePerGas":

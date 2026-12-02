@@ -551,13 +551,31 @@ This is not "standards compliance" but a response to the threats the lists below
   new-seller cap, or what was left of the daily, monthly or conversation budget. It is counted in the budget, so
   the next payment is weighed against the real total, but the cap itself is not an owner setting yet.
 - (Added 2026-12-02.) HSP QA no longer answers about an order after its time (see section 1.1: `gateway
-  code 10003: payment timeout`). Two things follow. A payment that lands after the sweep's last answered question
+  code 10003: payment timeout`). A payment that lands after the sweep's last answered question
   about an order (with the market running, at most one round, 30 seconds, before HSP stops answering) is not seen
   by the market; the paying Spend Guard still sees its own signature used on the chain (and, since the night of
-  2026-12-02, closes its own record on that: see the next item). And a refund asked for
-  after that time cannot be sent by the guard: its reference check asks HSP for the original payment and gets the
-  same refusal, so a refund decided later (a bad-review dispute, for instance) is refused (`REFERENCE_CHECK`) and
-  is the operator's to make by hand. Keeping the guard's own verified record of a payment for this is not built.
+  2026-12-02, closes its own record on that: see the item after the next).
+- (Changed 2026-12-03.) A refund asked for after an order's time used to be refused by the guard: its reference
+  check asks HSP for the original payment and gets the same refusal, so a refund decided later (a bad-review
+  dispute, for instance) was the operator's to make by hand. Such a refund is now checked on the payment chain.
+  The request names the payment transaction (the market passes the one it recorded for the order), and the refund
+  is allowed when that transaction succeeded, sits in a finalized block, and moved at least this much of the
+  rail's token from the refund's recipient to the wallet the refund is sent from. The guard keeps the payment
+  transaction with every refund it verifies (its own note; a caller's is dropped) and counts refunds per
+  transaction as well as per order, so a payment refunded while HSP still answered is not refunded again under
+  another order's id.
+  What this does not prove is that the transaction belonged to that order: only HSP could say. What holds instead
+  is that money goes back only to the address it came from, out of the wallet it came into, and no more than that
+  transaction moved (so a transfer somebody made to the treasury outside HSP can be sent back the same way, and
+  the ceiling is the quoted amount that moved, a little above the price). Where the guard cannot count, it does
+  not send: a refund to the same address that was kept without its payment transaction (sent by an earlier
+  version, or checked when HSP named none) may have been for this very payment, so with one on record the refund
+  is refused and left to a person. A refund the operator sent by hand outside the guard is not on its record at
+  all: the market's own record of the call is what keeps that one from being asked for again. If HSP ever settled
+  two orders of one payer in one transaction, a refund of one would count against the other (refused, not paid
+  twice). With an external receiving address (`HSP_MCP_PAY_TO`) the payment never reaches the treasury, and
+  refunds stay the operator's as before. Seen on two real settlements (Sepolia, 2026-12-02): HSP settles with one
+  token transfer from the payer straight to the receiving address, for the quoted amount.
 - (Changed 2026-12-02, night.) The Spend Guard took the same refusal for "HSP not reachable" when it followed its
   own unconfirmed payments: such a payment was asked about every few seconds for ever, its budget stayed held, and
   when its signature had been used on the chain the wallet could not pay again (`PAYMENT_UNRESOLVED`) with no way

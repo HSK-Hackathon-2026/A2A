@@ -30,9 +30,9 @@ from typing import Any
 
 from hspkit.auto_pay import chain_reasons
 from hspkit.canonical import fmt_amount, to_decimal, to_units
-from hspkit.chain import ChainError, GasKey, SendUnknown
+from hspkit.chain import ChainError, GasKey, SendUnknown, transferred
 from hspkit.db import dumps, loads
-from hspkit.hsp_mcp import HspMcpError
+from hspkit.hsp_mcp import PAYMENT_TIMEOUT, HspMcpError
 from hspkit.hsp_mcp_checks import HSP_QA_TOOL_PINS, VALIDITY_SLACK_SEC, Expected, check_order, check_tools
 from hspkit.hsp_mcp_pay import CLOCK_MARGIN_SEC, PayResult, pay_order, track_payment
 from hspkit.hsp_status import SUCCESS_STATES, confirmed_states, status_rank
@@ -1016,10 +1016,15 @@ class Guard:
             flow_id = ref.get("flow_id")
             if not flow_id:
                 return False, "A refund needs the original payment's flow_id"
+            ref.pop("payment_tx", None)  # the guard's own note of what it verified, never the caller's word
             try:
                 async with self.rail.client() as client:
                     q = await client.query_payment(self.rail.merchant, flow_id=str(flow_id))
             except HspMcpError as e:
+                if e.kind == "tool" and e.code == PAYMENT_TIMEOUT:
+                    # HSP answers nothing about an order once its time is over, paid or not. A refund decided later
+                    # (a bad-review dispute) is then checked against the payment transaction itself
+                    return await self._check_refund_on_chain(w, to, amount, ref, exclude)
                 return False, f"The original payment {flow_id} could not be looked up at HSP ({e})"
             pay = q.get("payment") if isinstance(q.get("payment"), dict) else {}
             if q.get("status") not in SUCCESS_STATES:
@@ -1033,16 +1038,13 @@ class Guard:
                 paid = to_decimal(pay.get("usd_amount") or pay.get("order_amount") or 0)
             except (InvalidOperation, ValueError, ArithmeticError):
                 return False, "The original payment's amount cannot be read"
-            # every refund of this payment that moved money or still may: sent without a receipt yet, waiting for a
-            # person, being sent, or left to an operator
-            marks = ",".join("?" for _ in ACTIVE_TRANSFER)
-            refunded = sum((to_decimal(r["amount_usd"]) for r in self.db.query(
-                f"SELECT amount_usd FROM decisions WHERE kind = 'transfer' AND purpose = 'refund' AND flow_id = ? "
-                f"AND execution_status IN ({marks}) AND id != ?", (str(flow_id), *ACTIVE_TRANSFER, exclude or ""))),
-                start=Decimal(0))
+            tx = str(pay.get("tx_signature") or "").lower()
+            refunded = self._refunded(str(flow_id), tx, exclude)
             if to_decimal(amount) > paid - refunded:
                 return False, (f"Exceeds the refundable amount: paid ${fmt_amount(paid)}, "
                                f"already refunded or being refunded ${fmt_amount(refunded)}")
+            if tx:  # kept with the decision: a later refund checked on the chain counts this one by its transaction
+                ref["payment_tx"] = tx
             return True, f"Verified original payment {flow_id} (paid ${fmt_amount(paid)}) → refund to the payer"
         if purpose in ("settlement", "payout"):
             batch = ref.get("batch_id") or ref.get("id")
@@ -1061,6 +1063,81 @@ class Guard:
             return await self._run_transfer(did, w)
         finally:
             self._inflight.discard(did)
+
+    def _refunded(self, flow_id: str, payment_tx: str, exclude: str | None) -> Decimal:
+        """Every refund of this payment that moved money or still may (sent without a receipt yet, waiting for a
+        person, being sent, left to an operator): asked for under the order's flow id, or checked against the same
+        payment transaction."""
+        marks = ",".join("?" for _ in ACTIVE_TRANSFER)
+        total = Decimal(0)
+        for r in self.db.query(
+                f"SELECT amount_usd, flow_id, context FROM decisions WHERE kind = 'transfer' AND purpose = 'refund' "
+                f"AND execution_status IN ({marks}) AND id != ?", (*ACTIVE_TRANSFER, exclude or "")):
+            kept = str(((loads(r["context"], {}) or {}).get("reference") or {}).get("payment_tx") or "").lower()
+            if r["flow_id"] == flow_id or (payment_tx and kept == payment_tx):
+                total += to_decimal(r["amount_usd"])
+        return total
+
+    def _untagged_refunds(self, wallet_id: str, to: str, flow_id: str, exclude: str | None) -> list[str]:
+        """Refunds this wallet sent to this address (or still may) under another order, kept without their payment
+        transaction: sent by a version that did not keep it, or checked when HSP named none."""
+        marks = ",".join("?" for _ in ACTIVE_TRANSFER)
+        return [r["id"] for r in self.db.query(
+            f"SELECT id, flow_id, context FROM decisions WHERE kind = 'transfer' AND purpose = 'refund' "
+            f"AND wallet_id = ? AND lower(pay_to) = ? AND execution_status IN ({marks}) AND id != ?",
+            (wallet_id, to.lower(), *ACTIVE_TRANSFER, exclude or ""))
+            if r["flow_id"] != flow_id
+            and not ((loads(r["context"], {}) or {}).get("reference") or {}).get("payment_tx")]
+
+    async def _check_refund_on_chain(self, w: dict[str, Any], to: str, amount: str, ref: dict[str, Any],
+                                     exclude: str | None) -> tuple[bool, str]:
+        """The refund check when HSP no longer answers about the order. HSP was the one who could say which payment
+        belonged to which order; what is left is the payment transaction the caller names, and the chain says what
+        it did. The refund is allowed when that transaction moved at least this much of the rail's token from the
+        refund's recipient to this wallet in a finalized block, and no more than that has been refunded for it (by
+        flow id or by transaction). So money only ever goes back to the address it came from, out of the wallet it
+        came into. An earlier refund to the same address that was kept without its payment transaction may have
+        been for this very payment under another order: with one on record the refund is left to a person."""
+        flow_id, tx = str(ref.get("flow_id")), str(ref.get("tx_hash") or "").lower()
+        why = f"HSP no longer answers about order {flow_id} (its time is over)"
+        if not (tx.startswith("0x") and len(tx) == 66 and all(c in "0123456789abcdef" for c in tx[2:])):
+            return False, f"{why}, and the request names no payment transaction to check on the chain"
+        chain, tok = self.rail.chain(), self.rail.token
+        if chain is None:
+            return False, f"{why}, and no node for the payment chain is configured"
+        try:
+            receipt = await chain.receipt(tx)
+        except ChainError as e:
+            return False, f"{why}, and the payment transaction could not be read from the chain ({e})"
+        if not isinstance(receipt, dict) or str(receipt.get("status")) not in ("0x1", "1"):
+            return False, f"{why}, and {tx} is not a successful transaction on the payment chain"
+        try:
+            block, final = int(str(receipt.get("blockNumber")), 16), await chain.finalized_block()
+        except (ChainError, ValueError) as e:
+            return False, f"{why}, and whether the payment transaction is final could not be read from the chain ({e})"
+        if block > final:
+            return False, (f"{why}, and the payment transaction {tx} is not in a finalized block yet: the chain could "
+                           "still take it back (ask again in a few minutes)")
+        try:
+            units = transferred(receipt, tok.contract, to, w["address"])
+        except (ValueError, TypeError, AttributeError):
+            return False, f"{why}, and the logs of transaction {tx} could not be read"
+        if units <= 0:
+            return False, (f"{why}, and transaction {tx} holds no {tok.coin} transfer from the refund's recipient to "
+                           "this wallet")
+        loose = self._untagged_refunds(w["id"], to, flow_id, exclude)
+        if loose:
+            return False, (f"{why}, and an earlier refund to this address ({', '.join(loose[:3])}) was kept without "
+                           "its payment transaction: whether it was for this payment cannot be told, so this refund "
+                           "is left to a person")
+        paid = Decimal(units) / (Decimal(10) ** tok.decimals)
+        refunded = self._refunded(flow_id, tx, exclude)
+        if to_decimal(amount) > paid - refunded:
+            return False, (f"Exceeds the refundable amount: transaction {tx} moved ${fmt_amount(paid)}, "
+                           f"already refunded or being refunded ${fmt_amount(refunded)}")
+        ref["payment_tx"] = tx
+        return True, (f"{why}: checked on the payment chain instead. Transaction {tx} moved ${fmt_amount(paid)} from "
+                      "the payer to this wallet → refund to the payer")
 
     async def _run_transfer(self, did: str, w: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         d = self.decision_view(did)
