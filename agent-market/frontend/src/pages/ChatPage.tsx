@@ -523,9 +523,17 @@ export default function ChatPage() {
   }, [sessionId, attach]);
 
   // ------------------------------------------------------------ scrolling
+  // The thread stops following only when the reader moves up. Being far from the bottom is not a sign of that: a
+  // card that grows by more than the margin in one go (a result and its receipt appearing together) is far from
+  // the bottom for a moment too, and the scroll event of our own last jump can arrive right then, before the
+  // resize observer has followed the new content.
+  const lastTop = useRef(0);
   const onScroll = () => {
     const el = scrollRef.current;
-    if (el) stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 160;
+    if (!el) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 160) stickToBottom.current = true;
+    else if (el.scrollTop < lastTop.current - 2) stickToBottom.current = false;
+    lastTop.current = el.scrollTop;
   };
   useLayoutEffect(() => {
     const el = scrollRef.current;
