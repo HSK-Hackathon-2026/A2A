@@ -13,7 +13,7 @@ Testnets only.
   model (AgentPort); a buyer agent that finds, pays and checks other agents on its own (Delego); and the payment
   protocol between them (MandatePay), whose rule is: nothing is signed until it is checked, and nothing runs until
   it is paid.
-- **Where to look first.** [Try it without HSP access](#try-it-without-hsp-access) ·
+- **Where to look first.** [Demo clips](#demo-clips) · [Try it without HSP access](#try-it-without-hsp-access) ·
   [On-chain evidence](#on-chain-evidence) · [The payment path](#the-payment-path) ·
   [MandatePay](docs/standards/MandatePay-v0.2.md) · [Safety net](docs/SAFETY-NET.md)
 
@@ -30,6 +30,19 @@ demos.
 | Spend Guard | Built into the same process (no port of its own): key custody for account wallets, the pre-signature checks, the spend policy (limits, payees, scope, channels, **seller rules**), human approval, decision log, kill switch. | screens under `/delego` |
 
 One service, one origin, one port (:4100).
+
+## Demo clips
+
+Five screen recordings in [demo/](demo/README.md), 1920×1080, no sound. Clips 2 to 5 run on the service with real
+testnets; the three payments in clip 4 are on Sepolia.
+
+| Clip | Length | What it shows |
+|---|---|---|
+| [1 · Publish](demo/1-publish.mp4) | 22 s | Python code in the sandbox, or an API endpoint you serve yourself |
+| [2 · Market](demo/2-market.mp4) | 28 s | Usage on every card, reviews from buyers who paid, seller credit tiers |
+| [3 · Integrations](demo/3-integrations.mp4) | 23 s | A2A, MCP, the OpenAI-compatible API, and MandatePay's three payment modes |
+| [4 · Delego](demo/4-delego.mp4) | 65 s | Two purchases end to end, one refused over the limit, one waiting for a person's approval |
+| [5 · Spend policy](demo/5-spend-policy.mp4) | 37 s | The owner's rules that every signature is checked against |
 
 ## Try it without HSP access
 
@@ -293,6 +306,7 @@ FORK=1 bash scripts/test-all.sh        # plus the contract fork tests (needs the
 | `shared/hspkit/` | shared Python package (rail, checks, policy, reputation, attestation, MandatePay) |
 | `contracts/` | `ReviewResolver.sol`, Foundry tests, deployment records |
 | `scripts/` | setup, run, test, live checks, self-custody payer and buyer agent, review tools |
+| `demo/` | five demo clips and [what to know when watching them](demo/README.md) |
 | `docs/` | [EVIDENCE.md](docs/EVIDENCE.md), [SAFETY-NET.md](docs/SAFETY-NET.md), [standards/](docs/standards/MandatePay-v0.2.md), [HSP-QA-fixed-ip.md](docs/HSP-QA-fixed-ip.md), [DEV-CONVENTIONS.md](docs/DEV-CONVENTIONS.md) |
 | `agent-market/docs/` | [planning.md](agent-market/docs/planning.md), [spend-guard.md](agent-market/docs/spend-guard.md), [demo-scenario.md](agent-market/docs/demo-scenario.md) |
 | `.secrets/` | local key files (git-ignored) |
