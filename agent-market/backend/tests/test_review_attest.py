@@ -364,8 +364,10 @@ def test_a_withdrawn_review_is_revoked_whatever_the_row_says(stack):
     late_ticket = STATE["demo"].post(f"/api/v1/me/reviews/{unsigned['id']}/ticket")
     assert late_ticket.status_code == 409 and late_ticket.json()["error"] == "review_not_recorded"
 
-    never = paid_review(score=3)  # vouched for and signed, never written, then dropped: the voucher is still out
+    # vouched for and signed, never written, then dropped: the voucher is still out. The write is refused from before
+    # the buyer signs: set afterwards, the market's own attempt (it starts with the signature) could get in first
     fake.fail = "eth_estimateGas: execution reverted"
+    never = paid_review(score=3)
     settle(never["id"], {"failed"})
     fake.fail = None
     assert admin.post(f"/api/v1/admin/reviews/{never['id']}/drop").status_code == 200

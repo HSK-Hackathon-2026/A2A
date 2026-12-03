@@ -24,11 +24,11 @@ path. On 2026-12-02 the two were merged. What changed, and where in this documen
 | Delego paid through the local gateway | **Delego runs the buyer pipeline** on the same rail, through the Spend Guard | 8.3 |
 | Script flags | `a2a-buy.py --json`, `a2a-agent.py tool redeem`, `review-attest.py set-gate`, `scripts/hsp-check.py` (replaces the earlier live checks) | 1, 3, 8 |
 
-Re-verified on 2026-12-02 from this machine: HSP QA reachable through the tunnel with all eight tool definitions
-matching the recorded ones; a real test order created and quoted with 24 of 24 pre-signature checks passing and
-nothing signed (`scripts/hsp-check.py --create-order`); `scripts/hsp-check.py` 15 passed / 1 skipped; contract tests
-25 unit + 8 fork passing. No local wallet held Sepolia USDC, so no payment was signed from this machine on that
-date. The live payment and review evidence below (sections 3 and 8) is from 2026-12-01 and was not repeated.
+Re-verified on 2026-12-02: HSP QA reachable through the tunnel with all eight tool definitions matching the recorded
+ones; a real test order created and quoted with 24 of 24 pre-signature checks passing and nothing signed
+(`scripts/hsp-check.py --create-order`); contract tests 25 unit + 8 fork passing. Sections 3 and 8 below describe
+the live runs of 2026-12-01. Every payment and on-chain review made since, 32 payments and 10 reviews by
+2026-12-03, is listed with its transaction in [EVIDENCE.md](EVIDENCE.md).
 
 ## 1. HSP MCP payment and pre-signature checks
 
@@ -100,7 +100,7 @@ Where the money lands decides what happens next:
   A sale goes to the ledger as `unsettled` (the tier's hold applies). A failed run is refunded automatically: the
   guard checks the original payment at HSP (payer, recipient, amount, what was already refunded) and the treasury
   signs an EIP-3009 transfer back to the payer. Settlements are paid the same way.
-- **External receiving address** (the default here: `0xCDd6…E092`, whose key is not on this machine). Sales stay in
+- **External receiving address** (the default here: `0xCDd6…E092`, whose key the service does not hold). Sales stay in
   the ledger as `rail` and are left out of automatic settlement. They enter seller settlement only after the
   operator moves the money to the treasury and reports it with `POST /api/v1/admin/rail/{invocation_id}/funded`.
   Refunds are not sent automatically (`{"status": "manual"}`): the operator refunds by hand, then marks it `sent`.

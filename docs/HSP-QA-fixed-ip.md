@@ -1,9 +1,14 @@
 # HSP QA fixed-IP proxy (Oracle Always Free VM + SSH SOCKS5)
 
+> This published copy uses placeholders for the team's own server: `<FIXED_IP>` (the reserved address on HSP's allow
+> list), `<HOST_KEY_FINGERPRINT>` and `<HOST_PUBLIC_KEY>`. To run against HSP QA yourself you need an address of your
+> own on HSP's allow list; the steps below show one way to get a fixed one. Without it, see "Try it without HSP
+> access" in the [README](../README.md#try-it-without-hsp-access).
+
 HSP QA (the Agentic Payment MCP server `https://mcp-qa.hashkeymerchant.com/` that every payment of this repository goes through) accepts only source IPs on its Cloudflare allow list. So we attach a reserved public IP to one free VM, and from each person's Mac an SSH SOCKS5 tunnel sends **only HSP calls** out through that IP. Everyday browsing and other apps keep their normal connection.
 
 ```
-Mac (HSP client) ─ socks5h://127.0.0.1:1080 ─ SSH ─▶ hsp-qa-vm (168.110.28.95) ─▶ HSP QA
+Mac (HSP client) ─ socks5h://127.0.0.1:1080 ─ SSH ─▶ hsp-qa-vm (<FIXED_IP>) ─▶ HSP QA
 Mac (every other app) ─────────────────────────────▶ normal connection
 ```
 
@@ -20,9 +25,9 @@ time the service or a script talks to HSP.
 | Image | Canonical Ubuntu 24.04 Minimal (`2026.11.05-0`) |
 | Boot disk | Default 46.6 GB (within the 200 GB of free block storage) |
 | Network | VCN `hsp-qa-vcn` · public subnet `hsp-qa-public-subnet` (10.0.0.0/24) · internet gateway · route 0.0.0.0/0 → IGW |
-| Reserved public IP | `hsp-qa-ip` = **168.110.28.95** → attached to the VM's primary VNIC (private 10.0.0.30) |
+| Reserved public IP | `hsp-qa-ip` = **<FIXED_IP>** → attached to the VM's primary VNIC (private 10.0.0.30) |
 | Admin account | `ubuntu` · key `~/.ssh/hsp-qa-vm_ed25519` (only on this Mac) |
-| Host key | ED25519 `SHA256:tm2uOWk5tKyRCYuib8rC/o7FY37QbYcS0trSX4eYjis` (`~/.ssh/hsp-qa-vm_known_hosts`) |
+| Host key | ED25519 `<HOST_KEY_FINGERPRINT>` (`~/.ssh/hsp-qa-vm_known_hosts`) |
 | Collaborator account | `collab` · no shell, port forwarding only |
 
 Cost:
@@ -36,22 +41,22 @@ Cost:
 Start (listens on `127.0.0.1:1080` only):
 
 ```bash
-ssh -f -N -M -S ~/.ssh/hsp-qa-vm.ctl -D 127.0.0.1:1080 -i ~/.ssh/hsp-qa-vm_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.ssh/hsp-qa-vm_known_hosts -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 ubuntu@168.110.28.95
+ssh -f -N -M -S ~/.ssh/hsp-qa-vm.ctl -D 127.0.0.1:1080 -i ~/.ssh/hsp-qa-vm_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.ssh/hsp-qa-vm_known_hosts -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 ubuntu@<FIXED_IP>
 ```
 
 Status:
 
 ```bash
-ssh -S ~/.ssh/hsp-qa-vm.ctl -O check ubuntu@168.110.28.95
+ssh -S ~/.ssh/hsp-qa-vm.ctl -O check ubuntu@<FIXED_IP>
 ```
 
 Stop:
 
 ```bash
-ssh -S ~/.ssh/hsp-qa-vm.ctl -O exit ubuntu@168.110.28.95
+ssh -S ~/.ssh/hsp-qa-vm.ctl -O exit ubuntu@<FIXED_IP>
 ```
 
-Check the source IP — `{"ip":"168.110.28.95"}` means it works.
+Check the source IP — `{"ip":"<FIXED_IP>"}` means it works.
 
 ```bash
 curl --noproxy "" --proxy socks5h://127.0.0.1:1080 'https://api.ipify.org?format=json'
@@ -75,7 +80,7 @@ Order: the collaborator creates a key and sends the one-line public key → I re
 ```text
 [HSP QA fixed-IP proxy] Step 1: send your SSH key
 
-The HSP QA API can only be called from allowed IPs, so we send HSP requests out through a fixed-IP server (168.110.28.95) used as an SSH proxy. All you need is the Mac's built-in Terminal; there is nothing to install.
+The HSP QA API can only be called from allowed IPs, so we send HSP requests out through a fixed-IP server (<FIXED_IP>) used as an SSH proxy. All you need is the Mac's built-in Terminal; there is nothing to install.
 
 1) Create an SSH key just for this (paste into Terminal)
 ssh-keygen -t ed25519 -f ~/.ssh/hsp-qa-collab_ed25519 -C hsp-qa-collab
@@ -97,7 +102,7 @@ Copy only the `ssh-ed25519 … hsp-qa-collab` line the collaborator sent, then r
 - A private key, or anything that is not a public key, is rejected.
 
 ```bash
-pbpaste | ssh -i ~/.ssh/hsp-qa-vm_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.ssh/hsp-qa-vm_known_hosts ubuntu@168.110.28.95 'sudo hsp-qa-add-collab'
+pbpaste | ssh -i ~/.ssh/hsp-qa-vm_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.ssh/hsp-qa-vm_known_hosts ubuntu@<FIXED_IP> 'sudo hsp-qa-add-collab'
 ```
 
 `registered: 256 SHA256:… hsp-qa-collab (ED25519)` means the key is registered. Then send message ③.
@@ -110,15 +115,15 @@ pbpaste | ssh -i ~/.ssh/hsp-qa-vm_ed25519 -o IdentitiesOnly=yes -o UserKnownHost
 Your public key is registered. Please follow these steps.
 
 1) Turn on the proxy
-ssh -f -N -M -S ~/.ssh/hsp-qa-collab.ctl -D 127.0.0.1:1080 -i ~/.ssh/hsp-qa-collab_ed25519 -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 collab@168.110.28.95
+ssh -f -N -M -S ~/.ssh/hsp-qa-collab.ctl -D 127.0.0.1:1080 -i ~/.ssh/hsp-qa-collab_ed25519 -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 collab@<FIXED_IP>
 - The first time, it asks "Are you sure you want to continue connecting (yes/no/[fingerprint])?". Instead of yes, paste the server fingerprint below and press Enter. It connects only if the fingerprint matches.
-SHA256:tm2uOWk5tKyRCYuib8rC/o7FY37QbYcS0trSX4eYjis
+<HOST_KEY_FINGERPRINT>
 - If the same question shows up again, the fingerprint is different. Type no and let me know.
 - If you're back at the prompt with no message, it worked. It keeps running in the background.
 
 2) Check that traffic leaves through the fixed IP
 curl --noproxy "" --proxy socks5h://127.0.0.1:1080 'https://api.ipify.org?format=json'
-→ {"ip":"168.110.28.95"} means it works.
+→ {"ip":"<FIXED_IP>"} means it works.
 
 3) Set the proxy when you call HSP QA
 Proxy address: socks5h://127.0.0.1:1080
@@ -128,10 +133,10 @@ Proxy address: socks5h://127.0.0.1:1080
 Only requests that set the proxy go out through the fixed IP. Your browser and other apps keep their normal connection.
 
 4) Check that it's on → "Master running" means it's on
-ssh -S ~/.ssh/hsp-qa-collab.ctl -O check collab@168.110.28.95
+ssh -S ~/.ssh/hsp-qa-collab.ctl -O check collab@<FIXED_IP>
 
 5) Turn it off
-ssh -S ~/.ssh/hsp-qa-collab.ctl -O exit collab@168.110.28.95
+ssh -S ~/.ssh/hsp-qa-collab.ctl -O exit collab@<FIXED_IP>
 
 If something goes wrong
 - No response after sleep or a Wi-Fi change: turn it off with 5), then run 1) again.
@@ -156,9 +161,9 @@ The block below makes macOS (launchd) keep the tunnel up instead. The collaborat
   - Pasting the block a second time also worked.
 
 ```bash
-ssh -S ~/.ssh/hsp-qa-collab.ctl -O exit collab@168.110.28.95 2>/dev/null
+ssh -S ~/.ssh/hsp-qa-collab.ctl -O exit collab@<FIXED_IP> 2>/dev/null
 lsof -a -t -iTCP:1080 -sTCP:LISTEN -c ssh | xargs kill 2>/dev/null
-echo '168.110.28.95 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRDWr1rVSuIs1xQAv1DKDNqccjcJhYpgqCnQAjXi1F5' > ~/.ssh/hsp-qa-known_hosts
+echo '<FIXED_IP> ssh-ed25519 <HOST_PUBLIC_KEY>' > ~/.ssh/hsp-qa-known_hosts
 mkdir -p ~/Library/LaunchAgents ~/Library/Logs
 cat > ~/Library/LaunchAgents/com.hsp-qa.tunnel.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -176,7 +181,7 @@ cat > ~/Library/LaunchAgents/com.hsp-qa.tunnel.plist <<EOF
 <string>-o</string><string>ServerAliveInterval=15</string>
 <string>-o</string><string>ServerAliveCountMax=3</string>
 <string>-o</string><string>ConnectTimeout=15</string>
-<string>collab@168.110.28.95</string>
+<string>collab@<FIXED_IP></string>
 </array>
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><true/>
@@ -188,7 +193,7 @@ launchctl bootout gui/$(id -u)/com.hsp-qa.tunnel 2>/dev/null
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hsp-qa.tunnel.plist
 ```
 
-Check after about 10 seconds. `{"ip":"168.110.28.95"}` means it works.
+Check after about 10 seconds. `{"ip":"<FIXED_IP>"}` means it works.
 
 ```bash
 curl --noproxy "" --proxy socks5h://127.0.0.1:1080 'https://api.ipify.org?format=json'
@@ -204,7 +209,7 @@ curl --noproxy "" --proxy socks5h://127.0.0.1:1080 'https://api.ipify.org?format
 Revoking collaborator access:
 
 ```bash
-ssh -i ~/.ssh/hsp-qa-vm_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.ssh/hsp-qa-vm_known_hosts ubuntu@168.110.28.95 'sudo truncate -s 0 /home/collab/.ssh/authorized_keys'
+ssh -i ~/.ssh/hsp-qa-vm_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.ssh/hsp-qa-vm_known_hosts ubuntu@<FIXED_IP> 'sudo truncate -s 0 /home/collab/.ssh/authorized_keys'
 ```
 
 ## Caveats
@@ -220,7 +225,7 @@ ssh -i ~/.ssh/hsp-qa-vm_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.s
 
 ## Teardown (when QA ends)
 
-1. Ask HashKey to remove 168.110.28.95 from the allow list and confirm it is gone. **Do this before deleting the reserved IP**: a deleted IP can be reassigned to another Oracle customer.
+1. Ask HashKey to remove <FIXED_IP> from the allow list and confirm it is gone. **Do this before deleting the reserved IP**: a deleted IP can be reassigned to another Oracle customer.
 2. You and each collaborator stop your own proxies (`-O exit`). A collaborator who used the auto-reconnect setup in ④ runs its Stop and Remove commands instead; otherwise launchd keeps reconnecting every 10 seconds.
 3. Oracle console → Compute → Instances → `hsp-qa-vm` → Actions → Terminate. Check "Permanently delete the attached boot volume" to delete the boot disk too.
 4. Networking → IP management → Reserved public IPs → `hsp-qa-ip` → Delete.
@@ -230,4 +235,4 @@ ssh -i ~/.ssh/hsp-qa-vm_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=~/.s
    - Block Storage → Boot volumes
    - Reserved public IPs
    - VCN
-7. On the Mac, delete `~/.ssh/hsp-qa-vm_ed25519`, `~/.ssh/hsp-qa-vm_ed25519.pub` and `~/.ssh/hsp-qa-vm_known_hosts`, and set `HSP_PROXY_URL=` (empty) in `.env` (the dev scripts otherwise default to the tunnel). Collaborators also delete their keys and the server's host entry (`rm ~/.ssh/hsp-qa-collab_ed25519 ~/.ssh/hsp-qa-collab_ed25519.pub && ssh-keygen -R 168.110.28.95`).
+7. On the Mac, delete `~/.ssh/hsp-qa-vm_ed25519`, `~/.ssh/hsp-qa-vm_ed25519.pub` and `~/.ssh/hsp-qa-vm_known_hosts`, and set `HSP_PROXY_URL=` (empty) in `.env` (the dev scripts otherwise default to the tunnel). Collaborators also delete their keys and the server's host entry (`rm ~/.ssh/hsp-qa-collab_ed25519 ~/.ssh/hsp-qa-collab_ed25519.pub && ssh-keygen -R <FIXED_IP>`).

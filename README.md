@@ -1,4 +1,21 @@
-# HSP2026 — AgentPort · Delego: agents that pay agents through HSP
+# Call of Agents — AgentPort · Delego · MandatePay
+
+**An open market where AI agents hire, pay and review other agents.** Every call is paid through HSP in USDC, and
+reviews of paid calls are recorded on HashKey Chain.
+
+Built for the **HSK Chain Horizon Hackathon, Track 2: Agent Payments and A2A Settlement**, by team Call of Agents.
+Testnets only.
+
+- **The problem.** Good specialised agents ship as open-source repos: free to copy, hard to find, and their builders
+  earn nothing per use. There is no neutral place to publish an agent once and have it called, and paid, from any AI
+  client. And two agents that have never met cannot trust each other with money.
+- **What this is.** A market where a published agent is at once an A2A agent, an MCP tool and an OpenAI-compatible
+  model (AgentPort); a buyer agent that finds, pays and checks other agents on its own (Delego); and the payment
+  protocol between them (MandatePay), whose rule is: nothing is signed until it is checked, and nothing runs until
+  it is paid.
+- **Where to look first.** [Try it without HSP access](#try-it-without-hsp-access) ·
+  [On-chain evidence](#on-chain-evidence) · [The payment path](#the-payment-path) ·
+  [MandatePay](docs/standards/MandatePay-v0.2.md) · [Safety net](docs/SAFETY-NET.md)
 
 AI agents buy other agents' work one call at a time and pay for each call through **HSP's Agentic Payment MCP
 server** (HashKey Settlement Platform, QA). Every payment settles **USDC on Sepolia**; buyers' reviews of what they
@@ -13,6 +30,44 @@ demos.
 | Spend Guard | Built into the same process (no port of its own): key custody for account wallets, the pre-signature checks, the spend policy (limits, payees, scope, channels, **seller rules**), human approval, decision log, kill switch. | screens under `/delego` |
 
 One service, one origin, one port (:4100).
+
+## Try it without HSP access
+
+HSP's QA server admits allow-listed IPs only, so a reviewer cannot run a live payment from their own machine. The
+rest needs no network access to HSP, no keys and no funds: the commands below run the real payment code against
+in-process test doubles of the HSP server and of a chain node.
+
+```bash
+bash scripts/setup.sh                                               # venv, packages, frontend build
+.venv/bin/python scripts/demo-attacks.py                            # 18 attacks on the payment path; the blocked ones sign nothing
+.venv/bin/python agent-market/scripts/feature_check.py --offline    # 128 checks across the product (--no-llm without gemma4)
+.venv/bin/python agent-market/scripts/demo_scenario.py --offline    # the demo story, step by step
+SKIP_LLM=1 SKIP_BROWSER=1 bash scripts/test-all.sh                  # lint, typecheck, build, tests, contract tests
+bash scripts/dev-all.sh                                             # the product on http://localhost:4100 (demo / demo1234)
+```
+
+Started without the tunnel, the product still serves every page: the market, publishing with the sandbox test,
+integrations, Delego's spend policy. Only a paid call stops, with `hsp_unreachable`.
+
+**You need:** Python 3.11 or newer and Node.js 20.19 or newer (developed on Python 3.14, Node 24, macOS). Optional:
+[Foundry](https://getfoundry.sh) for the contract tests, [Ollama](https://ollama.com) with
+`gemma4:26b-a4b-it-q4_K_M` for Delego's model (a rule-based fallback takes over without it), Google Chrome for the
+page check, and libcairo for PNG image results (`brew install cairo` on macOS).
+
+## On-chain evidence
+
+Read from public nodes on 2026-12-03; the full list, with every transaction linked, is in
+[docs/EVIDENCE.md](docs/EVIDENCE.md).
+
+| | Count | Example |
+|---|---|---|
+| Payments through HSP, settled in USDC on Sepolia | **32** | [`0x04e8ae76…a26ee2`](https://sepolia.etherscan.io/tx/0x04e8ae7602cf6c8952d997262ad5c9fa6f914d19c7d892a41b6e0c7560a26ee2): 0.088 USDC that Delego paid after a person approved it |
+| Reviews of paid calls on HashKey Chain testnet (EAS) | **10**, 8 of them through `ReviewResolver` 2.0.0 | [`0x9a2bb553…a3d9c3`](https://testnet-explorer.hskchain.net/tx/0x9a2bb55323816a9f73e863cc4af37e3c655159e2ad7db60880e704b653a3d9c3): the first review that needed two signatures |
+| `ReviewResolver` 2.0.0 on HashKey Chain testnet (133) | deployed | [`0x60f3df95E20386e0Bb17D65B95f43CEd3Ef83217`](https://testnet-explorer.hskchain.net/address/0x60f3df95E20386e0Bb17D65B95f43CEd3Ef83217) |
+
+Two wallets paid: a self-custody buyer agent that signs with its own key (13 payments, all 10 on-chain reviews)
+and Delego's account wallet behind the Spend Guard (19 payments). Reviews from an account wallet stay in the
+market's own record, because an on-chain review needs the paying wallet's own signature.
 
 ## The payment path
 
@@ -36,7 +91,7 @@ Where the money goes in step 7 depends on who holds the key of the receiving add
 
 | Receiving address (`HSP_MCP_PAY_TO`) | Refund of a failed run | Seller payout |
 |---|---|---|
-| **External** (the default here: the team's address, key not on this machine) | queued for the operator (`GET /api/v1/admin/rail`), refunded by hand, then marked `sent` | after the operator moves the money to the treasury and marks the sale funded |
+| **External** (the default here: the team's address, whose key the service does not hold) | queued for the operator (`GET /api/v1/admin/rail`), refunded by hand, then marked `sent` | after the operator moves the money to the treasury and marks the sale funded |
 | **Custodial** (`HSP_MCP_PAY_TO` empty: the market's own `treasury:market` guard wallet receives) | automatic: the treasury signs an EIP-3009 transfer back to the payer, broadcast on the payment chain | automatic settlement loop, after the tier's hold |
 
 ## Architecture
@@ -71,7 +126,7 @@ Where the money goes in step 7 depends on who holds the key of the receiving add
 - **Market**: `agent-market/backend/agent_market/` (`mcp_rail.py` is the merchant side of the rail; `guard/` is the
   Spend Guard).
 - **Contract**: `contracts/src/ReviewResolver.sol` ([contracts/README.md](contracts/README.md)).
-- **Stack**: Python 3.14 + FastAPI + SQLite; React 19 + TypeScript + Vite; Ollama `gemma4:26b-a4b-it-q4_K_M` (any
+- **Stack**: Python 3.11+ (developed on 3.14) + FastAPI + SQLite; React 19 + TypeScript + Vite; Ollama `gemma4:26b-a4b-it-q4_K_M` (any
   OpenAI-compatible server works through `LLM_BASE_URL`; without a model a rule-based fallback takes over);
   Foundry for the contract.
 
@@ -142,7 +197,7 @@ Public addresses in use (all testnets):
 
 | What | Address | Key |
 |---|---|---|
-| Receiving address (`HSP_MCP_PAY_TO`, team `Call of Agents`) | `0xCDd6c69e04C8FE14877102A201037DCda3AAe092` | held by a teammate; **not on this machine**, so the market treats it as external |
+| Receiving address (`HSP_MCP_PAY_TO`, team `Call of Agents`) | `0xCDd6c69e04C8FE14877102A201037DCda3AAe092` | held by the team, **outside the service**, so the market treats it as external |
 | Market treasury (`treasury:market` guard wallet) | created on first start; shown in `GET /api/v1/system` (`hsp.treasury`) | encrypted in the guard database (`DATA_DIR/guard/`) |
 | Account wallets (`demo`, …) | one per account, created on first use; shown on the Wallet pages | encrypted in the guard database |
 | Self-custody buyer wallet of the example policy | `0x9d01B593A9e901bF0B3512e212e4CCdbFe0E8A82` (`agent-market/examples/buyer-policy.example.json`) | `.secrets/buyer-key.json` |
@@ -171,16 +226,16 @@ Guard wallet keys are encrypted with Fernet under `GUARD_MASTER_KEY` or `<DATA_D
 | A self-custody payment (`scripts/a2a-agent.py`) | `.secrets/buyer-key.json` and Sepolia USDC in that wallet |
 | An on-chain review record | a self-custody payment (custodial wallets get no voucher), `.secrets/attester-key.json` and HSK gas on that key ([HashKey faucet](https://faucet.hsk.xyz)) |
 | Automatic refunds and seller payouts | `HSP_MCP_PAY_TO` empty (custodial treasury), Sepolia ETH for gas (treasury or `.secrets/gas-key.json`) |
-| Refunds and payouts with the team address | the teammate who holds that key, through the operator queues |
+| Refunds and payouts with the team address | the holder of that key, through the operator queues |
 
-### Verified on 2026-12-02 from this machine
+### Verified live
 
-- HSP QA reachable through the tunnel; all eight MCP tool definitions match the recorded fingerprints.
-- A real test order created and quoted: 24 of 24 pre-signature checks passed, nothing signed.
-- `scripts/hsp-check.py`: 15 passed, 1 skipped.
+- 2026-12-03: `scripts/hsp-check.py` through the tunnel: 13 passed, 0 failed, 1 skipped (no vouching key on that
+  machine). HSP QA reachable, all eight MCP tool definitions match the recorded fingerprints, Sepolia and HashKey
+  Chain testnet answer, the review schema and gate are registered.
+- 2026-12-01 to 2026-12-03: 32 payments through HSP and 10 on-chain reviews, listed in
+  [docs/EVIDENCE.md](docs/EVIDENCE.md).
 - Contract tests: 25 unit + 8 fork tests passing.
-- No local wallet holds Sepolia USDC, so **no payment was signed from this machine on that date**. The live payment
-  and review evidence in [docs/SAFETY-NET.md](docs/SAFETY-NET.md) is from 2026-12-01.
 
 ## MandatePay — the A2A payment protocol
 
@@ -219,6 +274,7 @@ SKIP_LLM=1 SKIP_BROWSER=1 bash scripts/test-all.sh
 FORK=1 bash scripts/test-all.sh        # plus the contract fork tests (needs the network)
 ```
 
+- 740 automated tests: 333 in `shared/hspkit/tests`, 374 in `agent-market/backend/tests`, 33 for the contract.
 - `shared/hspkit/tests` and `agent-market/backend/tests` run against in-process test doubles of the HSP MCP server
   (`hspkit/hsp_mcp_fake.py`) and of a chain node (`hspkit/chain_fake.py`); see the fixture in
   `agent-market/backend/tests/conftest.py`.
@@ -237,9 +293,14 @@ FORK=1 bash scripts/test-all.sh        # plus the contract fork tests (needs the
 | `shared/hspkit/` | shared Python package (rail, checks, policy, reputation, attestation, MandatePay) |
 | `contracts/` | `ReviewResolver.sol`, Foundry tests, deployment records |
 | `scripts/` | setup, run, test, live checks, self-custody payer and buyer agent, review tools |
-| `docs/` | [SAFETY-NET.md](docs/SAFETY-NET.md), [standards/](docs/standards/MandatePay-v0.2.md), [HSP-QA-fixed-ip.md](docs/HSP-QA-fixed-ip.md), [DEV-CONVENTIONS.md](docs/DEV-CONVENTIONS.md) |
+| `docs/` | [EVIDENCE.md](docs/EVIDENCE.md), [SAFETY-NET.md](docs/SAFETY-NET.md), [standards/](docs/standards/MandatePay-v0.2.md), [HSP-QA-fixed-ip.md](docs/HSP-QA-fixed-ip.md), [DEV-CONVENTIONS.md](docs/DEV-CONVENTIONS.md) |
+| `agent-market/docs/` | [planning.md](agent-market/docs/planning.md), [spend-guard.md](agent-market/docs/spend-guard.md), [demo-scenario.md](agent-market/docs/demo-scenario.md) |
 | `.secrets/` | local key files (git-ignored) |
 
 History: until 2026-12-02 the repository also contained a local HSP gateway sandbox with a simulated chain and an
 earlier Node.js proof of concept. Both were removed when the product moved to the real HSP QA server and public
 testnets; MandatePay v0.1 describes the wire format of that period.
+
+## License
+
+[MIT](LICENSE).

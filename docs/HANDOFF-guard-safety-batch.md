@@ -3,10 +3,11 @@
 For whoever works on `main` next, person or coding agent. Read this before merging the branch or changing
 `agent_market/guard/`, the refund code in `market.py` / `mcp_rail.py`, or `hspkit/chain.py`.
 
-요약(한국어): 통합 main(`9901d11`) 위에 안전 수정 3개 커밋을 올렸습니다. 결제 흐름·화면 구성은 그대로이고,
-"돈이 두 번 나가거나 영원히 묶이는" 경로를 막는 변경입니다. 기본 동작은 바뀌지 않습니다(새 정책 값의 기본은 예전
-상수와 같음). 병합 전 `SKIP_LLM=1 bash scripts/test-all.sh` 와 `feature_check.py --offline --no-llm` 로 확인하세요.
-자세한 근거는 `docs/SAFETY-NET.md` 7장의 2026-12-02 밤·12-03 항목에 있습니다.
+**Status: merged into `main` on 2026-12-03.** Summary: three safety commits on top of the integrated `main`
+(`9901d11`). The payment flow and the screens are unchanged; the changes close paths where money could go out
+twice or stay locked for ever. Default behaviour is the same (the new policy values default to the earlier
+constants). The checks to run are `SKIP_LLM=1 bash scripts/test-all.sh` and `feature_check.py --offline --no-llm`.
+The reasoning is in `docs/SAFETY-NET.md`, section 7, under the entries for the night of 2026-12-02 and for 2026-12-03.
 
 ## 1. What is on the branch
 
